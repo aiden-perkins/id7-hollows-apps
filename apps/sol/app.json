@@ -2,7 +2,7 @@
   "id": "sol",
   "title": "Sol",
   "description": "Whole-cabin RGB, iDrive presets, driving-mode colors and interior and exterior lighting effects",
-  "version": "1.1.0",
+  "version": "1.2.1",
   "vendor": "custom",
   "loggingId": "OA9S",
   "iconGlyph": "ambient",

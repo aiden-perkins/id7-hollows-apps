@@ -31,7 +31,6 @@ const converters = {
     unscaled: { factor: 1, offset: 0, unit: 'raw' },
     steeringAngle: { factor: 0.04395, offset: -1440.11, unit: 'deg', minRaw: 3, maxRaw: 65532 },
     frontAxleAngle: { factor: 0.00274658, offset: -89.99725342, unit: 'deg', maxRaw: 65534 },
-    acceleratorPedal: { factor: 0.025, offset: 0, unit: '%', maxRaw: 4000 },
     diagnosticVoltage: { factor: 0.02, offset: 0, unit: 'V', minRaw: 0, maxRaw: 32767 },
     diagnosticPedal: { factor: 0.01220703, offset: 0, unit: '%', minRaw: 0, maxRaw: 8192 },
     diagnosticFuel: { factor: 1 / 128, offset: 0, unit: 'L', maxRaw: 65535 },
@@ -168,12 +167,11 @@ diagnostic('rearAxle', 'Rear axle actual steering angle', 'sources', 'Driver inp
     diag: { minBytes: 11, validAt: 2, validValues: [1] },
     notes: 'ISTA HSR_G11 RES_0XDB33_D: actual rear-actuator angle BE16 * 0.002747 - 90 degrees, qualifier at byte 2 must equal 1 (valid); 8 initializing and 6 invalid are not angles. Not individually measured wheel toe.' });
 candidate('acceleratorNative', 'Accelerator pedal position (vehicle signal)', 'driving', 'Driver inputs', 'pedal', 'AngleAcceleratorPedal',
-    'actualValueAngleAcceleratorPedal', 4095, 'Upstream Live Data pedal conversion: raw * 0.025 percent, within 0-100 percent.',
-    { read: false, decoder: 'acceleratorPedal', staleMs: 1500,
-        qualifier: 'qualifierActualValueAngleAcceleratorPedal', validQualifiers: validSignal });
-candidate('accelerator', 'Accelerator pedal position', 'driving', 'Driver inputs', 'diagnostic', 'acceleratorPosition', 'value', null,
+    'actualValueAngleAcceleratorPedal', null, 'Live Data Signals: latest broadcast angle times 0.025 percent, accepted from -2 through 102 percent.',
+    { read: false, decoder: 'acceleratorPedal', numeric: true, unit: '%', staleMs: Infinity });
+candidate('accelerator', 'Accelerator pedal position', 'sources', 'Driver inputs', 'diagnostic', 'acceleratorPosition', 'value', null,
     'ISTA DME8FF_R for DME-88T0 N63TU3: IFPWG, UDS 22 480B, normalized pedal position; big-endian signed 16-bit * 0.01220703 percent. Only the physical 0-100 percent range is displayed.',
-    { instance: 'SystemFunctionsInternalTasuInst1', decoder: 'diagnosticPedal', staleMs: 1500, pollMs: 50, fallbackFor: 'acceleratorNative',
+    { instance: 'SystemFunctionsInternalTasuInst1', decoder: 'diagnosticPedal', staleMs: 1500, pollMs: 50,
         diag: { target: 0x12, sid: 0x22, did: 0x480B, at: 0, bytes: 2, signed: true, minBytes: 2 } });
 add('driveMode', 'Driving mode', 'driving', 'Drivetrain', { source: 'mode', field: 'statusFESVehicleDynamicSwitchHMI',
     member: 'actualValueModeDrivingExperience', read: true, decoder: 'mode', notes: 'Numeric and named wire enums are accepted. Seven variants were observed; invalid/reserved/initializing modes are rejected.' });
@@ -461,6 +459,19 @@ function decode(d, raw) {
         return { state: 'live', value: h.rawLengthMeter * 3.280839895013123, unit: 'ft', quality: '3D fix; heightValid' };
     }
     let value = raw[d.member];
+    if (d.decoder === 'acceleratorPedal') {
+        // apps/live_data/signals.js reads this member directly, including digit strings from the binding.
+        if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+        if (value === null || value === undefined) return { state: 'invalid', note: 'Missing pedal angle' };
+        if (typeof value === 'string') {
+            const words = value.replace(/_+/g, ' ').trim().toLowerCase();
+            return { state: 'live', value: words.charAt(0).toUpperCase() + words.slice(1) };
+        }
+        if (typeof value !== 'number') return { state: 'live', value: JSON.stringify(value) };
+        const percent = value * 0.025;
+        if (percent < -2 || percent > 102) return { state: 'invalid', note: 'Pedal angle outside the Signals range' };
+        return { state: 'live', value: percent, unit: '%' };
+    }
     const qualifier = d.qualifier ? raw[d.qualifier] : undefined;
     if (d.swapBytes && Number.isInteger(value) && value >= 0 && value <= 65535) {
         value = (value & 255) * 256 + (value >>> 8);

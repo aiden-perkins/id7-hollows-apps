@@ -4,9 +4,8 @@ const { FULL } = require('./kit/display');
 const { text } = require('./instruments');
 const driving = require('./driving');
 const { draw: status } = require('./status');
-const bm3 = require('./bm3_view');
 
-const titles = { driving: 'Driving', status: 'Car Status', bm3: 'BM3 channels' };
+const titles = { driving: 'Driving', status: 'Car Status' };
 const pages = Object.keys(titles);
 
 function draw(ctx, vm) {
@@ -22,8 +21,7 @@ function draw(ctx, vm) {
     const contentBottom = full ? (cv.place.h - cv.place.oy) / cv.place.scale - 8 : cv.h - 8;
     const page = Object.assign({}, vm, { contentTop, contentBottom });
     if (vm.page === 'driving') driving(cv, t, page);
-    else if (vm.page === 'status') status(cv, t, page);
-    else if (vm.page === 'bm3') bm3(cv, t, page);
+    else if (vm.page === 'status') status(cv, t, page, ctx.display);
 
     if (vm.notice) {
         cv.roundRect(330, contentBottom - 31, 850, 28, 5, t.panelTop);
@@ -31,4 +29,4 @@ function draw(ctx, vm) {
     }
     return cv;
 }
-module.exports = { titles, pages, draw };
+module.exports = { pages, draw };

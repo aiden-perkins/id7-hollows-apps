@@ -4,7 +4,7 @@ const D = require('./definitions');
 
 const units = {
     rpm: 'rpm', speed: 'mph', boost: 'psi', torque: 'lb-ft', horsepower: 'hp',
-    brakePressure: 'bar', accelerator: '%', steering: 'deg', frontAxle: 'deg', rearAxle: 'deg', gLat: 'g', gLong: 'g', gForce: 'g', altitude: 'ft',
+    brakePressure: 'bar', acceleratorNative: '%', accelerator: '%', steering: 'deg', frontAxle: 'deg', rearAxle: 'deg', gLat: 'g', gLong: 'g', gForce: 'g', altitude: 'ft',
     voltage: 'V', tankTotal: 'L', tankLeft: 'L', tankRight: 'L',
     oil: 'F', coolant: 'F', oilCds: 'F', coolantCds: 'F', transmission1: 'F', transmission2: 'F', converter: 'F',
     iat: 'F', iatBank1: 'F', iatBank2: 'F', outside: 'F', chargeAir: 'F', preThrottleAir: 'F', cabin: 'F',
@@ -74,7 +74,7 @@ class Demo {
         const values = {
             rpm: data.rpm, gear: data.gear, speed: data.speed / 1.609344, boost: data.boost * 14.503773773020923,
             torque: data.torque * 0.7375621492772656, horsepower,
-            brakePressure: Math.max(0, -data.gLong) * 70, accelerator: data.throttle * 100,
+            brakePressure: Math.max(0, -data.gLong) * 70, acceleratorNative: data.powerPct, accelerator: data.throttle * 100,
             steering: lateralG * 32, frontAxle: lateralG * 4, rearAxle: -lateralG * 0.8, gLat: lateralG, gLong: data.gLong,
             gForce: Math.hypot(lateralG, data.gLong),
             altitude: 1240 + 160 * Math.sin(seconds / 90), voltage: 14.32 + wave * 0.12,

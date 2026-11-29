@@ -1,8 +1,8 @@
 {
   "id": "live_data_viewer",
   "title": "Live Data Viewer",
-  "description": "Driving dynamics, Car Status and a dual-DME BM3 channel grid",
-  "version": "1.10.3",
+  "description": "Live driving dynamics and vehicle status",
+  "version": "1.10.7",
   "vendor": "custom",
   "loggingId": "OA9E",
   "iconGlyph": "LIVE",
@@ -91,23 +91,13 @@
   ],
   "settings": [
     {
-      "key": "colorTheme", "label": "Theme", "type": "choice", "default": "carbon_track",
-      "options": [
-        ["carbon_track", "Carbon Track"],
-        ["black_gold", "Black & Gold"],
-        ["neon_rally", "Neon Rally"],
-        ["blackened_copper", "Blackened Copper"],
-        ["obsidian_violet", "Obsidian Violet"]
-      ]
-    },
-    {
       "key": "section", "label": "Initial page", "type": "choice", "default": "driving",
-      "options": [["driving", "Driving"], ["status", "Car Status"], ["bm3", "BM3 channels"]]
+      "options": [["driving", "Driving"], ["status", "Car Status"]]
     },
     {
-      "key": "bm3Engine", "label": "BM3 engine family (confirm exact family)", "type": "choice", "default": "unset",
+      "key": "bm3Engine", "label": "Car Status engine family (confirm exact family)", "type": "choice", "default": "unset",
       "options": [
-        ["unset", "Not selected - BM3 acquisition disabled"],
+        ["unset", "Not selected"],
         ["N63", "N63"], ["N63T2", "N63T2"], ["N63T3", "N63T3"],
         ["S63", "S63"], ["S63T4", "S63T4"], ["S63T4-1", "S63T4-1"], ["S63T4-2", "S63T4-2"],
         ["B36-MEVD1723", "B36-MEVD1723"], ["B38-MEVD1723", "B38-MEVD1723"], ["B38-T0", "B38-T0"],

@@ -5,6 +5,8 @@ const { Diag, NRC, hex } = require('./kit/diag');
 const REQUEST_MS = 5000;
 const FAST_REQUEST_MS = 1000, FAST_POLL_MS = 100, BUSY_RETRY_MS = 100, MAX_DIDS = 8;
 const STATUS_REQUEST_MS = 1600, STATUS_RETRY_MS = 15000, RECONNECT_MS = 5000;
+const QUEUE_WAIT_MS = 1000;
+const SLOW_TURN_FACTOR = 4, MAX_SLOW_TURN_GAP_MS = 1000;
 const floatBytes = new Uint8Array(4), floatView = new DataView(floatBytes.buffer);
 function deadline(promise, ms, label) {
     let timer;
@@ -14,6 +16,11 @@ function deadline(promise, ms, label) {
 }
 function byte(value) { return Number.isInteger(value) && value >= 0 && value <= 255; }
 function transportBusy(verdict) { return verdict === '7' || /TEMPORARILY_NOT_ACCEPTED|BUSY/i.test(verdict); }
+function identifier(group) { return group.entries[0].config.did; }
+function batchPeer(first, other) {
+    return other !== first && other.sid === 0x22 && other.target === first.target && other.pollMs === first.pollMs &&
+        other.focusedFast === first.focusedFast && other.background === first.background && other.payloadBytes !== undefined;
+}
 function requiredPayload(c) {
     return Math.max(c.at + c.bytes, c.minBytes || 0, c.validAt === undefined ? 0 : c.validAt + 1,
         c.qualityAt === undefined ? 0 : c.qualityAt + 1);
@@ -41,18 +48,23 @@ class DiagnosticServices {
     constructor(ctx, model) {
         this.ctx = ctx; this.model = model; this.signals = ctx.signals;
         this.closed = false; this.generation = 0; this.signature = ''; this.groups = [];
-        this.link = null; this.pending = null; this.timer = null; this.control = null; this.fastReads = 0; this.picks = {};
-        this.lengths = new Map(); this.noBatch = new Set(); this.busyUntil = 0;
-        this.bm3Queue = []; this.bm3Listener = null; this.bm3Connection = null;
-        this.bm3LinkStatus = 'Connecting to diagnostic provider'; this.preferBm3 = true;
+        this.link = null; this.pending = null; this.timer = null; this.control = null; this.picks = {};
+        this.busyUntil = 0; this.slowTurnAt = 0;
+        this.driving = false;
+        this.timingQueue = []; this.timingListener = null; this.timingConnection = null;
+        this.timingLinkStatus = 'Connecting to diagnostic provider'; this.preferTiming = true;
     }
     activate(definitions, page) {
         if (this.closed) return;
+        const now = Date.now();
+        if (page === 'driving' && !this.driving) this.slowTurnAt = now + FAST_POLL_MS;
+        this.driving = page === 'driving';
         const active = definitions.filter((d) => d.diag);
         const engine = this.model.settings.bm3Engine;
-        const settingsFor = (d) => [d.id, D.sourceKey(d), d.field, d.diag, d.diagCandidates,
-            d.focusedFast, d.statusPoll, d.pollMs, d.fallbackFor, d.refreshPriority, d.selectDiagCandidates ? engine : null];
-        const signature = JSON.stringify([page, active.map(settingsFor)]);
+        const sourceFor = (d) => [d.id, D.sourceKey(d), d.field, d.diag, d.diagCandidates, d.fallbackFor,
+            d.selectDiagCandidates ? engine : null];
+        const signature = JSON.stringify([page, active.map((d) => [sourceFor(d), d.focusedFast, d.statusPoll,
+            d.pollMs, d.refreshPriority, d.batchPressure, d.background])]);
         if (signature === this.signature) return;
         this.signature = signature; this.generation++;
         clearTimeout(this.timer); this.timer = null;
@@ -67,29 +79,34 @@ class DiagnosticServices {
                 if (!c) throw new Error('No diagnostic candidate for the selected engine family');
                 const key = candidates ? d.id : [c.target, c.sid, c.did].join(':');
                 if (!groups.has(key)) groups.set(key, { key, target: c.target, sid: c.sid,
-                    params: c.sid === 0x01 ? [c.did] : [c.did >> 8, c.did & 255], entries: [], nextAt: 0, refreshBy: 0,
+                    params: c.sid === 0x01 ? [c.did] : [c.did >> 8, c.did & 255], entries: [], nextAt: now,
                     candidates, pick, failedCandidates: 0 });
                 const group = groups.get(key);
                 if (d.focusedFast) group.focusedFast = true;
                 if (d.statusPoll) group.statusPoll = true;
-                if (d.id === 'accelerator' || d.id === 'brakePressure' || d.id === 'kickdown' ||
-                    d.id === 'boostAbsolute' || d.id === 'barometricPressure') group.fast = true;
-                if (d.id === 'boostAbsolute' || d.id === 'barometricPressure') group.boost = true;
+                if (d.batchPressure) group.batchPressure = true;
                 if (d.refreshPriority) group.refreshPriority = true;
+                if (d.id === 'boostAbsolute' || d.id === 'barometricPressure') group.boost = true;
                 group.entries.push({ d, config: c });
             } catch (error) { this.model.transport(D.sourceKey(d), d.field, 'error', error.message); }
         });
         // Keep a continuing group's validated DID, schedule and pending reply when
         // unrelated Driving groups are added or removed.
         this.groups = Array.from(groups.values(), (group) => {
-            group.signature = JSON.stringify(group.entries.map(({ d }) => settingsFor(d)));
+            group.signature = JSON.stringify(group.entries.map(({ d }) => sourceFor(d)));
+            const schedule = { focusedFast: !!group.focusedFast, statusPoll: !!group.statusPoll,
+                batchPressure: !!group.batchPressure, refreshPriority: !!group.refreshPriority,
+                background: group.entries.every(({ d }) => !!d.background),
+                pollMs: group.focusedFast ? FAST_POLL_MS : Math.min(...group.entries.map(({ d }) => d.pollMs || FAST_POLL_MS)) };
             const old = previous.get(group.key);
-            if (old && old.signature === group.signature) return old;
+            if (old && old.signature === group.signature) {
+                if (schedule.pollMs < old.pollMs) old.nextAt = Math.min(old.nextAt, now);
+                return Object.assign(old, schedule);
+            }
             if (old && group.entries.some(({ d }) => d.selectDiagCandidates)) {
                 this._status(group, 'waiting', 'Waiting for a measurement with the new engine profile');
             }
-            group.pollMs = group.focusedFast ? FAST_POLL_MS : Math.min(...group.entries.map(({ d }) => d.pollMs || FAST_POLL_MS));
-            return group;
+            return Object.assign(group, schedule);
         });
         this._wake();
     }
@@ -129,7 +146,7 @@ class DiagnosticServices {
             }
             this.groups.forEach((group) => {
                 if ((group.params[0] === 0x62 || group.params[0] === 0x64) && group.params[1] === 0xFD) {
-                    group.nextAt = 0; group.refreshBy = 0;
+                    group.nextAt = Math.min(group.nextAt, Date.now());
                 }
             });
             if (outcomes.some((outcome) => !outcome.accepted)) throw new Error(outcomes.map((outcome) =>
@@ -143,6 +160,7 @@ class DiagnosticServices {
         group.pick = pick; group.target = c.target; group.sid = c.sid;
         group.params = c.sid === 0x01 ? [c.did] : [c.did >> 8, c.did & 255];
         group.entries[0].config = c;
+        group.payloadBytes = undefined; group.batchAfter = 0;
     }
     _status(group, state, note) {
         group.entries.forEach(({ d }) => this.model.transport(D.sourceKey(d), d.field, state, note));
@@ -151,31 +169,31 @@ class DiagnosticServices {
     _live(link) { return !this.closed && this.link === link && !link.closed; }
     _current(op) {
         return this._live(op.link) && this.pending === op && op.epoch === op.link.epoch &&
-            (op.group.bm3 ? op.group.connection === this.bm3Connection : op.group.control ?
+            (op.group.timing ? op.group.connection === this.timingConnection : op.group.control ?
                 op.generation === this.generation : op.groups.every((group) => this.groups.includes(group)));
     }
-    watchBm3(listener) {
-        this.bm3Listener = listener;
-        listener(this.bm3Connection, this.bm3LinkStatus);
+    watchTiming(listener) {
+        this.timingListener = listener;
+        listener(this.timingConnection, this.timingLinkStatus);
         if (this.link && this._live(this.link) && this.link.ready && !this.link.diag.available) this._awaitProvider(this.link);
         this._wake();
-        return () => { if (this.bm3Listener === listener) this.bm3Listener = null; };
+        return () => { if (this.timingListener === listener) this.timingListener = null; };
     }
-    _bm3Link(connection, status) {
-        if (this.bm3Connection === connection && this.bm3LinkStatus === status) return;
-        this.bm3Connection = connection; this.bm3LinkStatus = status;
-        if (!connection) this.bm3Queue.splice(0).forEach((request) => {
+    _timingLink(connection, status) {
+        if (this.timingConnection === connection && this.timingLinkStatus === status) return;
+        this.timingConnection = connection; this.timingLinkStatus = status;
+        if (!connection) this.timingQueue.splice(0).forEach((request) => {
             request.reject(Object.assign(new Error(status), { kind: 'connection' }));
         });
-        if (this.bm3Listener) this.bm3Listener(connection, status);
+        if (this.timingListener) this.timingListener(connection, status);
     }
-    requestBm3(connection, target, sid, params, timeoutMs, canDispatch) {
-        if (this.closed || !connection || connection !== this.bm3Connection) {
+    requestTiming(connection, target, sid, params, timeoutMs, canDispatch, draining) {
+        if (this.closed || !connection || connection !== this.timingConnection) {
             return Promise.reject(Object.assign(new Error('Diagnostic provider disconnected'), { kind: 'connection' }));
         }
         return new Promise((resolve, reject) => {
-            this.bm3Queue.push({ bm3: true, connection, target, sid, params, timeoutMs,
-                canDispatch, queuedAt: Date.now(), resolve, reject });
+            this.timingQueue.push({ timing: true, connection, target, sid, params, timeoutMs,
+                canDispatch, draining, queuedAt: Date.now(), resolve, reject });
             this._wake();
         });
     }
@@ -194,17 +212,17 @@ class DiagnosticServices {
         link.waitTimer = setTimeout(() => {
             if (!this._live(link) || link.diag.available) return;
             const note = 'No diagnostic provider announcement received';
-            if (this.bm3Listener) this._reconnect(link, note);
+            if (this.timingListener) this._reconnect(link, note);
             else {
                 this._statusAll('unavailable', note);
-                this._bm3Link(null, note);
+                this._timingLink(null, note);
             }
         }, RECONNECT_MS);
     }
     _open() {
-        const link = { closed: false, ready: false, epoch: 0, proxy: null, waitTimer: null, diag: null };
+        const link = { closed: false, ready: false, available: null, epoch: 0, proxy: null, waitTimer: null, diag: null };
         this.link = link;
-        this._bm3Link(null, 'Connecting to diagnostic provider');
+        this._timingLink(null, 'Connecting to diagnostic provider');
         // Keep the kit's TASU framing/transport implementation. Guards also run inside the
         // native queue, so a request queued before deactivate/close cannot be sent later.
         const signals = {
@@ -233,39 +251,47 @@ class DiagnosticServices {
             call: (proxy, method, params) => {
                 const op = this.pending;
                 if (!op || !this._current(op) || op.done) return Promise.reject(new Error('Diagnostic request cancelled'));
-                // A request is sent once only. Focused reads disable Diag's internal busy
-                // retries; the scheduler owns their bounded, generation-safe retry timing.
+                // The scheduler owns retries. Each operation gets one native dispatch.
                 if (op.sent) return Promise.reject(new Error('Diagnostic transport busy; request not repeated'));
                 op.sent = true;
                 const guarded = { callMethod: (name, values, timeout) => {
-                    if (!this._current(op) || op.done || op.group.bm3 && !op.group.canDispatch()) {
+                    if (!this._current(op) || op.done || op.group.timing && !op.group.canDispatch()) {
                         throw Object.assign(new Error('Diagnostic request cancelled'), { kind: 'cancelled' });
                     }
-                    if (Date.now() >= op.expiresAt) {
-                        throw Object.assign(new Error('Diagnostic request expired before dispatch'), { kind: 'timeout' });
+                    const now = Date.now();
+                    if (now >= op.queueUntil) {
+                        throw Object.assign(new Error('Diagnostic request expired in the native queue'), { kind: 'queue' });
                     }
-                    op.startedAt = Date.now();
+                    clearTimeout(op.timer);
+                    op.startedAt = now;
+                    op.expiresAt = now + op.requestMs;
                     op.dispatched = true;
-                    return proxy.callMethod(name, values, Math.max(1, Math.min(timeout, op.expiresAt - op.startedAt)));
+                    op.timer = setTimeout(() => this._finish(op, { state: 'unavailable', kind: 'timeout',
+                        note: 'No diagnostic response from ECU 0x' + hex(op.group.target) + ' within ' + op.requestMs + ' ms' }), op.requestMs);
+                    return proxy.callMethod(name, values, timeout);
                 } };
-                return this.signals.call(guarded, method, params, Math.max(1, op.expiresAt - Date.now()));
+                return this.signals.call(guarded, method, params, op.requestMs);
             },
         };
         link.diag = new Diag(signals, this.ctx.log); link.diag.quiet = true;
         link.diag.on('available', (available) => {
-            if (!this._live(link)) return;
+            if (!this._live(link) || link.available === available) return;
+            link.available = available;
             clearTimeout(link.waitTimer);
             if (!available) {
                 this.generation++; link.epoch++;
-                this.lengths.clear();
-                this.groups.forEach((group) => { group.batchReady = false; group.nextAt = 0; group.refreshBy = 0; });
                 this._statusAll('unavailable', 'Diagnostic provider unavailable');
-                this._bm3Link(null, 'Diagnostic provider disconnected');
+                this._timingLink(null, 'Diagnostic provider disconnected');
                 if (this.pending) this._finish(this.pending, { state: 'unavailable', kind: 'connection', note: 'Diagnostic provider disconnected' });
-                if (link.ready && this.bm3Listener) this._awaitProvider(link);
+                if (link.ready && this.timingListener) this._awaitProvider(link);
             } else {
+                const now = Date.now();
+                this.groups.forEach((group) => {
+                    group.payloadBytes = undefined; group.batchAfter = 0; group.nextAt = now; group.lastReadMs = 0;
+                });
+                this.slowTurnAt = now + FAST_POLL_MS;
                 this._statusAll('waiting', 'Diagnostic provider connected; waiting for measurement');
-                if (link.ready && !this.bm3Connection) this._bm3Link({}, '');
+                if (link.ready && !this.timingConnection) this._timingLink({}, '');
                 this._wake();
             }
         });
@@ -276,8 +302,10 @@ class DiagnosticServices {
                 this._reconnect(link, link.diag.error || 'No diagnostic link'); return;
             }
             link.ready = true;
-            if (link.diag.available) this._bm3Link({}, '');
-            else this._awaitProvider(link);
+            if (link.diag.available) {
+                this.slowTurnAt = Date.now() + FAST_POLL_MS;
+                this._timingLink({}, '');
+            } else this._awaitProvider(link);
             this._wake();
         }).catch((error) => {
             if (this._live(link)) this._reconnect(link, error.message);
@@ -285,7 +313,7 @@ class DiagnosticServices {
     }
     _reconnect(link, error) {
         this._statusAll('error', error);
-        this._bm3Link(null, error);
+        this._timingLink(null, error);
         link.retryAt = Date.now() + RECONNECT_MS;
         this._dispose(link); this._wake();
     }
@@ -295,7 +323,7 @@ class DiagnosticServices {
     }
     _wake() {
         clearTimeout(this.timer); this.timer = null;
-        if (this.closed || !this.groups.length && !this.control && !this.bm3Listener && !this.bm3Queue.length) return;
+        if (this.closed || !this.groups.length && !this.control && !this.timingListener && !this.timingQueue.length) return;
         if (this.ctx.preview || !this.signals.hasNative()) {
             this._statusAll('unavailable', this.ctx.preview ? 'Preview has no live diagnostic feed' : 'SOME/IP native module unavailable');
             return;
@@ -315,42 +343,49 @@ class DiagnosticServices {
             }
             this._request(request); return;
         }
-        while (this.bm3Queue.length && !this.bm3Queue[0].canDispatch()) {
-            this.bm3Queue.shift().reject(Object.assign(new Error('Diagnostic request cancelled'), { kind: 'cancelled' }));
+        while (this.timingQueue.length && !this.timingQueue[0].canDispatch()) {
+            this.timingQueue.shift().reject(Object.assign(new Error('Diagnostic request cancelled'), { kind: 'cancelled' }));
         }
         const needBoost = this.groups.length && this.model.boostFromDme();
         const groups = this.groups.filter((group) => (!group.boost || needBoost) && group.entries.some(({ d }) =>
             !d.fallbackFor || this.model.state(this.model.definitions[d.fallbackFor]).state !== 'live'));
         // Check notification freshness while the corresponding diagnostic reads are paused.
-        let due = null, nextAt = groups.length < this.groups.length ? now + 100 : Infinity;
-        groups.forEach((group) => {
-            if (group.nextAt <= now && (!due || group.nextAt < due.nextAt)) due = group;
-            nextAt = Math.min(nextAt, group.nextAt);
-        });
-        // Focused groups share earliest-due service, including steering, wheels and
-        // sway: legacy pedal favoritism must not starve them on a saturated link.
-        if (!groups.some((group) => group.focusedFast)) {
-            // Other panels retain exhaust freshness and the existing fast-read priority.
-            let urgent = null;
-            groups.forEach((group) => {
-                if (group.refreshPriority && group.nextAt <= now && group.refreshBy <= now + 1000 &&
-                    (!urgent || group.refreshBy < urgent.refreshBy)) urgent = group;
-            });
-            let fast = null;
-            if (!urgent && this.fastReads < 2) groups.forEach((group) => {
-                if (group.fast && group.nextAt <= now && (!fast || group.nextAt < fast.nextAt)) fast = group;
-            });
-            if (urgent) { due = urgent; this.fastReads = 0; }
-            else if (fast) { due = fast; this.fastReads++; }
-            else if (due) this.fastReads = 0;
+        let nextAt = groups.length < this.groups.length ? now + FAST_POLL_MS : Infinity;
+        let fast = null, nextFastAt = Infinity;
+        for (const group of groups) {
+            if (!this.driving || !group.focusedFast) continue;
+            nextFastAt = Math.min(nextFastAt, group.nextAt);
+            if (group.nextAt <= now && (!fast || group.nextAt < fast.nextAt)) fast = group;
         }
-        // Alternate when both readers have work. The BM3 queue is FIFO across its
-        // banks and groups, so setup traffic cannot jump ahead of a ready poll.
-        if (this.bm3Queue.length && (!due || this.preferBm3)) {
-            this.preferBm3 = false;
-            this._request(this.bm3Queue.shift());
-        } else if (due) {
-            this.preferBm3 = true;
+        nextAt = Math.min(nextAt, nextFastAt);
+        // Use gaps between chassis reads for other instruments. Reserve regular turns
+        // for the footer, trends and both timing banks even when the chassis is overdue.
+        const reserved = !this.driving || now >= this.slowTurnAt;
+        const slack = nextFastAt - now;
+        let slow = null;
+        for (const group of groups) {
+            if (this.driving && group.focusedFast) continue;
+            if (group.nextAt > now) {
+                nextAt = Math.min(nextAt, group.nextAt);
+            } else if (!reserved && (group.lastReadMs || FAST_POLL_MS) > slack) {
+                nextAt = Math.min(nextAt, this.slowTurnAt);
+            } else if (!slow || group.nextAt < slow.nextAt || group.nextAt === slow.nextAt && group.refreshPriority && !slow.refreshPriority) {
+                slow = group;
+            }
+        }
+        const timing = this.timingQueue[0];
+        if (timing) {
+            const draining = timing.draining && timing.draining();
+            if (draining || (reserved || timing.timeoutMs <= slack) && (!slow || this.preferTiming)) {
+                this.preferTiming = false;
+                this._request(this.timingQueue.shift());
+                return;
+            }
+            if (!reserved) nextAt = Math.min(nextAt, this.slowTurnAt);
+        }
+        const due = slow || fast;
+        if (due) {
+            if (slow) this.preferTiming = true;
             this._request(due, this._dueBatch(due, groups, now));
         } else if (Number.isFinite(nextAt)) this._schedule(nextAt - now);
     }
@@ -358,46 +393,43 @@ class DiagnosticServices {
         return Number.isSafeInteger(length) && group.entries.every(({ config: c }) =>
             length >= requiredPayload(c) && (c.exactBytes === undefined || length === c.exactBytes));
     }
-    _batchable(group) {
-        return (group.focusedFast || group.statusPoll) && group.batchReady && group.sid === 0x22 && !group.candidates &&
-            !this.noBatch.has(group.target + ':' + group.pollMs) && this._payloadFits(group, this.lengths.get(group.key));
-    }
     _dueBatch(first, groups, now) {
-        if (!this._batchable(first)) return [first];
-        const batch = [first], seen = new Set([first.key]);
-        groups.filter((group) => group !== first && group.target === first.target && group.pollMs === first.pollMs && group.nextAt <= now &&
-            this._batchable(group)).sort((a, b) => a.nextAt - b.nextAt).forEach((group) => {
-            if (batch.length < MAX_DIDS && !seen.has(group.key)) { batch.push(group); seen.add(group.key); }
-        });
+        if (first.payloadBytes === undefined) return [first];
+        const batch = [first], widths = new Map([[identifier(first), first.payloadBytes]]);
+        const peers = groups.filter((group) => group.nextAt <= now && batchPeer(first, group));
+        for (const group of peers.sort((a, b) => a.nextAt - b.nextAt)) {
+            const did = identifier(group);
+            if (widths.has(did) ? widths.get(did) !== group.payloadBytes : widths.size >= MAX_DIDS) continue;
+            widths.set(did, group.payloadBytes);
+            batch.push(group);
+        }
         return batch;
     }
-    _splitBatch(groups, frame) {
-        const uds = frame.uds, expected = new Map(), seen = new Set(), replies = [];
-        groups.forEach((group) => expected.set(group.params[0] * 256 + group.params[1], group));
-        if (expected.size !== groups.length || uds[0] !== 0x62 || !uds.every(byte)) return null;
+    _splitBatch(widths, frame) {
+        const uds = frame.uds, replies = new Map();
         let at = 1;
         while (at < uds.length) {
             if (at + 2 > uds.length) return null;
-            const did = uds[at] * 256 + uds[at + 1], group = expected.get(did);
-            if (!group || seen.has(did)) return null;
-            const length = this.lengths.get(group.key);
-            if (!this._payloadFits(group, length)) return null;
-            const end = at + 2 + length;
+            const did = uds[at] * 256 + uds[at + 1];
+            if (!widths.has(did) || replies.has(did)) return null;
+            const end = at + 2 + widths.get(did);
             if (end > uds.length) return null;
-            replies.push({ group, reply: { ecu: frame.ecu, uds: [0x62].concat(uds.slice(at, end)) } });
-            seen.add(did); at = end;
+            replies.set(did, { ecu: frame.ecu, uds: [0x62].concat(uds.slice(at, end)) });
+            at = end;
         }
-        // No delivery occurs until every expected block, boundary and trailing byte is valid.
-        return seen.size === expected.size && at === uds.length ? replies : null;
+        return replies.size === widths.size ? replies : null;
     }
     _request(group, groups) {
         groups = groups || [group];
         const link = this.link, diag = link.diag, batch = groups.length > 1;
-        const params = batch ? groups.reduce((all, entry) => all.concat(entry.params), []) : group.params;
-        const statusRead = group.statusPoll;
-        const requestMs = group.bm3 ? group.timeoutMs : group.focusedFast ? FAST_REQUEST_MS : statusRead ? STATUS_REQUEST_MS : REQUEST_MS;
-        const startedAt = Date.now();
-        const op = { link, group, groups, batch, startedAt, generation: this.generation, epoch: link.epoch, expiresAt: startedAt + requestMs,
+        // Several gauges can select different fields of one DID. Request it once and
+        // give each gauge its own validated reply and decoder.
+        const widths = batch ? new Map(groups.map((g) => [identifier(g), g.payloadBytes])) : null;
+        const params = batch ? Array.from(widths.keys()).reduce((all, did) => all.concat(did >> 8, did & 255), []) : group.params;
+        const requestMs = group.timing ? group.timeoutMs : group.control ? REQUEST_MS : group.focusedFast ? FAST_REQUEST_MS : STATUS_REQUEST_MS;
+        const queuedAt = Date.now();
+        const op = { link, group, groups, batch, requestMs, queueUntil: queuedAt + QUEUE_WAIT_MS, startedAt: null,
+            generation: this.generation, epoch: link.epoch, expiresAt: null,
             sent: false, dispatched: false, sendSettled: false, accepted: false, answer: null, done: false, timer: null };
         this.pending = op;
         const echo = group.sid === 0x23 ? [] : group.sid === 0x2C || group.control && group.sid === 0x2F ? params.slice(0, 3) : params;
@@ -412,13 +444,14 @@ class DiagnosticServices {
             const uds = frame.uds;
             if (!Array.isArray(uds) || !uds.length) return;
             const negative = uds[0] === 0x7F && uds[1] === group.sid;
-            const positive = uds[0] === group.sid + 0x40 && (batch || echo.every((value, index) => uds[index + 1] === value));
+            const matches = batch ? widths.has(uds[1] * 256 + uds[2]) : echo.every((value, index) => uds[index + 1] === value);
+            const positive = uds[0] === group.sid + 0x40 && matches;
             if (!negative && !positive) return;
             if (!uds.every(byte) || (negative && uds.length < 3)) {
                 answer({ error: { state: 'invalid', kind: 'payload', note: 'Malformed diagnostic response' } });
             } else if (negative) {
                 if (uds[2] === 0x78) return; // Pending never extends the hard request deadline.
-                if (group.bm3) {
+                if (group.timing) {
                     answer({ ecu: frame.ecu, uds: uds.slice() });
                     return;
                 }
@@ -426,26 +459,23 @@ class DiagnosticServices {
                     busy: uds[2] === 0x21,
                     note: 'Diagnostic NRC 0x' + hex(uds[2]) + ': ' + (NRC[uds[2]] || 'request rejected') } });
             } else if (batch) {
-                const replies = this._splitBatch(groups, frame);
+                const replies = this._splitBatch(widths, frame);
                 answer(replies ? { replies } : { error: { state: 'invalid', note: 'Malformed or incomplete multi-DID diagnostic response' } });
             } else answer({ ecu: frame.ecu, uds: uds.slice() });
         };
         op.onError = (error) => {
-            if (group.bm3 && (error === 'REQUEST_PENDING' || error === '1')) return;
+            if (error === 'REQUEST_PENDING' || error === '1') return;
             answer({ error: { state: 'error', kind: 'transport', busy: transportBusy(error), note: 'Diagnostic transport: ' + error } });
         };
         op.onReject = (code) => answer({ error: {
             state: 'error', kind: 'transport', note: 'TASU rejected diagnostic request: 0x' + hex(code),
         } });
         diag.on('frame', op.onFrame); diag.on('tasError', op.onError); diag.on('tasReject', op.onReject);
-        op.timer = setTimeout(() => this._finish(op, { state: 'unavailable', kind: 'timeout',
-            note: 'No diagnostic response from ECU 0x' + hex(group.target) + ' within ' + requestMs + ' ms' }), requestMs);
-        // BM3 and focused reads retry through the scheduler so they can release
-        // the request slot while waiting to try again.
-        const options = group.bm3 || group.focusedFast || statusRead ? { maxRetries: 0, callTimeoutMs: requestMs } : undefined;
+        op.timer = setTimeout(() => this._finish(op, { state: 'waiting', kind: 'queue',
+            note: 'Diagnostic request expired in the native queue' }), QUEUE_WAIT_MS);
         Promise.resolve().then(() => {
-            if (!this._current(op) || op.done || Date.now() >= op.expiresAt) throw new Error('Diagnostic request cancelled');
-            return diag.send(group.target, group.sid, params, options);
+            if (!this._current(op) || op.done) throw new Error('Diagnostic request cancelled');
+            return diag.send(group.target, group.sid, params, { maxRetries: 0, callTimeoutMs: requestMs });
         }).then((verdict) => {
             op.sendSettled = true;
             op.verdict = verdict;
@@ -517,76 +547,69 @@ class DiagnosticServices {
         const diag = op.link.diag;
         diag.removeListener('frame', op.onFrame); diag.removeListener('tasError', op.onError); diag.removeListener('tasReject', op.onReject);
         const current = this._current(op), now = Date.now();
-        if (op.group.bm3) {
+        if (op.group.timing) {
             op.result = { error: error || (!current ? { kind: 'connection', note: 'Diagnostic provider disconnected' } : null),
                 reply, at: now };
             if (error && error.busy) this.busyUntil = now + BUSY_RETRY_MS;
             this._release(op);
             return;
         }
-        let align = false;
-        if (current && (op.group.focusedFast || op.group.statusPoll) && error && error.busy) this.busyUntil = now + BUSY_RETRY_MS;
-        if (current && op.batch && error) {
-            // A failed multi-read says nothing about individual DID support. Disable
-            // batching for this ECU and cadence and leave the members due for single-read retries.
-            this.noBatch.add(op.group.target + ':' + op.group.pollMs);
+        if (current && error && error.busy) this.busyUntil = now + BUSY_RETRY_MS;
+        if (current && error && !op.dispatched) {
+            // No ECU saw this request. Keep the selected IDs, learned lengths and last samples.
+            op.groups.forEach((group) => { group.nextAt = now + BUSY_RETRY_MS; });
+        } else if (current && op.batch && error) {
+            // Recover on singles. Only these members need revalidation, and a busy
+            // transport can regroup as soon as it responds to them individually.
             op.groups.forEach((group) => {
-                group.batchReady = false;
-                this._status(group, error.state, 'Batch failed; retrying individually: ' + error.note);
-                group.nextAt = Math.min(group.nextAt, now);
+                group.payloadBytes = undefined;
+                group.batchAfter = now + (error.busy ? BUSY_RETRY_MS : STATUS_RETRY_MS);
+                group.nextAt = now;
             });
         } else if (current) {
             op.groups.forEach((group) => {
                 if (group.control) return;
-                const part = op.batch ? reply.replies.find((entry) => entry.group === group).reply : reply;
+                const part = op.batch ? reply.replies.get(identifier(group)) : reply;
                 let delivered = false;
                 if (error) this._status(group, error.state, error.note);
                 else if (part) delivered = this._deliver(group, part);
                 const cadence = group.pollMs, retryMs = group.statusPoll ? STATUS_RETRY_MS : 5000;
-                if (group.focusedFast || group.statusPoll) {
-                    // Success is start-to-start, not a cooldown after the response.
-                    // A late response makes the next request due immediately, never overlaps it.
-                    group.nextAt = error ? now + (error.busy ? BUSY_RETRY_MS : retryMs) : op.startedAt + cadence;
-                    if (error) group.batchReady = false;
-                    else if (!op.batch && group.sid === 0x22 && !group.candidates && part) {
-                        const length = part.uds.length - 3;
-                        if (this._payloadFits(group, length) && (delivered || group.batchReady)) {
-                            // Only a validated full single response establishes its exact wire
-                            // length. minBytes/exactBytes never supply an inferred batch boundary.
-                            this.lengths.set(group.key, length);
-                            if (!group.batchReady) align = true;
-                            group.batchReady = true;
-                        } else group.batchReady = false;
-                    }
-                } else {
-                    // Non-focused panels retain their configured post-response cadence/backoff.
-                    group.nextAt = now + Math.max(error ? retryMs : 50, cadence);
+                const paced = group.focusedFast || group.statusPoll;
+                group.nextAt = error ? now + (error.busy ? BUSY_RETRY_MS : Math.max(retryMs, cadence)) :
+                    paced ? op.startedAt + cadence : now + cadence;
+                if (op.batch && !delivered) {
+                    // Confirm this gauge on its own before advancing its existing fallback list.
+                    group.payloadBytes = undefined; group.nextAt = now;
+                    group.batchAfter = now + STATUS_RETRY_MS;
+                    return;
+                }
+                if (error) group.payloadBytes = undefined;
+                else if (!op.batch && paced && group.sid === 0x22 && (!group.candidates || group.batchPressure) &&
+                    now >= (group.batchAfter || 0)) {
+                    const length = part.uds.length - 3;
+                    if (delivered && this._payloadFits(group, length)) {
+                        // Join the earliest compatible poll without postponing any other gauge.
+                        if (group.payloadBytes === undefined) {
+                            for (const peer of this.groups) {
+                                if (batchPeer(group, peer)) group.nextAt = Math.min(group.nextAt, peer.nextAt);
+                            }
+                        }
+                        group.payloadBytes = length;
+                    } else group.payloadBytes = undefined;
                 }
                 if (group.candidates) {
                     if (!error && delivered) {
                         const { d } = group.entries[0];
                         if (!d.selectDiagCandidates) this.picks[d.id] = group.pick;
                         group.failedCandidates = 0;
-                    } else if (!(group.statusPoll && error && error.busy)) {
+                    } else if (!(error && error.busy)) {
                         this._choose(group, (group.pick + 1) % group.candidates.length);
                         group.failedCandidates++;
                         group.nextAt = now + (group.failedCandidates < group.candidates.length ? 50 : Math.max(retryMs, cadence));
                         if (group.failedCandidates >= group.candidates.length) group.failedCandidates = 0;
                     }
                 }
-                if (!error && group.refreshPriority) {
-                    group.refreshBy = now + Math.min.apply(null, group.entries.map(({ d }) => d.staleMs));
-                }
             });
-            if (align) {
-                // Initial singles finish at different times. Align healthy known-length
-                // siblings once they join the cohort so due-only batches actually converge.
-                // Failed/backoff groups cannot join or postpone the healthy cohort.
-                const siblings = this.groups.filter((group) => group.target === op.group.target &&
-                    group.pollMs === op.group.pollMs && this._batchable(group));
-                const nextAt = Math.max.apply(null, siblings.map((group) => group.nextAt));
-                siblings.forEach((group) => { group.nextAt = nextAt; });
-            }
         }
         if (op.group.control) {
             if (!current) op.group.reject(new Error('Exhaust control cancelled'));
@@ -599,13 +622,20 @@ class DiagnosticServices {
     _release(op) {
         if (!op.done || !op.sendSettled || this.pending !== op) return;
         this.pending = null;
-        if (op.group.bm3) {
+        const now = Date.now();
+        const elapsed = op.dispatched ? Math.max(1, now - op.startedAt) : 0;
+        if (elapsed) op.groups.forEach((group) => { group.lastReadMs = elapsed; });
+        if (this.driving && !op.group.focusedFast && !op.group.control) {
+            this.slowTurnAt = now + Math.max(FAST_POLL_MS, Math.min(MAX_SLOW_TURN_GAP_MS, elapsed * SLOW_TURN_FACTOR));
+        }
+        if (op.group.timing) {
             const { error, reply, at } = op.result;
             const details = { dispatched: op.dispatched, verdict: op.verdict,
-                queueMs: Math.max(0, op.startedAt - op.group.queuedAt), elapsedMs: Math.max(0, at - op.startedAt) };
+                queueMs: Math.max(0, (op.dispatched ? op.startedAt : at) - op.group.queuedAt),
+                elapsedMs: op.dispatched ? Math.max(0, at - op.startedAt) : 0 };
             if (error) op.group.reject(Object.assign(new Error(error.note), details, { kind: error.kind, busy: error.busy }));
             else op.group.resolve(Object.assign(reply, details));
-            // Give a completed BM3 worker a chance to enqueue cleanup or its next
+            // Give a completed timing read a chance to enqueue cleanup or its next
             // step before selecting the next regular diagnostic request.
             setImmediate(() => this._wake());
             return;
@@ -616,7 +646,7 @@ class DiagnosticServices {
         if (this.closed) return;
         this.closed = true; this.generation++;
         clearTimeout(this.timer); this.timer = null; this.groups = [];
-        this._bm3Link(null, 'Diagnostic service closed');
+        this._timingLink(null, 'Diagnostic service closed');
         if (this.control) {
             this.control.cancelled = true;
             if (this.control.request) this.control.request.reject(new Error('Exhaust control closed'));

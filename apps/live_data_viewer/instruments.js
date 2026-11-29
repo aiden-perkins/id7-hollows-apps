@@ -3,6 +3,7 @@ const temperatureReadiness = require('./temperature_readiness');
 
 const RPM_MAX = 7000;
 const RPM_REDLINE = 6500;
+const PEDAL_COLORS = { brake: '#ff4c55', accelerator: '#3cde54' };
 
 function rpmColor(t, value) {
     return value >= RPM_REDLINE ? t.crit : t.accent;
@@ -23,7 +24,11 @@ function text(cv, str, x, y, width, size, color, options) {
     }
     cv.text(s, x, y, size, color, opts);
 }
-function get(vm, id) { return vm.model.state(vm.model.definitions[id]); }
+function get(vm, id) {
+    if (!vm.displayed) return vm.model.state(vm.model.definitions[id]);
+    if (!vm.displayed.has(id)) vm.displayed.set(id, vm.model.state(vm.model.definitions[id]));
+    return vm.displayed.get(id);
+}
 function calibrated(d) { return d.numeric && d.decoder !== 'unscaled' && !/^raw\b/i.test(d.unit || ''); }
 function numeric(vm, id) {
     const s = get(vm, id);
@@ -155,4 +160,4 @@ function plot(cv, t, vm, box, series, options) {
     text(cv, '-' + seconds + 's', left, y + h - 9, traceWidth / 2, 13, t.dim);
     text(cv, 'NOW' + (unit ? ' / ' + unit : ''), left + traceWidth, y + h - 9, traceWidth / 2 - 4, 13, t.dim, { align: 'right' });
 }
-module.exports = { RPM_MAX, RPM_REDLINE, rpmColor, temperatureColor, text, get, calibrated, numeric, fmt, ink, plot };
+module.exports = { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, temperatureColor, text, get, calibrated, numeric, fmt, ink, plot };

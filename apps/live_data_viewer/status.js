@@ -1,5 +1,6 @@
 'use strict';
 const { withAlpha } = require('./kit/canvas');
+const { makeLayer, dropLayer } = require('./kit/record');
 const { text, get, calibrated, numeric, fmt, ink } = require('./instruments');
 
 const temperatures = [
@@ -18,6 +19,18 @@ const knockIds = ['knockDme2', 'knockDme1'];
 const ids = temperatures.concat(pressures).reduce((all, [, series]) => all.concat(series), misfireIds.concat(knockIds));
 const number = { font: 'num' };
 const right = { align: 'right', font: 'num' }, centered = { align: 'center', font: 'num' };
+const TREND_INTERVAL_MS = 250;
+let trendCache = null;
+
+function trendsDue(now) {
+    return !trendCache || now < trendCache.at || now - trendCache.at >= TREND_INTERVAL_MS;
+}
+function clearTrends(display) {
+    if (!trendCache) return;
+    dropLayer(trendCache.layer);
+    if (display && display.gpu) display.gpu.dropLayer(trendCache.layer.layerId);
+    trendCache = null;
+}
 
 function reading(cv, t, vm, id, x, y, width, options, accent, places = 0, size = 28) {
     const state = get(vm, id);
@@ -34,30 +47,30 @@ function panel(cv, t, x, y, w, h, title) {
 function header(cv, t, label, x, y, width, color = t.dim) {
     text(cv, label, x, y, width, 15, color, { align: 'right', font: 'bold' });
 }
-function trendPanel(cv, t, vm, x, y, w, h, title, rows, [firstLabel, secondLabel], colors) {
-    panel(cv, t, x, y, w, h, title);
+function trendPanel(cv, t, vm, x, w, h, title, rows, [firstLabel, secondLabel], colors, now, readouts) {
+    panel(cv, t, x, 0, w, h, title);
     const left = x + 18, end = x + w - 18;
     const top = 54, bottom = 12, gap = 6;
     const step = (h - top - bottom + gap) / rows.length, plotHeight = step - gap;
     const readoutX = left + 12, valueWidth = 70, labelSize = 18;
     const readoutHeight = Math.min(46, plotHeight - 6), readoutBg = withAlpha(t.panelBottom, 0.75);
-    header(cv, t, firstLabel, end - 144, y + 33, 64, colors[0]);
-    header(cv, t, secondLabel, end - 72, y + 33, 64, colors[1]);
-    header(cv, t, vm.model.settings.trendSeconds + ' s', end, y + 33, 64);
+    header(cv, t, firstLabel, end - 144, 33, 64, colors[0]);
+    header(cv, t, secondLabel, end - 72, 33, 64, colors[1]);
+    header(cv, t, vm.model.settings.trendSeconds + ' s', end, 33, 64);
     rows.forEach(([label, series, places], index) => {
-        const plotY = y + top + index * step, mid = plotY + plotHeight / 2;
-        sparkline(cv, t, vm, series, colors, left, plotY, end - left, plotHeight);
+        const plotY = top + index * step, mid = plotY + plotHeight / 2;
+        sparkline(cv, t, vm, series, colors, left, plotY, end - left, plotHeight, now);
         const labelWidth = Math.min(cv.textWidth(label, labelSize), valueWidth * 2);
         const readoutWidth = Math.max(labelWidth, series.length * valueWidth - 4);
         cv.roundRect(readoutX - 6, mid - readoutHeight / 2, readoutWidth + 12, readoutHeight, 5, readoutBg);
         text(cv, label, readoutX, mid - 4, readoutWidth, labelSize, t.text);
         series.forEach((id, i) => {
-            reading(cv, t, vm, id, readoutX + i * valueWidth, mid + 20, valueWidth - 4, number, colors[i], places, 24);
+            readouts.push({ id, x: readoutX + i * valueWidth, y: mid + 20, width: valueWidth - 4, color: colors[i], places });
         });
     });
 }
-function sparkline(cv, t, vm, ids, colors, x, y, w, h) {
-    const now = Date.now(), windowMs = vm.model.settings.trendSeconds * 1000, start = now - windowMs;
+function sparkline(cv, t, vm, ids, colors, x, y, w, h, now) {
+    const windowMs = vm.model.settings.trendSeconds * 1000, start = now - windowMs;
     cv.roundRect(x, y, w, h, 5, t.panelTop);
     const left = x + 6, top = y + 6, width = w - 12, height = h - 12;
     cv.line(left, top + height / 2, left + width, top + height / 2, 1, t.panelEdge);
@@ -113,7 +126,7 @@ function combustionPanel(cv, t, vm, x, y, w, h) {
         cylinders.forEach((cylinder, bank) => {
             const start = left + bank * (cell + gap), id = 'misfire' + cylinder;
             const timing = vm.demo ? { peak: demoCorrection(vm, cylinder), fresh: true } :
-                vm.bm3.cylinderTiming(cylinder, engine, now);
+                vm.timing.cylinderTiming(cylinder, engine, now);
             cv.roundRect(start, row, cell, step - 6, 5, t.panelTop);
             text(cv, 'C' + cylinder, start + 12, baseline, 46, 23, t.text, { font: 'bold' });
             reading(cv, t, vm, id, start + misfires, baseline, 90, right,
@@ -132,11 +145,27 @@ function combustionPanel(cv, t, vm, x, y, w, h) {
     });
 }
 
-function draw(cv, t, vm) {
+function draw(cv, t, vm, display) {
     const pad = 16, gap = 12, y = vm.contentTop, h = vm.contentBottom - y;
     const room = cv.w - pad * 2 - gap * 2, left = Math.round(room * 0.30), middle = Math.round(room * 0.37);
-    trendPanel(cv, t, vm, pad, y, left, h, 'TEMPERATURES · °F', temperatures, ['BANK 1', 'BANK 2'], [t.accent, t.accent2]);
-    trendPanel(cv, t, vm, pad + left + gap, y, middle, h, 'PRESSURES · PSI', pressures, ['ACTUAL', 'TARGET'], [t.accent, t.target]);
+    const now = Date.now(), seconds = vm.model.settings.trendSeconds;
+    if (trendsDue(now) || trendCache.model !== vm.model || trendCache.seconds !== seconds ||
+        trendCache.width !== cv.w || trendCache.height !== h || trendCache.scale !== cv.textScale || trendCache.theme !== t.name) {
+        const readouts = [];
+        const layer = makeLayer(left + gap + middle, h, (back) => {
+            trendPanel(back, t, vm, 0, left, h, 'TEMPERATURES · °F', temperatures,
+                ['BANK 1', 'BANK 2'], [t.accent, t.accent2], now, readouts);
+            trendPanel(back, t, vm, left + gap, middle, h, 'PRESSURES · PSI', pressures,
+                ['ACTUAL', 'TARGET'], [t.accent, '#f6df00'], now, readouts);
+        }, cv.textScale);
+        clearTrends(display);
+        trendCache = { layer, readouts, model: vm.model, at: now, seconds, width: cv.w, height: h,
+            scale: cv.textScale, theme: t.name };
+    }
+    cv.blit(trendCache.layer, pad, y);
+    for (const row of trendCache.readouts) {
+        reading(cv, t, vm, row.id, pad + row.x, y + row.y, row.width, number, row.color, row.places, 24);
+    }
     combustionPanel(cv, t, vm, pad + left + middle + 2 * gap, y, room - left - middle, h);
 }
-module.exports = { draw, ids };
+module.exports = { draw, ids, trendsDue, clearTrends };

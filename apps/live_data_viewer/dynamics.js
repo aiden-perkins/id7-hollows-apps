@@ -1,5 +1,5 @@
 'use strict';
-const { temperatureColor, text, get, calibrated, fmt } = require('./instruments');
+const { PEDAL_COLORS, temperatureColor, text, get, calibrated, fmt } = require('./instruments');
 
 // Fixed display scales.
 const MOTOR_TORQUE_FULL_SCALE_NM = 10;
@@ -78,7 +78,7 @@ function pedalStatus(cv, t, vm, id, title, cx, y, width) {
     const current = reading(vm, id), value = current.sample ? current.sample.value : null;
     const active = value === 'APPLIED' || value === 'ENGAGED';
     const changing = value === 'LOCKING' || value === 'RELEASING';
-    const activeColor = id === 'parkingBrake' ? t.crit : t.accel;
+    const activeColor = id === 'parkingBrake' ? PEDAL_COLORS.brake : PEDAL_COLORS.accelerator;
     const color = !current.live ? t.dim : changing ? t.warn : active ? activeColor : t.dim;
     cv.roundRect(cx - width / 2, y, width, 32, 6, active || changing ? color + '20' : t.panelTop);
     cv.strokeRoundRect(cx - width / 2, y, width, 32, 6, 1.5, color);

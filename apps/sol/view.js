@@ -1,6 +1,7 @@
 'use strict';
 
 const G = require('./kit/gauges');
+const { mix } = require('./kit/canvas');
 const { hex } = require('./scenes');
 const { MODES, EFFECTS } = require('./interior');
 const { PRESETS, presetFor } = require('./presets');
@@ -9,7 +10,8 @@ const { SWITCH_COMMANDS } = require('./vehicle');
 
 const TABS = ['Interior colors', 'Interior modes', 'Interior animations', 'Exterior control', 'Exterior animations'];
 const C = { bg: '#10151d', panel: '#171f2a', line: '#2e3a4a', soft: '#223042', text: '#f4f6fa', muted: '#acb9c9', accent: '#ffc56e', red: '#ff8e83' };
-const EXT_PAGES = [['outputs', 'Lamp outputs'], ['functions', 'Lamp functions'], ['switch', 'Factory switch']];
+const EXT_PAGES = [['switch', 'Factory switch'], ['functions', 'Lamp functions'], ['outputs', 'Lamp outputs']];
+const OUTPUT_SETTINGS = [[true, 'On', 'output-on'], [false, 'Off', 'output-off'], [null, 'Vehicle control', 'output-vehicle']];
 
 function text(cv, label, x, y, size, color, options) {
     cv.text(label, x, y, size, color || C.text, Object.assign({ literal: true }, options));
@@ -34,7 +36,17 @@ function slider(cv, data, tracks, group, index, label, value, max, ramp) {
     const y = 129 + index * 59, x = 226, w = 510, h = 43;
     text(cv, label, 60, y + 29, 24);
     text(cv, String(value) + (max === 100 ? '%' : ''), 821, y + 29, 25, C.text, { align: 'right', font: 'num' });
-    cv.rampRect(x, y + 11, w, 22, 7, ramp);
+    // Each new rampRect color pair consumes a renderer slot for the life of the app.
+    // Draw the changing gradient inline so dragging never exhausts those slots.
+    const top = y + 11, radius = 7, height = 22;
+    cv.roundRect(x, top, 2 * radius, height, radius, ramp[0]);
+    cv.roundRect(x + w - 2 * radius, top, 2 * radius, height, radius, ramp[1]);
+    for (let left = radius; left < w - radius; left += 4) {
+        // Overlap adjacent colors so fractional display scaling cannot open seams.
+        const width = Math.min(8, w - radius - left);
+        cv.fillRect(x + left, top, width, height, mix(ramp[0], ramp[1], (left + 2) / w));
+    }
+    cv.strokeRoundRect(x, top, w, height, radius, 1, '#596779');
     const thumb = x + w * value / max;
     cv.roundRect(thumb - 8, y + 3, 16, 38, 7, C.bg);
     cv.roundRect(thumb - 5, y + 5, 10, 34, 5, '#ffffff');
@@ -118,47 +130,75 @@ function grid(items, drawButton) {
     items.forEach((item, i) => drawButton(item, 30 + i % 4 * 388, 130 + Math.floor(i / 4) * 84));
 }
 
+function factoryButton(cv, data, command, x, y, label) {
+    const { vehicle, exterior } = data;
+    const available = vehicle.switchAvailable();
+    const selected = available && vehicle.switchSelected(command);
+    const known = command.field && available && typeof vehicle.lightSwitch[command.field] === 'boolean';
+    const caption = known ? label + (selected ? ' / On' : ' / Off') : label;
+    button(cv, x, y, 376, 72, caption, data.act(() => exterior.setFactorySwitch(command, !selected)), 'switch-' + command.id,
+        { selected, disabled: exterior.factoryPending || !vehicle.switchAllowed(command) });
+}
+
 function exteriorControl(cv, data) {
     const { exterior, state, vehicle } = data;
-    const blocked = !!exterior.blocked(), busy = exterior.busy || exterior.active;
+    const busy = exterior.busy || exterior.active;
     EXT_PAGES.forEach(([id, label], i) => {
         button(cv, 30 + i * 250, 58, 232, 51, label, data.act(() => data.selectExterior(id)), 'ext-' + id, { selected: state.exterior === id });
     });
     if (state.exterior !== 'switch') {
-        button(cv, 1288, 58, 282, 51, 'Detect lamps', data.act(() => exterior.detect()), 'detect-lamps', { disabled: busy || blocked });
+        button(cv, 1288, 58, 282, 51, 'Detect lamps', data.act(() => exterior.detect()), 'detect-lamps',
+            { disabled: busy || !!exterior.blocked('scan') });
     }
 
     if (state.exterior === 'switch') {
-        grid(SWITCH_COMMANDS, (command, x, y) => {
-            button(cv, x, y, 376, 72, command.label, data.act(() => vehicle.setSwitch(command)), 'switch-' + command.id,
-                { selected: vehicle.switchSelected(command), disabled: busy || !vehicle.switchAllowed(command) });
-        });
+        grid(SWITCH_COMMANDS, (command, x, y) => factoryButton(cv, data, command, x, y, command.label));
         return;
     }
 
     if (state.exterior === 'functions') {
-        if (exterior.strobe.kind !== 'fn') {
-            text(cv, 'Timed lamp functions require a compatible body controller.', 33, 169, 25, C.muted);
-            return;
-        }
+        const blocked = !!exterior.blocked();
+        const supported = exterior.scanned && exterior.strobe.kind === 'fn';
+        const job = exterior.functionJob;
         grid(FUNCTIONS, ([id, label], x, y) => {
-            button(cv, x, y, 376, 72, label, data.act(() => exterior.pulse(id)), 'lamp-' + id, { disabled: busy || blocked });
+            const current = job && job.name === id;
+            const factory = SWITCH_COMMANDS.find((command) => command.lampFunction === id);
+            if (!current && factory && vehicle.switchOperable(factory)) {
+                factoryButton(cv, data, factory, x, y, factory.label + ' (iDrive)');
+                return;
+            }
+            const on = current && job.accepted && !job.finishing && !job.cancelled;
+            const caption = supported ? label + (on ? ' / On' : current ? ' / …' : ' / Off') : label;
+            button(cv, x, y, 376, 72, caption, data.act(() => exterior.setFunction(id, !current)), 'lamp-' + id,
+                { selected: on, disabled: current ? job.finishing || job.cancelled : !supported || busy || blocked });
         });
-        text(cv, 'Tap a lamp to pulse it briefly.', 32, 421, 24, C.muted);
+        const hint = supported ? 'One diagnostic hold at a time while parked. Off returns it to the vehicle.' :
+            exterior.scanned ? 'The controller did not report diagnostic lamp functions.' : 'Select Detect lamps to check for parked diagnostic controls.';
+        text(cv, vehicle.switchNote || hint, 32, 421, 24, C.muted);
         return;
     }
 
     if (!exterior.outputs.length) {
-        text(cv, 'Individual outputs appear when the body controller reports them.', 33, 169, 25, C.muted);
+        const hint = exterior.scanned ? 'The controller did not report individual lamp outputs.' : 'Select Detect lamps to find individual outputs.';
+        text(cv, hint, 33, 169, 25, C.muted);
         return;
     }
     grid(exterior.outputs, ([id, label], x, y) => {
-        button(cv, x, y, 376, 72, label, data.act(() => data.selectOutput(id)), 'output-' + id, { selected: state.output === id });
+        const on = exterior.outputState(id);
+        button(cv, x, y, 376, 72, label + (on === undefined ? '' : on ? ' / On' : ' / Off'),
+            data.act(() => data.selectOutput(id)), 'output-' + id, { selected: state.output === id });
     });
-    const selected = exterior.outputs.find(([id]) => id === state.output);
-    text(cv, selected ? selected[1] + ' / 3-second test' : 'Select an output to test', 33, 374, 26, C.text, { font: 'bold' });
-    button(cv, 984, 336, 279, 59, 'Turn on', data.act(() => exterior.testOutput(state.output, true)), 'output-on', { disabled: !selected || busy || blocked });
-    button(cv, 1276, 336, 294, 59, 'Turn off', data.act(() => exterior.testOutput(state.output, false)), 'output-off', { disabled: !selected || busy || blocked });
+    const output = state.output, selected = exterior.outputs.find(([id]) => id === output);
+    text(cv, selected ? selected[1] : 'Select a lamp output', 33, 374, 26, C.text, { font: 'bold' });
+    const enabled = exterior.canSetOutput(output), value = exterior.outputState(output);
+    OUTPUT_SETTINGS.forEach(([on, label, key], i) => {
+        const select = data.act(() => {
+            if (state.output === output) return exterior.setOutput(output, on);
+        });
+        button(cv, 769 + 270 * i, 336, 261, 59, label, select, key, {
+            disabled: !enabled, selected: !!selected && (on === null ? value === undefined : value === on),
+        });
+    });
 }
 
 function patternGraphic(cv, x, y, pattern) {
@@ -181,16 +221,17 @@ function exteriorAnimations(cv, data) {
         text(cv, name, x + 26, 117, 39, C.text, { font: 'bold' });
         patternGraphic(cv, x + 14, 145, id);
         description.forEach((line, row) => text(cv, line, x + 27, 256 + row * 26, 23, C.muted));
-        button(cv, x + 26, 306, 452, 60, active ? exterior.busy ? 'Running' : 'Selected' : 'Start',
-            data.act(() => exterior.startPattern(id)), 'pattern-' + id,
-            { selected: active, disabled: blocked || exterior.active || exterior.busy || !exterior.canPattern(id) });
+        button(cv, x + 26, 306, 452, 60, active ? 'On' : 'Off',
+            data.act(() => exterior.setPattern(id, !active)), 'pattern-' + id,
+            { selected: active, disabled: !active && (blocked || exterior.active || exterior.busy || !exterior.canPattern(id)) });
     });
     text(cv, 'Repeats while parked, with cooldowns between runs.', 33, 429, 23, C.muted);
     if (exterior.strobe.head && !exterior.strobe.high) {
         button(cv, 1248, 400, 322, 47, 'Learn high beams', data.act(() => exterior.learn()), 'learn-high',
-            { disabled: blocked || exterior.busy || exterior.active });
+            { disabled: !!exterior.blocked('learn') || exterior.busy || exterior.active });
     } else if (!exterior.strobe.kind) {
-        button(cv, 1288, 400, 282, 47, 'Detect lamps', data.act(() => exterior.detect()), 'detect-effects', { disabled: blocked || exterior.busy });
+        button(cv, 1288, 400, 282, 47, 'Detect lamps', data.act(() => exterior.detect()), 'detect-effects',
+            { disabled: !!exterior.blocked('scan') || exterior.busy });
     }
 }
 
@@ -200,12 +241,17 @@ function render(cv, theme, data) {
     cv.clear(C.bg);
     [colors, modes, interiorAnimations, exteriorControl, exteriorAnimations][state.page](cv, data, tracks);
     cv.fillRect(30, 458, 1540, 1, C.line);
-    let status = state.page < 3 ? interior.status() : exterior.status();
-    if (state.page === 1 && vehicle.mode === null) status = 'Waiting for driving mode';
-    if (state.page < 3 && exterior.busy && !interior.blocked()) status = 'Cabin updates paused during exterior diagnostics';
-    if (state.page === 3 && state.exterior === 'switch') {
-        status = vehicle.switchNote || (vehicle.switchAvailable() ? 'The vehicle controls which switches are available' : 'Factory light switch unavailable');
-    }
+    let status;
+    if (state.page < 3) {
+        status = interior.status();
+        if (state.page === 1 && vehicle.mode === null) status = 'Waiting for driving mode';
+        if (exterior.busy && !interior.blocked()) status = 'Cabin updates paused during exterior diagnostics';
+    } else if (state.page === 3 && exterior.factoryPending) {
+        status = 'Applying factory light switch';
+    } else if (state.page === 3 && state.exterior === 'switch') {
+        if (exterior.active && vehicle.switchAvailable()) status = 'Selecting a factory switch returns the lamps to the vehicle';
+        else status = vehicle.switchNote || (vehicle.switchAvailable() ? 'The vehicle controls which switches are available' : 'Factory light switch unavailable');
+    } else status = exterior.status();
     text(cv, status, 33, 498, 25, C.muted);
     if (exterior.active) button(cv, 1262, 466, 308, 48, 'Stop exterior', data.act(() => exterior.stop()), 'stop-exterior', { danger: true });
     G.frame(cv, theme, TABS, state.page, []);

@@ -1,10 +1,15 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-function currentPage(page) {
-    if (page === 'temperatures' || page === 'health') return 'status';
-    if (page === 'dynamics') return 'driving';
-    return page;
+function normalizeSettings(values) {
+    values.section = ['status', 'temperatures', 'health'].includes(values.section) ? 'status' : 'driving';
+    // Both the kit and the model merge this file on upgrade.
+    delete values.refreshMs;
+    delete values.theme;
+    delete values.colorTheme;
+    delete values.order;
+    delete values.categoryOrder;
+    Object.keys(values).filter((key) => key !== 'bm3Engine' && key.startsWith('bm3')).forEach((key) => { delete values[key]; });
 }
 class Storage {
     constructor(dir) { this.dir = dir; this.error = ''; this.blocked = false; this.serial = 0; }
@@ -33,7 +38,7 @@ class Storage {
             let saved = {};
             try { saved = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
             const next = Object.assign({}, saved, value);
-            delete next.refreshMs;
+            normalizeSettings(next);
             fs.writeFileSync(file + '.tmp', JSON.stringify(next, null, 2) + '\n');
             fs.renameSync(file + '.tmp', file); this.error = '';
         } catch (e) { this.error = 'Settings save failed: ' + e.message; throw new Error(this.error); }
@@ -46,4 +51,4 @@ class Storage {
         return 'snapshots/' + name;
     }
 }
-module.exports = { Storage, currentPage };
+module.exports = { Storage, normalizeSettings };

@@ -1,5 +1,5 @@
 'use strict';
-const { RPM_MAX, RPM_REDLINE, rpmColor, temperatureColor, text, get, fmt } = require('./instruments');
+const { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, temperatureColor, text, get, fmt } = require('./instruments');
 const { chassis, gMeter, pedalStatus, physical, liveRaw } = require('./dynamics');
 
 const LITRES_PER_US_GALLON = 3.785411784;
@@ -13,9 +13,9 @@ const BARS = [
     { id: 'torque', label: 'TORQUE', unit: 'lb-ft', shownUnit: 'lb-ft', max: 1000, places: 0 },
     { id: 'boost', label: 'BOOST', unit: 'psi', shownUnit: 'PSI', max: 32, places: 1 },
     { id: 'brakePressure', label: 'BRAKE', unit: 'bar', shownUnit: 'bar', max: 84, places: 1,
-        color: 'crit', pedal: true, rawId: 'brakeStatus' },
+        color: PEDAL_COLORS.brake, pedal: true, rawId: 'brakeStatus' },
     { id: 'acceleratorNative', label: 'ACCEL', unit: '%', shownUnit: '%', max: 100, places: 0,
-        color: 'accel', pedal: true, fallback: 'accelerator' },
+        color: PEDAL_COLORS.accelerator, pedal: true },
 ];
 function rpmRedline(cv, t, x, width, yAt, current) {
     const top = yAt(RPM_MAX), bottom = yAt(RPM_REDLINE);
@@ -42,29 +42,35 @@ function shiftMarkers(cv, t, vm, x, width, yAt, rpm) {
         cv.line(from, y, to, y, 2, predicted > RPM_MAX ? t.crit : color);
     }
 }
+function barReading(vm, field) {
+    if (field.id === 'acceleratorNative') {
+        const signal = get(vm, field.id);
+        if (signal.state !== 'live') return { value: null, live: false, text: 'no data', unit: '' };
+        if (typeof signal.value !== 'number') return { value: null, live: true, text: signal.value, unit: '' };
+        return { value: signal.value, live: true, text: signal.value.toFixed(field.places).replace(/^-0$/, '0'), unit: field.shownUnit };
+    }
+    const raw = field.rawId ? liveRaw(vm, field.rawId) : null;
+    if (raw !== null) return { value: raw, live: true, text: fmt(raw, 0), unit: 'RAW', max: vm.model.definitions[field.rawId].invalidFrom - 1 };
+    const current = physical(vm, field.id, field.unit);
+    const value = current.value === null || field.pedal ? current.value : Math.max(0, current.value);
+    return { value, live: current.live, text: fmt(value, field.places), unit: field.shownUnit };
+}
 function bars(cv, t, vm, box) {
     const column = box.w / BARS.length, width = 48;
     const top = box.y + 96, bottom = box.y + box.h - 8;
     BARS.forEach((field, index) => {
         const cx = box.x + column * (index + 0.5), x = cx - width / 2;
-        const raw = field.rawId ? liveRaw(vm, field.rawId) : null;
-        let current = raw === null ? physical(vm, field.id, field.unit) : { value: raw, live: true };
-        if (!current.live && field.fallback) {
-            const fallback = physical(vm, field.fallback, field.unit);
-            if (fallback.live || current.value === null) current = fallback;
-        }
-        // Preserve signed physical samples in the model, as with the previous performance dials.
-        const value = current.value === null || field.pedal ? current.value : Math.max(0, current.value);
+        const current = barReading(vm, field), value = current.value;
         const rpm = field.id === 'rpm';
-        const color = current.live ? (t[field.color] || t.accent) : t.dim;
+        const color = current.live ? field.color || t.accent : t.dim;
         const readoutColor = rpm && current.live ? rpmColor(t, value) : color;
-        const shown = fmt(value, raw === null ? field.places : 0), options = { align: 'center', font: 'num' };
+        const shown = current.text, options = { align: 'center', font: 'num' };
         const size = Math.min(34, 34 * (column - 8) / Math.max(1, cv.textWidth(shown, 34, options)));
         text(cv, field.label, cx, box.y + 22, column - 4, 16, t.dim, { align: 'center', font: 'bold' });
         text(cv, shown, cx, box.y + 60, column - 8, size, readoutColor, options);
-        text(cv, raw === null ? field.shownUnit : 'RAW', cx, box.y + 83, column - 8, 17, t.dim, { align: 'center' });
+        text(cv, current.unit, cx, box.y + 83, column - 8, 17, t.dim, { align: 'center' });
         cv.roundRect(x, top, width, bottom - top, 6, t.track);
-        const max = raw === null ? field.max : vm.model.definitions[field.rawId].invalidFrom - 1;
+        const max = current.max || field.max;
         const yAt = (v) => bottom - 3 - (bottom - top - 6) * Math.max(0, Math.min(1, v / max));
         const y = yAt(value || 0), height = bottom - 3 - y;
         if (height > 0) cv.roundRect(x + 3, y, width - 6, height, Math.min(4, height / 2), color);
@@ -112,9 +118,9 @@ function exhaust(cv, t, vm, x, y) {
     });
     [['open', 'Open'], ['closed', 'Closed'], ['oem', 'OEM']].forEach(([mode, label], index) => {
         const bx = x + 144 + index * 168, by = y + 22, selected = vm.exhaustMode === mode;
-        cv.roundRect(bx, by, 160, 56, 7, selected ? t.target + '28' : t.panelTop);
-        cv.strokeRoundRect(bx, by, 160, 56, 7, 1.5, selected ? t.target : t.tick);
-        text(cv, label, bx + 80, by + 36, 148, 25, selected ? t.target : t.text, { align: 'center', font: 'bold' });
+        cv.roundRect(bx, by, 160, 56, 7, selected ? t.accent2 + '28' : t.panelTop);
+        cv.strokeRoundRect(bx, by, 160, 56, 7, 1.5, selected ? t.accent2 : t.tick);
+        text(cv, label, bx + 80, by + 36, 148, 25, selected ? t.accent2 : t.text, { align: 'center', font: 'bold' });
         cv.targets.push({ key: 'exhaust' + label, x: bx, y: by, w: 160, h: 56,
             run: () => vm.setExhaust(mode) });
     });

@@ -3,13 +3,15 @@ const D = require('./definitions');
 const definitionsById = {};
 D.definitions.forEach((d) => { definitionsById[d.id] = d; });
 class Model {
-    constructor(storage, changed, saveFailed) {
+    constructor(storage, changed, saveFailed, displayed) {
         this.storage = storage; this.changed = changed; this.saveFailed = saveFailed; this.settings = storage.loadSettings();
+        this.displayed = displayed;
         this.definitions = definitionsById;
         this.startedAt = Date.now(); this.readings = {}; this.active = new Set();
+        this.routes = new Map(); this.derived = [];
         D.definitions.forEach((d) => { this.readings[d.id] = {
             decoded: { state: d.source || d.dependsOn ? 'waiting' : 'unavailable', note: d.source || d.dependsOn ? 'Select the category to collect data' : d.notes },
-            raw: null, at: 0, lastValid: null, arrivals: [], samples: 0, history: [], min: null, max: null,
+            raw: null, at: 0, lastValid: null, samples: 0, history: [], min: null, max: null,
             collecting: false, transport: null, breakNext: true,
         }; });
     }
@@ -23,12 +25,34 @@ class Model {
         }
         this.changed();
     }
-    activate(ids) {
+    activate(ids, visibleIds = ids) {
         this.active = new Set(ids);
+        const visible = new Set(visibleIds);
+        this.routes.clear();
+        this.derived = D.definitions.filter((d) => d.dependsOn && this.active.has(d.id));
         D.definitions.forEach((d) => {
             const r = this.readings[d.id], collecting = !!(d.source || d.dependsOn) && this.active.has(d.id);
-            if (r.collecting !== collecting) { this.gap(r); r.arrivals = []; }
+            if (r.collecting !== collecting) this.gap(r);
             r.collecting = collecting;
+            if (!collecting || !d.source) return;
+            const source = D.sourceKey(d);
+            for (const key of [source, source + '/' + d.field]) {
+                if (!this.routes.has(key)) this.routes.set(key, { direct: [] });
+                this.routes.get(key).direct.push(d);
+            }
+        });
+        // Index each field delivery and provider status change once. Definitions list inputs
+        // before their dependents, including chains such as RPM -> horsepower -> axle power.
+        this.routes.forEach((route) => {
+            const affected = new Set(route.direct.map((d) => d.id));
+            route.derived = [];
+            for (const d of this.derived) {
+                if (d.dependsOn.some((id) => affected.has(id))) {
+                    route.derived.push(d);
+                    affected.add(d.id);
+                }
+            }
+            route.visible = Array.from(affected).some((id) => visible.has(id));
         });
         this.changed();
     }
@@ -41,29 +65,46 @@ class Model {
         const cutoff = Date.now() - 600000;
         while (r.history.length && (r.history[0].at < cutoff || r.history.length > 1201)) r.history.shift();
     }
+    differsFromDisplay(d, next) {
+        if (!this.displayed) return true;
+        const prior = this.displayed.get(d.id);
+        return !!prior && (prior.state !== next.state || next.state === 'live' &&
+            (prior.value !== next.value || prior.unit !== next.unit || prior.sourceId !== next.sourceId ||
+                prior.lateral !== next.lateral || prior.longitudinal !== next.longitudinal));
+    }
     transport(key, field, state, note) {
-        D.definitions.filter((d) => D.sourceKey(d) === key && (!field || d.field === field)).forEach((d) => {
+        const route = this.routes.get(field ? key + '/' + field : key);
+        if (!route) return;
+        const now = Date.now();
+        let redraw = false;
+        route.direct.forEach((d) => {
             const r = this.readings[d.id];
-            if (!r.collecting) return;
-            r.transport = { state, note }; r.arrivals = []; this.gap(r);
+            r.transport = { state, note }; this.gap(r);
+            if (route.visible && this.differsFromDisplay(d, r.transport)) redraw = true;
         });
-        D.definitions.filter((d) => d.dependsOn && this.readings[d.id].collecting).forEach((d) => {
-            if (this.derivedValue(d, Date.now()).state !== 'live') this.gap(this.readings[d.id]);
+        route.derived.forEach((d) => {
+            const next = this.derivedValue(d, now);
+            if (next.state !== 'live') this.gap(this.readings[d.id]);
+            if (route.visible && this.differsFromDisplay(d, next)) redraw = true;
         });
-        this.changed();
+        if (redraw) this.changed();
     }
     receive(key, field, raw, arrivalKind) {
+        const route = this.routes.get(key + '/' + field);
+        if (!route) return;
         const now = Date.now();
-        D.definitions.filter((d) => D.sourceKey(d) === key && d.field === field).forEach((d) => {
+        route.direct.forEach((d) => {
             const r = this.readings[d.id];
-            if (!r.collecting) return;
             if (r.at && now - r.at > d.staleMs) this.gap(r);
-            r.raw = raw; r.at = now; r.samples++; r.arrivals.push(now); r.arrivals = r.arrivals.slice(-60);
+            r.raw = raw; r.at = now; r.samples++;
             r.arrivalKind = arrivalKind; r.transport = null; r.decoded = D.decode(d, raw);
             this.record(d, r, now);
         });
-        this.updateDerived(now);
-        this.changed();
+        this.updateDerived(now, route.derived);
+        if (route.visible) {
+            const differs = (d) => this.differsFromDisplay(d, this.readings[d.id].decoded);
+            if (route.direct.some(differs) || route.derived.some(differs)) this.changed(field);
+        }
     }
     boostFromDme() {
         if (!this.readings.boostAbsolute.collecting || this.settings.boostSource === 'fes') return false;
@@ -213,8 +254,8 @@ class Model {
             quality: 'Derived: crankshaft Nm × rpm × 2π / 60 / 745.6998715822702; delivery skew ' +
                 Math.abs(rpm.at - torque.at) + ' ms (local arrivals, not synchronized vehicle timestamps)' };
     }
-    updateDerived(now) {
-        D.definitions.filter((d) => d.dependsOn && this.readings[d.id].collecting).forEach((d) => {
+    updateDerived(now, definitions = this.derived) {
+        definitions.forEach((d) => {
             const r = this.readings[d.id], inputs = d.dependsOn.map((id) => this.readings[id]);
             r.raw = {};
             d.dependsOn.forEach((id, index) => { r.raw[id] = { value: inputs[index].raw, receivedAt: inputs[index].at || null }; });
@@ -228,7 +269,7 @@ class Model {
             if (r.inputSignature === signature) return;
             if (r.at && now - r.at > d.staleMs) this.gap(r);
             r.inputSignature = signature; r.at = now; r.samples++;
-            r.arrivals.push(now); r.arrivals = r.arrivals.slice(-60); r.arrivalKind = 'derived';
+            r.arrivalKind = 'derived';
             this.record(d, r, now);
         });
     }

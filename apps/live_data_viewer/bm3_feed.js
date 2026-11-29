@@ -1,28 +1,24 @@
 'use strict';
 const { NRC, hex } = require('./kit/diag');
-const channels = require('./bm3_channels');
 const catalog = require('./bm3_catalog');
 
 // Recovered from Mobile_amd64.dll, SHA-256 recorded in bm3_catalog.js:
-// 18103cec0: DID/position/width; 18103d2e0: address/size; 181049c20..18104a700: 2C/22.
-// Ordinary values are BE (18103ef20); RAM uses cm.bigEndian (18103e5a0).
-const POLL_MS = 250, POLL_DEADLINE_MS = 1200, SETUP_DEADLINE_MS = 4500;
+// 18103d2e0: address/size; 181049c20..18104a700: 2C/22; 18103e5a0: RAM endianness.
+const POLL_DEADLINE_MS = 1200, SETUP_DEADLINE_MS = 4500;
 const MIN_FRESH_MS = 1500, MAX_FRESH_MS = 6000;
 const RETRY_MS = 250, MAX_RETRY_MS = 5000;
-const ORDINARY_DID = 0xF300, RAM_DIDS = [0xF301, 0xF302];
+const RAM_DIDS = [0xF301, 0xF302];
 const ROM_MARKER_BYTES = 255;
 const ROM_READ_FALLBACK_NRCS = [0x11, 0x12, 0x13, 0x31];
-const UNSUPPORTED_NRCS = [0x11, 0x12, 0x31];
-const CORRECTION_IDS = [32, 33, 34, 35], STATUS_POLL_MS = 500;
-const ORDINARY_CHANNELS = channels.filter((channel) => channel.id < 23);
-const RAM_CHANNELS = channels.filter((channel) => channel.id >= 23);
+const LOCAL_CYLINDERS = [1, 2, 3, 4], STATUS_POLL_MS = 500;
 const normalize = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
 const word = (n) => [Math.floor(n / 256) & 255, n & 255];
 const address = (n) => [Math.floor(n / 16777216) & 255, Math.floor(n / 65536) & 255,
     Math.floor(n / 256) & 255, n & 255];
+function timingFresh(sample, now) { return !!sample && now <= sample.expiresAt && Math.abs(sample.value) <= 90; }
 function fault(message, kind, phase) { return Object.assign(new Error(message), { kind, phase }); }
 function retryable(error) {
-    return error.busy || ['timeout', 'occupied'].includes(error.kind) || [0x21, 0x22].includes(error.nrc) ||
+    return error.busy || ['queue', 'timeout', 'occupied'].includes(error.kind) || [0x21, 0x22].includes(error.nrc) ||
         /TEMPORARILY_NOT_ACCEPTED|BUSY|TIMED OUT|TIMEOUT/i.test(error.message);
 }
 function retryDelay(failures, error) {
@@ -59,91 +55,62 @@ function customRom(marker) {
     if (marker.startsWith('BM3_')) throw fault('Unrecognized BM3 CustomROM marker layout', 'marker', 'Parse ROM');
     return null;
 }
-function scalar(d, ram) {
-    if (![1, 2, 4].includes(d.bytes)) return false;
-    if (!ram) return [d.factor, d.div, d.add].every((n) => Number.isFinite(Number(n))) && Number(d.div) !== 0;
-    const cm = d.cm, c = cm && cm.coeffs;
-    return !(d.m && d.m.arraySize > 1) && cm && cm.type === 'RAT_FUNC' && Array.isArray(c) && c.length === 6 &&
+function supportedConversion(cm) {
+    const c = cm && cm.coeffs;
+    return cm && cm.type === 'RAT_FUNC' && Array.isArray(c) && c.length === 6 &&
         c.every(Number.isFinite) && c[0] === 0 && c[3] === 0 && c[4] === 0 && c[1] !== 0;
 }
-function rawValue(bytes, at, d, ram) {
+function rawValue(bytes, at, d) {
     let value = 0;
-    const little = ram && !(d.cm && d.cm.bigEndian);
+    const little = !d.cm.bigEndian;
     for (let i = 0; i < d.bytes; i++) value = value * 256 + bytes[at + (little ? d.bytes - 1 - i : i)];
     if (d.signed && value >= Math.pow(2, d.bytes * 8 - 1)) value -= Math.pow(2, d.bytes * 8);
     // JS bitwise operations are signed; restore the full unsigned mask result.
     if (d.bitmask) value = ((value >>> 0) & (d.bitmask >>> 0)) >>> 0;
-    if (ram) return (value * d.cm.coeffs[5] - d.cm.coeffs[2]) / d.cm.coeffs[1];
-    return value * Number(d.factor) / Number(d.div) + Number(d.add);
+    return (value * d.cm.coeffs[5] - d.cm.coeffs[2]) / d.cm.coeffs[1];
 }
 function correctionEntries(definitions, allowSixSlots) {
     const candidates = definitions.filter((d) => normalize(d.name) === '(ram) ignition timing corr. cyl.');
     if (candidates.length !== 1) return [];
     const d = candidates[0], m = d.m, start = parseInt(d.pid, 16);
     if (!m || m.label !== 'Dzw_kr' || m.dataType !== 'SWORD' || m.matrixDim !== m.arraySize + ' 1 1' ||
-        d.bytes !== 2 || !d.signed || !scalar(Object.assign({}, d, { m: null }), true) ||
+        d.bytes !== 2 || !d.signed || !supportedConversion(d.cm) ||
         !['deg', '°'].includes(d.cm.unit) || !Number.isSafeInteger(start) || start < 0) return [];
     // The N63TU3 has four cylinders per DME. The V8 BM3 log shows
     // correction streams for local slots 1–4 on both DMEs.
     if (m.arraySize !== 4 && !(allowSixSlots && m.arraySize === 6)) return [];
     if (start + m.arraySize * d.bytes > 0x100000000) return [];
-    return CORRECTION_IDS.map((id, index) => ({ id,
+    return LOCAL_CYLINDERS.map((id, index) => ({ id,
         d: Object.assign({}, d, { pid: (start + index * d.bytes).toString(16) }) }));
 }
-function needsAmbient(entry) {
-    return channels[entry.id].unit === 'psig' && entry.id !== 25 && !entry.d.forceAbsolute;
-}
-function displayValue(value, entry, ambient) {
-    const d = entry.d, unit = d.units || d.cm && d.cm.unit || '', output = channels[entry.id].unit;
-    if (output === 'psig') {
-        const scale = { hPa: 0.0145, kPa: 0.145, MPa: 145, bar: 14.5038 }[unit];
-        if (!scale) return NaN;
-        // BMWtchbas_p_Dif_sw is explicitly target minus actual pressure in the
-        // recovered A2L description: a difference must not lose atmospheric pressure twice.
-        if (needsAmbient(entry)) {
-            if (!Number.isFinite(ambient)) return NaN;
-            value -= ambient / ({ hPa: 1, kPa: 10, MPa: 10000, bar: 1000 }[unit]);
-        }
-        return value * scale;
-    }
-    if (output === 'F') return ['C', '°C', '° C'].includes(unit) ? value * 9 / 5 + 32 : unit === 'F' ? value : NaN;
-    if (output === 'mph') return unit === 'km/h' ? value * 0.621371 : unit === 'mph' ? value : NaN;
-    if (output === 'rpm' || output === '1/min') return ['rpm', '1/min'].includes(unit) ? value : NaN;
-    if (output === 'deg') return ['deg', '°'].includes(unit) ? value : NaN;
-    if (output === 'deg KW' || output === 'degKW')
-        return ['deg KW', 'degKW', 'Grad KW', '°KW', '° KW'].includes(unit) ? value : NaN;
-    if (output === '-' && unit === '') return value;
-    return unit === output ? value : NaN;
-}
 
-class Bm3Feed {
+class StatusTiming {
     constructor(ctx, diagnostic, changed) {
         this.ctx = ctx; this.diagnostic = diagnostic; this.changed = changed;
         this.run = null; this.task = null; this.timingEngine = null;
         this.identities = new Map(); this.uncertainSlots = new Map();
         this.banks = [0x12, 0x13].map((target) => ({ target, timingPeaks: {}, timingRom: null }));
-        this._resetBanks('Inactive');
+        this._resetBanks();
     }
-    _resetBanks(status) {
+    _resetBanks() {
         this.banks.forEach((bank) => Object.assign(bank, {
-            status, rom: null, samples: {}, reasons: {}, pressure: {}, ambient: null, groups: [], issues: new Map(),
+            rom: null, samples: {}, reasons: {}, issues: new Map(),
         }));
     }
-    start(engine, { timingOnly = false } = {}) {
-        if (this.task) throw new Error('Previous BM3 acquisition has not drained');
-        const run = { engine, timingOnly, trackTiming: /^[NS]63/.test(engine),
-            active: true, connection: null, waiters: new Set() };
-        if (run.trackTiming && this.timingEngine !== engine) {
+    start(engine) {
+        if (this.task) throw new Error('Previous Car Status timing session has not drained');
+        const run = { engine, active: true, connection: null, waiters: new Set() };
+        if (this.timingEngine !== engine) {
             this.timingEngine = engine;
             this.banks.forEach((bank) => { bank.timingPeaks = {}; bank.timingRom = null; });
         }
         this.run = run;
-        this._resetBanks('Connecting');
-        this.ctx.log.info('BM3 ' + this.ctx.spec.version + ' / ' + engine + ' / ' + (timingOnly ? 'timing' : 'full'));
+        this._resetBanks();
+        this.ctx.log.info('Car Status timing / ' + engine);
         this.task = this._run(run).catch((error) => {
             if (run.active) {
-                this._resetBanks(error.message);
-                this.ctx.log.warn('BM3: ' + error.message);
+                this._resetBanks();
+                this.ctx.log.warn('Car Status timing: ' + error.message);
             }
         }).then(() => {
             run.active = false;
@@ -157,35 +124,22 @@ class Bm3Feed {
             this.run.active = false;
             this._wake(this.run);
         }
-        this._resetBanks('Inactive');
+        this._resetBanks();
         if (this.task) await this.task;
         this.changed();
     }
     cylinderTiming(cylinder, engine, now) {
         if (engine !== this.timingEngine) return { peak: null, fresh: false };
-        // Keep the existing Car Status bank mapping. BM3's grid uses DME-local slots.
-        const bank = this.banks[cylinder <= 4 ? 0 : 1], id = CORRECTION_IDS[(cylinder - 1) % 4];
+        // Cylinders 1–4 and 5–8 use slots 1–4 on their respective DMEs.
+        const bank = this.banks[cylinder <= 4 ? 0 : 1], id = LOCAL_CYLINDERS[(cylinder - 1) % 4];
         const peak = bank.timingPeaks[id], sample = bank.samples[id];
-        const fresh = this.run && this.run.active && this.run.trackTiming && sample &&
-            now <= sample.expiresAt && Math.abs(sample.value) <= 90;
+        const fresh = this.run && this.run.active && timingFresh(sample, now);
         return { peak: Number.isFinite(peak) ? peak : null, fresh: !!fresh };
-    }
-    summary(bank, now) {
-        if (bank.status) return bank.status;
-        const ram = bank.groups.filter((group) => group.ram);
-        const count = ram.reduce((total, group) => total + group.entries.length, 0);
-        const rates = ram.filter((group) => group.expiresAt >= now && group.hz > 0).map((group) => group.hz);
-        // A group that updates faster must not hide the cadence of the other group.
-        const rate = rates.length === ram.length && rates.length ? ' / ' + Math.min(...rates).toFixed(1) + ' Hz' : '';
-        const issue = bank.issues.get('ram') || bank.issues.get('RAM seed') || bank.issues.get('expansion') ||
-            bank.issues.get('RAM expansion') || bank.issues.values().next().value;
-        return (bank.rom ? 'ROM ' + bank.rom + ' / ' : '') + (count ? count + ' RAM' + rate : 'RAM setup') +
-            (issue ? ' / ' + issue.message + (issue.retry ? ' / retrying' : '') : count ? '' : ' in progress');
     }
     _issue(bank, key, error, retry) {
         if (!error) {
             if (bank.issues.delete(key)) {
-                this.ctx.log.info('BM3 DME 0x' + hex(bank.target) + ' / ' + key + ' recovered');
+                this.ctx.log.info('Car Status DME 0x' + hex(bank.target) + ' / ' + key + ' recovered');
                 this.changed();
             }
             return;
@@ -202,7 +156,7 @@ class Bm3Feed {
             error.queueMs !== undefined && 'queued ' + error.queueMs + ' ms',
             error.elapsedMs !== undefined && 'elapsed ' + error.elapsedMs + ' ms',
         ].filter(Boolean);
-        this.ctx.log.info('BM3 DME 0x' + hex(bank.target) + ' / ' + message +
+        this.ctx.log.info('Car Status DME 0x' + hex(bank.target) + ' / ' + message +
             (details.length ? ' (' + details.join(', ') + ')' : '') + (retry ? ' / retrying' : ''));
         this.changed();
     }
@@ -210,7 +164,7 @@ class Bm3Feed {
         const previous = bank.reasons[id];
         if (previous && previous.kind === kind && previous.message === message) return;
         bank.reasons[id] = { kind, message };
-        this.ctx.log.info('BM3 DME 0x' + hex(bank.target) + ' / ' + channels[id].name + ': ' + message);
+        this.ctx.log.info('Car Status DME 0x' + hex(bank.target) + ' / timing correction, local cylinder ' + id + ': ' + message);
     }
     _active(session) { return session.run.active && session.run.connection === session.connection; }
     _wake(run) { Array.from(run.waiters).forEach((done) => done()); }
@@ -228,8 +182,9 @@ class Bm3Feed {
         const service = hex(sid) + (sid === 0x22 ? ' ' + data.map((value) => hex(value)).join('') :
             sid === 0x2C ? ' ' + hex(data[0]) + ' ' + hex(data[1]) + hex(data[2]) : '');
         try {
-            const reply = await this.diagnostic.requestBm3(session.connection, bank.target, sid, data, timeoutMs,
-                () => cleanup ? session.run.connection === session.connection : this._active(session));
+            const reply = await this.diagnostic.requestTiming(session.connection, bank.target, sid, data, timeoutMs,
+                () => cleanup ? session.run.connection === session.connection : this._active(session),
+                cleanup ? () => !session.run.active : null);
             const uds = reply.uds;
             if (uds[0] === 0x7F) {
                 const nrc = uds[2];
@@ -298,14 +253,13 @@ class Bm3Feed {
             }
         }
     }
-    async _define(session, bank, did, entries, ram, phase, marker = false) {
-        const identifier = ram ? /^[0-9a-f]{1,8}$/i : /^[0-9a-f]{1,4}$/i;
+    async _define(session, bank, did, entries, phase, marker = false) {
+        const identifier = /^[0-9a-f]{1,8}$/i;
         if (entries.some(({ d }) => !identifier.test(d.pid))) throw fault('Invalid measurement identifier', 'catalog', phase);
-        let data = [ram ? 2 : 1].concat(word(did));
-        if (ram) data.push(0x24);
+        const data = [2].concat(word(did), [0x24]);
         entries.forEach(({ d }) => {
             const id = parseInt(d.pid, 16);
-            data = data.concat(ram ? address(id).concat(word(d.bytes)) : word(id).concat([1, d.bytes]));
+            data.push(...address(id), ...word(d.bytes));
         });
         if (data.length > 240 || entries.reduce((sum, entry) => sum + entry.d.bytes, 0) > (marker ? ROM_MARKER_BYTES : 96)) {
             throw fault('Group exceeds payload budget', 'budget', phase);
@@ -327,7 +281,7 @@ class Bm3Feed {
         const readPhase = 'Read ' + label;
         let dynamicError;
         try {
-            await this._define(session, bank, did, [{ d: { pid, bytes: ROM_MARKER_BYTES } }], true, 'Define ' + label, true);
+            await this._define(session, bank, did, [{ d: { pid, bytes: ROM_MARKER_BYTES } }], 'Define ' + label, true);
             const { uds } = await this._request(session, bank, readPhase, 0x22, word(did), { length: ROM_MARKER_BYTES + 3 });
             return Buffer.from(uds.slice(3)).toString('latin1');
         } catch (error) {
@@ -379,59 +333,12 @@ class Bm3Feed {
         }
         return null;
     }
-    async _ordinary(session, bank) {
-        const definitions = catalog.engines[session.run.engine].map((id) => catalog.definitions[id]);
-        const entries = [];
-        let nextChannel = 0;
-        const group = await this._setup(session, bank, 'ordinary', async () => {
-            // Keep successful probes across transient failures during this connection.
-            for (; nextChannel < ORDINARY_CHANNELS.length; nextChannel++) {
-                const channel = ORDINARY_CHANNELS[nextChannel];
-                const candidates = definitions.filter((d) => normalize(d.name) === normalize(channel.name) && scalar(d, false));
-                let found;
-                for (const d of candidates) {
-                    try {
-                        const { uds } = await this._request(session, bank, 'Probe ' + channel.name, 0x22, word(parseInt(d.pid, 16)),
-                            { timeoutMs: POLL_DEADLINE_MS, allowRefusal: UNSUPPORTED_NRCS });
-                        if (uds[0] !== 0x7F && uds.length === 3 + d.bytes) { found = { id: channel.id, d }; break; }
-                    } catch (error) {
-                        if (!this._active(session) || retryable(error)) throw error;
-                        this._reason(bank, channel.id, 'error', error.message);
-                    }
-                }
-                if (found) entries.push(found);
-                else if (!bank.reasons[channel.id]) this._reason(bank, channel.id, 'unsupported', 'No supported, length-matched ordinary identifier');
-            }
-            if (!entries.length) throw fault('No supported ordinary identifiers', 'catalog', 'Ordinary channels');
-            const did = await this._vacant(session, bank, [ORDINARY_DID], 'Find ordinary slot');
-            return this._install(session, bank, did, entries, false, 'ordinary group');
-        });
-        if (group) await this._serve(session, bank, group);
-    }
-    _ramEntries(run, bank) {
-        const definitions = catalog.roms[bank.rom].map((id) => catalog.definitions[id]);
-        const corrections = correctionEntries(definitions, run.engine === 'N63T3');
-        const wanted = run.timingOnly ? CORRECTION_IDS.map((id) => channels[id]) : RAM_CHANNELS;
-        const entries = [];
-        for (const channel of wanted) {
-            const correction = corrections.find((entry) => entry.id === channel.id);
-            if (correction) { entries.push(correction); continue; }
-            const candidates = Array.from(new Set(definitions.filter((d) => normalize(d.name) === normalize(channel.name))));
-            if (candidates.length === 1 && scalar(candidates[0], true)) entries.push({ id: channel.id, d: candidates[0] });
-            else this._reason(bank, channel.id, 'unsupported', CORRECTION_IDS.includes(channel.id) ?
-                'No verified correction slot layout for this ROM and engine' : channel.id === 29 && candidates.length ?
-                    'Injection end-angle array element is unverified' : candidates.length > 1 ?
-                        'Multiple ROM sources without a verified selection' : candidates.length ?
-                            'Unsupported array or conversion' : 'No exact measurement definition in this ROM');
-        }
-        return entries;
-    }
     async _selectRamGroup(session, bank, candidates, name) {
         while (candidates.length && this._active(session)) {
             const entries = candidates.shift();
             const did = await this._vacant(session, bank, RAM_DIDS, 'Find slot for ' + name);
             try {
-                return await this._install(session, bank, did, entries, true, name);
+                return await this._install(session, bank, did, entries, name);
             } catch (error) {
                 if (!this._active(session)) return null;
                 // Isolate an entry or a group-size limit after an explicit length/range
@@ -453,18 +360,16 @@ class Bm3Feed {
             if (!this._active(session)) return null;
             if (bank.rom !== rom) {
                 bank.rom = rom;
-                this.ctx.log.info('BM3 DME 0x' + hex(bank.target) + ' / identified ROM ' + rom);
+                this.ctx.log.info('Car Status DME 0x' + hex(bank.target) + ' / identified ROM ' + rom);
                 this.changed();
             }
-            if (session.run.trackTiming && bank.timingRom !== bank.rom) {
+            if (bank.timingRom !== bank.rom) {
                 bank.timingRom = bank.rom; bank.timingPeaks = {};
             }
-            const entries = this._ramEntries(session.run, bank);
-            if (!entries.length) throw fault('No supported RAM channel definitions', 'catalog', 'Select RAM channels');
-            const seed = entries.filter((entry) => CORRECTION_IDS.includes(entry.id));
-            if (!seed.length) seed.push(entries.find(({ id }) => id === 38) || entries.find((entry) => !needsAmbient(entry)) || entries[0]);
-            const fallback = entries.filter((entry) => !seed.includes(entry)).map((entry) => [entry]);
-            const group = await this._selectRamGroup(session, bank, [seed].concat(fallback), 'RAM seed');
+            const definitions = catalog.roms[rom].map((id) => catalog.definitions[id]);
+            const entries = correctionEntries(definitions, session.run.engine === 'N63T3');
+            if (!entries.length) throw fault('No verified correction slot layout for this ROM and engine', 'catalog', 'Select timing corrections');
+            const group = await this._selectRamGroup(session, bank, [entries], 'RAM seed');
             if (!group) throw fault('DME refused the available RAM entries', 'catalog', 'Verify RAM seed');
             const remaining = entries.filter((entry) => !group.entries.includes(entry) &&
                 (!bank.reasons[entry.id] || bank.reasons[entry.id].kind !== 'unsupported'));
@@ -486,17 +391,16 @@ class Bm3Feed {
         });
         if (group) await this._serve(session, bank, group);
     }
-    async _install(session, bank, did, entries, ram, name) {
-        const group = { did, entries, ram, name, bytes: entries.reduce((n, entry) => n + entry.d.bytes, 0),
-            lastAt: 0, expiresAt: 0, hz: 0, failures: 0 };
-        await this._define(session, bank, did, entries, ram, 'Define ' + name);
+    async _install(session, bank, did, entries, name) {
+        const group = { did, entries, name, bytes: entries.reduce((n, entry) => n + entry.d.bytes, 0),
+            lastAt: 0, failures: 0 };
+        await this._define(session, bank, did, entries, 'Define ' + name);
         try {
             const { uds } = await this._readGroup(session, bank, group, 'Verify ' + name, SETUP_DEADLINE_MS);
             if (!this._active(session)) throw fault('Acquisition stopped', 'cancelled', 'Verify ' + name);
-            bank.groups.push(group);
-            this._publish(bank, group, uds, session.run.trackTiming);
+            this._publish(bank, group, uds);
             this._issue(bank, name, null);
-            this.ctx.log.info('BM3 DME 0x' + hex(bank.target) + ' / ' + (bank.rom || session.run.engine) +
+            this.ctx.log.info('Car Status DME 0x' + hex(bank.target) + ' / ' + (bank.rom || session.run.engine) +
                 ' / verified ' + name + ' ' + hex(did, 4) + ' (' + entries.length + ' channels, ' + group.bytes + ' bytes)');
             return group;
         } catch (error) {
@@ -510,60 +414,37 @@ class Bm3Feed {
         group.timeoutMs = Math.min(SETUP_DEADLINE_MS, Math.max(POLL_DEADLINE_MS, Math.ceil(reply.elapsedMs * 1.5)));
         return reply;
     }
-    _setValue(bank, entry, raw, expiresAt, ambient = NaN, trackTiming = false) {
-        const value = displayValue(raw, entry, ambient);
-        if (!Number.isFinite(value)) {
-            delete bank.samples[entry.id];
-            this._reason(bank, entry.id, 'unsupported', 'Unsupported measurement unit or conversion');
-            return;
-        }
-        bank.samples[entry.id] = { value, expiresAt };
-        delete bank.reasons[entry.id];
-        if (trackTiming && CORRECTION_IDS.includes(entry.id) && Math.abs(value) <= 90) {
-            bank.timingPeaks[entry.id] = Math.max(bank.timingPeaks[entry.id] || 0, Math.abs(value));
-        }
-    }
-    _pressure(bank, now) {
-        const ambient = bank.ambient;
-        Object.keys(bank.pressure).forEach((id) => {
-            const sample = bank.pressure[id];
-            if (sample.expiresAt < now) { delete bank.pressure[id]; return; }
-            if (!ambient || ambient.expiresAt < now) {
-                delete bank.samples[id];
-                this._reason(bank, id, 'ambient', 'Waiting for fresh ambient pressure on this DME');
-                return;
-            }
-            this._setValue(bank, sample.entry, sample.raw, Math.min(sample.expiresAt, ambient.expiresAt), ambient.value);
-        });
-    }
-    _publish(bank, group, uds, trackTiming) {
+    _publish(bank, group, uds) {
         const now = Date.now(), period = group.lastAt && !group.failures ? now - group.lastAt : 0;
-        const freshMs = Math.max(MIN_FRESH_MS, Math.min(MAX_FRESH_MS, period * 1.5));
-        group.lastAt = now; group.expiresAt = now + freshMs; group.hz = period > 0 ? 1000 / period : 0;
-        let offset = 3;
-        group.entries.forEach((entry) => {
-            const raw = rawValue(uds, offset, entry.d, group.ram);
-            offset += entry.d.bytes;
-            if (entry.id === 1) {
-                bank.ambient = entry.d.units === 'hPa' && Number.isFinite(raw) && raw > 0 ?
-                    { value: raw, expiresAt: group.expiresAt } : null;
+        const expiresAt = now + Math.max(MIN_FRESH_MS, Math.min(MAX_FRESH_MS, period * 1.5));
+        group.lastAt = now;
+        let offset = 3, redraw = false;
+        for (const { id, d } of group.entries) {
+            const value = rawValue(uds, offset, d);
+            const wasFresh = timingFresh(bank.samples[id], now), priorPeak = bank.timingPeaks[id];
+            offset += d.bytes;
+            if (!Number.isFinite(value)) {
+                delete bank.samples[id];
+                if (wasFresh) redraw = true;
+                this._reason(bank, id, 'unsupported', 'Invalid timing correction conversion');
+                continue;
             }
-            if (needsAmbient(entry)) bank.pressure[entry.id] = { entry, raw, expiresAt: group.expiresAt };
-            else this._setValue(bank, entry, raw, group.expiresAt, NaN, trackTiming);
-        });
-        this._pressure(bank, now);
-        this.changed();
+            bank.samples[id] = { value, expiresAt };
+            delete bank.reasons[id];
+            if (Math.abs(value) <= 90) bank.timingPeaks[id] = Math.max(bank.timingPeaks[id] || 0, Math.abs(value));
+            if (priorPeak !== bank.timingPeaks[id] || wasFresh !== timingFresh(bank.samples[id], now)) redraw = true;
+        }
+        if (redraw) this.changed();
     }
     async _serve(session, bank, group) {
         try {
             while (this._active(session)) {
-                const cadence = session.run.timingOnly ? STATUS_POLL_MS : POLL_MS;
-                await this._wait(session.run, group.retryAt ? group.retryAt - Date.now() : group.lastAt + cadence - Date.now());
+                await this._wait(session.run, group.retryAt ? group.retryAt - Date.now() : group.lastAt + STATUS_POLL_MS - Date.now());
                 if (!this._active(session)) break;
                 try {
                     const { uds } = await this._readGroup(session, bank, group, 'Poll ' + group.name, group.timeoutMs);
                     if (!this._active(session)) break;
-                    this._publish(bank, group, uds, session.run.trackTiming);
+                    this._publish(bank, group, uds);
                     group.failures = 0; group.retryAt = 0;
                     this._issue(bank, group.name, null);
                 } catch (error) {
@@ -572,33 +453,32 @@ class Bm3Feed {
                     this._issue(bank, group.name, error, retry);
                     if (!retry) {
                         group.entries.forEach(({ id }) => {
-                            delete bank.samples[id]; delete bank.pressure[id];
+                            delete bank.samples[id];
                             this._reason(bank, id, 'error', error.message);
                         });
-                        if (group.entries.some(({ id }) => id === 1)) { bank.ambient = null; this._pressure(bank, Date.now()); }
                         if (error.kind === 'payload') this._quarantine(session, bank, group.did);
-                        if (group.ram) this.identities.delete(bank.target);
+                        this.identities.delete(bank.target);
                         break;
                     }
                     group.retryAt = Date.now() + retryDelay(++group.failures, error);
                 }
             }
         } finally {
-            bank.groups = bank.groups.filter((entry) => entry !== group);
             await this._clear(session, bank, group.did);
             this.changed();
         }
     }
     async _run(run) {
-        if (!Object.prototype.hasOwnProperty.call(catalog.engines, run.engine)) throw new Error('Select the BM3 engine family in Settings');
-        if (run.timingOnly && !run.trackTiming) throw new Error('Car Status timing requires an N63 or S63 engine profile');
+        if (!/^[NS]63/.test(run.engine) || !Object.prototype.hasOwnProperty.call(catalog.engines, run.engine)) {
+            throw new Error('Car Status timing requires an N63 or S63 engine profile');
+        }
         if (this.ctx.preview || !this.ctx.signals.hasNative()) throw new Error('Vehicle diagnostic transport unavailable');
-        const unwatch = this.diagnostic.watchBm3((connection, status) => {
+        const unwatch = this.diagnostic.watchTiming((connection, status) => {
             run.connection = connection;
             if (!connection && run.active) {
                 this.identities.clear();
-                this._resetBanks(status);
-                this.ctx.log.info('BM3 provider: ' + status);
+                this._resetBanks();
+                this.ctx.log.info('Car Status timing provider: ' + status);
             }
             this._wake(run);
             this.changed();
@@ -607,12 +487,9 @@ class Bm3Feed {
             while (run.active) {
                 if (!run.connection) { await this._wait(run, Infinity); continue; }
                 const session = { run, connection: run.connection, owned: new Map() };
-                this._resetBanks('');
-                const work = [];
-                for (const bank of this.banks) {
-                    work.push(this._ram(session, bank).catch((error) => this._issue(bank, 'ram', error, false)));
-                    if (!run.timingOnly) work.push(this._ordinary(session, bank).catch((error) => this._issue(bank, 'ordinary', error, false)));
-                }
+                this._resetBanks();
+                const work = this.banks.map((bank) =>
+                    this._ram(session, bank).catch((error) => this._issue(bank, 'ram', error, false)));
                 try {
                     await Promise.all(work);
                 } finally {
@@ -623,4 +500,4 @@ class Bm3Feed {
         } finally { unwatch(); }
     }
 }
-module.exports = { Bm3Feed };
+module.exports = { StatusTiming };

@@ -16,6 +16,9 @@ function background(ctx) {
     const vehicle = new Vehicle(ctx);
     const interior = new Interior(ctx, diag, vehicle);
     const exterior = new Exterior(ctx, diag, vehicle, interior);
+    const checkExterior = () => exterior.stopIfBlocked();
+    vehicle.on('change', checkExterior);
+    diag.on('available', checkExterior);
     let closed = false;
     const refresh = () => {
         if (closed) return;
@@ -31,6 +34,8 @@ function background(ctx) {
     const shutdown = () => {
         closed = true;
         clearInterval(timer);
+        vehicle.removeListener('change', checkExterior);
+        diag.removeListener('available', checkExterior);
         exterior.closed = true;
         if (exterior.active || exterior.busy) exterior.stop();
         interior.stop();
@@ -45,14 +50,14 @@ mgu.run({
     async start(ctx) {
         const { ui, settings } = ctx;
         const { vehicle, interior, exterior } = ctx.background || background(ctx);
-        const state = { page: 0, editMode: null, draft: null, exterior: 'outputs', output: null };
+        const state = { page: 0, editMode: null, draft: null, exterior: 'switch', output: null };
         let loop = null, dirty = true, tracks = [], drag = null, previousDraw = 0;
         const shown = () => ui.isVisible('MAIN') && (!ui.hasFocus || ui.hasFocus('MAIN')) && !(ctx.display && ctx.display.sheet);
         const changed = () => { dirty = true; if (loop) loop.kick(); };
         const act = (run) => {
-            const page = state.page;
+            const page = state.page, exteriorPage = state.exterior;
             return () => {
-                if (!shown() || state.page !== page) return;
+                if (!shown() || state.page !== page || (page === 3 && state.exterior !== exteriorPage)) return;
                 vehicle.lastUse = Date.now();
                 return run();
             };
@@ -62,7 +67,7 @@ mgu.run({
             drag = null;
             state.page = index;
             if (index !== 0) { state.editMode = null; state.draft = null; }
-            if (index === 3 && state.exterior === 'switch') vehicle.watchSwitch();
+            if (index === 3 && state.exterior !== 'outputs') vehicle.watchSwitch();
             changed();
         }
 
@@ -96,7 +101,7 @@ mgu.run({
                 saveMode: () => { interior.setColor(state.draft, state.editMode); page(1); },
                 selectExterior: (selection) => {
                     state.exterior = selection;
-                    if (selection === 'switch') vehicle.watchSwitch();
+                    if (selection !== 'outputs') vehicle.watchSwitch();
                     changed();
                 },
                 selectOutput: (id) => { state.output = id; changed(); },

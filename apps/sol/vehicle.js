@@ -14,8 +14,8 @@ const SWITCH_COMMANDS = [
     { id: 'off', label: 'Lights off', availability: 'pushButtonOff', method: 'pushButtonLightOff', state: 'LIGHT_OFF', code: 5 },
     { id: 'parkLeft', label: 'Left parking', availability: 'pushButtonParklightLeft', method: 'pushButtonParkinglightLeft', state: 'PARKINGLIGHT_LEFT', code: 3 },
     { id: 'parkRight', label: 'Right parking', availability: 'pushButtonParklightRight', method: 'pushButtonParkinglightRight', state: 'PARKINGLIGHT_RIGHT', code: 4 },
-    { id: 'fogFront', label: 'Front fog', availability: 'pushButtonFoglightFront', field: 'foglightFront' },
-    { id: 'fogRear', label: 'Rear fog', availability: 'pushButtonFoglightRear', field: 'foglightRear' },
+    { id: 'fogFront', label: 'Front fog', availability: 'pushButtonFoglightFront', field: 'foglightFront', lampFunction: 'fog' },
+    { id: 'fogRear', label: 'Rear fog', availability: 'pushButtonFoglightRear', field: 'foglightRear', lampFunction: 'rearFog' },
 ];
 
 const DIRECTION = {
@@ -96,9 +96,9 @@ class Vehicle extends EventEmitter {
     parkReason() {
         if (!this.occupied()) return 'Waiting for an active vehicle';
         const speed = this.speed();
-        if (speed === null) return 'Waiting for a fresh speed reading';
-        if (speed !== 0) return 'Stop the vehicle';
-        if (!this.parkingBrake || Date.now() - this.brakeAt >= SPEED_MAX_AGE) return 'Apply the parking brake';
+        if (speed === null) return 'Waiting for vehicle speed for diagnostic lamp overrides';
+        if (speed !== 0) return 'Park to use diagnostic lamp overrides';
+        if (!this.parkingBrake || Date.now() - this.brakeAt >= SPEED_MAX_AGE) return 'Apply the parking brake for diagnostic lamp overrides';
         return null;
     }
 
@@ -260,19 +260,21 @@ class Vehicle extends EventEmitter {
         return this.lightSwitch.mode === command.state || this.lightSwitch.mode === command.code;
     }
 
-    switchAllowed(command) {
+    switchOperable(command) {
         const availability = this.lightSwitch.availability && this.lightSwitch.availability[command.availability];
-        return this.switchAvailable() && !this.switchBusy && (availability === 'OPERABLE' || availability === 2) &&
+        return this.switchAvailable() && (availability === 'OPERABLE' || availability === 2) &&
             (!command.field || typeof this.lightSwitch[command.field] === 'boolean');
     }
 
-    async setSwitch(command) {
+    switchAllowed(command) { return !this.switchBusy && this.switchOperable(command); }
+
+    async setSwitch(command, on = !this.switchSelected(command)) {
         if (!this.switchAllowed(command)) return;
         const proxy = this.switchConnection.proxy;
         this.put('switchBusy', true);
         this.put('switchNote', '');
         try {
-            if (command.field) await this.signals.set(proxy, command.field, !this.switchSelected(command), 2000);
+            if (command.field) await this.signals.set(proxy, command.field, on, 2000);
             else await this.signals.call(proxy, command.method, {}, 2000);
         } catch (e) {
             this.log.warn('Sol exterior switch: ' + e);
