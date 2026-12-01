@@ -1,13 +1,13 @@
 'use strict';
 const { physical } = require('./dynamics');
 const { fmt, get, text } = require('./instruments');
-const { CAPACITY_GAL, sliders, gallons, tankPercent, planFill } = require('./fuel_math');
+const { CAPACITY_GAL, FUEL_DECIMALS, sliders, gallons, tankPercent, planFill } = require('./fuel_math');
 
 const ids = ['tankTotal', 'tankLeft', 'tankRight', 'voltage', 'odometer', 'refuelDistance', 'refuelMpg'];
 const number = { font: 'num' }, bold = { font: 'bold' }, right = { align: 'right' };
 
 function volume(litres) {
-    return fmt(gallons(litres), 2) + ' gal  /  ' + fmt(litres, 2) + ' L';
+    return fmt(gallons(litres), FUEL_DECIMALS) + ' gal / ' + fmt(litres, FUEL_DECIMALS) + ' L';
 }
 
 function tank(cv, t, vm, total, x, y, w, h) {
@@ -16,7 +16,7 @@ function tank(cv, t, vm, total, x, y, w, h) {
     const color = total === null ? t.dim : t.accent;
     cv.roundRect(x, y, w, h, 8, t.panelBottom);
     text(cv, 'Fuel remaining', left, y + 35, w / 2, 24, t.text, bold);
-    text(cv, fmt(percent, 0) + '% of ' + CAPACITY_GAL + ' gal', end, y + 35, w / 2, 23, color, right);
+    text(cv, fmt(percent, FUEL_DECIMALS) + '% of ' + CAPACITY_GAL + ' gal', end, y + 35, w / 2, 23, color, right);
     text(cv, volume(total), left, y + h * 0.44, w - 48, 42, color, number);
 
     const barY = y + h * 0.53, barW = end - left;
@@ -33,15 +33,15 @@ function vehicle(cv, t, vm, x, y, w, h) {
     cv.roundRect(x, y, w, h, 8, t.panelBottom);
     const metrics = [
         ['Odometer', 'odometer', 'mi', 0], ['Battery voltage', 'voltage', 'V', 2],
-        ['Distance since fill-up', 'refuelDistance', 'mi', 1], ['Avg MPG since fill-up', 'refuelMpg', 'MPG', 1],
+        ['Distance since fill-up', 'refuelDistance', 'mi', FUEL_DECIMALS], ['Avg MPG since fill-up', 'refuelMpg', 'MPG', FUEL_DECIMALS],
     ];
     metrics.forEach(([label, id, unit, places], i) => {
         const value = physical(vm, id, unit);
         const bx = x + 24 + (i % 2) * w / 2, cy = y + (Math.floor(i / 2) + 0.5) * h / 2;
         text(cv, label, bx, cy - 8, w / 2 - 40, 20, t.dim);
         if (id === 'refuelDistance' && !value.live) {
-            const scope = get(vm, 'historyReset2');
-            if (scope.state === 'live' && scope.value !== 'REFUEL' && scope.value !== 'DEFAULT') {
+            const periods = ['historyReset3', 'historyReset2'].map((key) => get(vm, key)).filter((s) => s.state === 'live');
+            if (periods.length && periods.every((period) => period.value !== 'REFUEL')) {
                 text(cv, 'Select “Since refuel” in iDrive', bx, cy + 24, w / 2 - 40, 19, t.dim);
                 return;
             }
@@ -84,7 +84,7 @@ function blender(cv, t, vm, total, x, y, w, h) {
     cv.roundRect(x, y, w, h, 8, t.panelBottom);
     const left = x + 24, end = x + w - 24, ethanol = vm.ethanolPct;
     text(cv, 'Blend to ' + CAPACITY_GAL + ' gal', left, y + 38, w / 2, 27, t.text, bold);
-    text(cv, 'Current ethanol  ' + fmt(ethanol, 1) + '%', end, y + 38, w / 2, 24,
+    text(cv, 'Current ethanol  ' + fmt(ethanol, FUEL_DECIMALS) + '%', end, y + 38, w / 2, 24,
         Number.isFinite(ethanol) ? t.accent : t.dim, right);
     const resultY = y + h * 0.68;
     const rowH = (resultY - (y + 56)) / sliders.length;
@@ -95,7 +95,7 @@ function blender(cv, t, vm, total, x, y, w, h) {
     [['Add 91', fill.gal91], ['Add E85', fill.galE85]].forEach(([label, amount], i) => {
         const bx = left + i * (w / 2);
         text(cv, label, bx, resultY + 30, w / 2 - 48, 22, t.text, bold);
-        text(cv, fmt(amount, 2) + ' gal', bx, resultY + 78, w / 2 - 48, 42,
+        text(cv, fmt(amount, FUEL_DECIMALS) + ' gal', bx, resultY + 78, w / 2 - 48, 42,
             Number.isFinite(amount) ? t.accent : t.dim, number);
     });
     if (fill.note) text(cv, fill.note, left, y + h - 16, w - 48, 20, fill.unreachable ? t.warn : t.dim);

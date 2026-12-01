@@ -54,7 +54,10 @@ class Feed {
                 this.link = link;
                 this.status('Connecting · ' + link.name);
                 link.onClose = () => {
-                    if (session) session.active = false;
+                    if (session && session.active) {
+                        session.active = false;
+                        this.status(link.name + ' disconnected');
+                    }
                     if (this.handlers.onInvalidated) this.handlers.onInvalidated();
                     this.wake();
                 };
@@ -70,15 +73,16 @@ class Feed {
                     active: true, link, ambient: null, failedMemory: this.failedMemory,
                     reconnect: () => { session.active = false; this.wake(); },
                     wait: (ms) => this.wait(ms),
-                    values: (updates) => {
-                        if (this.running && session.active) this.handlers.onValues(updates);
+                    values: (updates, index, roundTrip) => {
+                        if (this.running && session.active) this.handlers.onValues(updates, index, roundTrip);
                     },
                 };
                 this.session = session;
                 const banks = [0, 1].map((index) => new Bank(session, index, this.channels));
                 const tell = () => {
                     if (!session.active) return;
-                    this.status(link.name + ' · DME ' + banks[0].statusText() + ' / DME2 ' + banks[1].statusText());
+                    const connection = link.limit === 1 ? link.name + ' (serial)' : link.name;
+                    this.status(connection + ' · DME ' + banks[0].statusText() + ' / DME2 ' + banks[1].statusText());
                 };
                 session.status = tell;
                 tell();

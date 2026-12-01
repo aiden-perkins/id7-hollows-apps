@@ -17,7 +17,8 @@ const statusIds = ['driveMode'].concat(Status.ids);
 const drivingIds = D.definitions.filter((d) => d.page === 'driving' || d.pages && d.pages.includes('driving'))
     .map((d) => d.id);
 const rateIds = ['rpm', 'torque', 'boost', 'horsepower', 'gForce', 'wheelSpeedFLH', 'frontAxleNative', 'frontAxle',
-    'rearAxle', 'swayFrontMotorActual', 'swayRearMotorActual', 'rearTorqueShare', 'frontPower', 'rearPower', 'rearDiffLockTorque',
+    'rearAxle', 'swayFrontMotorActual', 'swayRearMotorActual', 'rearTorqueShare', 'lmvFrontTorque', 'gearboxOutputRpm',
+    'frontPower', 'rearPower', 'rearDiffLockTorque',
     'acceleratorNative', 'kickdown', 'parkingBrake', 'coolantCds', 'oilCds', 'transmission2', 'voltage',
     'tankTotal', 'tyreTempFLH', 'pressureFLH'];
 

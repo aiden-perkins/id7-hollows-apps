@@ -78,13 +78,6 @@ function battery(cv, x, y, color) {
     cv.line(x + 7, y - 1, x + 7, y + 5, 2.5, color);
 }
 
-function fuel(cv, x, y, color) {
-    cv.strokeRoundRect(x - 14, y - 15, 19, 29, 3, 3, color);
-    cv.strokeRoundRect(x - 10, y - 11, 11, 8, 1, 2, color);
-    cv.line(x - 16, y + 14, x + 7, y + 14, 3, color);
-    path(cv, x, y, [[5, 0], [8, 2], [8, 8], [10, 10], [13, 10], [15, 8], [15, -5], [9, -12]], color);
-}
-
 function symmetricContour(leftHalf) {
     return leftHalf.concat(leftHalf.slice(0, -1).reverse().map(mirrorPoint));
 }
@@ -119,4 +112,4 @@ function exhaustValve(cv, x, y, ink, background, open) {
     cv.arc(x, y, 16.5, 19, 0, 360, ink);
 }
 
-module.exports = { oil, coolant, transmission, battery, fuel, ethanol, exhaustValve };
+module.exports = { oil, coolant, transmission, battery, ethanol, exhaustValve };

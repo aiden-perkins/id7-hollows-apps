@@ -3,6 +3,20 @@ const D = require('./definitions');
 const tripComputer = require('./trip_computer');
 const definitionsById = {};
 D.definitions.forEach((d) => { definitionsById[d.id] = d; });
+const factoryPowerInputs = ['rearTorqueShare', 'horsepower'];
+const frontShaftInputs = ['lmvFrontTorque', 'gearboxOutputRpm'];
+const rearShaftInputs = ['lmvFrontTorque', 'gearboxOutputRpm', 'horsepower'];
+const MAX_CONVERTER_SLIP_FRACTION = 0.05;
+
+function mechanicalHp(torqueNm, rpm) { return torqueNm * rpm * (2 * Math.PI / 60) / 745.6998715822702; }
+function withinSkew(readings, ids, maxMs) {
+    const times = ids.map((id) => readings[id].at);
+    return Math.max(...times) - Math.min(...times) <= maxMs;
+}
+function axleEstimate(value, sampleInputs, quality) {
+    return { state: 'live', value, unit: 'hp', sourceId: sampleInputs[0], sampleInputs, quality };
+}
+
 class Model {
     constructor(storage, changed, saveFailed, displayed) {
         this.storage = storage; this.changed = changed; this.saveFailed = saveFailed; this.settings = storage.loadSettings();
@@ -95,10 +109,10 @@ class Model {
             const r = this.readings[d.id];
             if (r.at && at - r.at > d.staleMs) this.gap(r);
             const decoded = D.decode(d, raw);
-            if (d.tripContext && (r.transport || now - r.at > d.staleMs ||
+            if (d.tripCountId && (r.transport || now - r.at > d.staleMs ||
                 r.decoded.state !== decoded.state || r.decoded.value !== decoded.value)) {
                 // A cached count from the previous scope or unit cannot describe the new one.
-                r.countAtChange = this.readings.historyDistanceCount2.samples;
+                r.countAtChange = this.readings[d.tripCountId].samples;
             }
             r.raw = raw; r.at = at; r.samples++;
             r.arrivalKind = arrivalKind; r.transport = null; r.decoded = decoded;
@@ -168,10 +182,55 @@ class Model {
         if (d.id === 'gForce') { point.lateral = r.decoded.lateral; point.longitudinal = r.decoded.longitudinal; }
         r.breakNext = false;
     }
+    axlePower(d) {
+        const rear = d.id === 'rearPower';
+        const split = this.state(definitionsById.rearTorqueShare, d.maxSkewMs);
+        if (split.state === 'live') {
+            const engine = this.state(definitionsById.horsepower);
+            if (engine.state !== 'live') return { state: engine.state, note: 'Factory split requires fresh engine HP' };
+            if (!withinSkew(this.readings, factoryPowerInputs, d.maxSkewMs)) {
+                return { state: 'stale', note: 'Engine HP and factory split arrived too far apart' };
+            }
+            return axleEstimate(engine.value * (rear ? split.value : 100 - split.value) / 100, factoryPowerInputs,
+                'Crankshaft HP allocated by the reported rear torque share, assuming equal axle speeds');
+        }
+
+        const shaft = this.state(definitionsById.gearboxOutputRpm);
+        if (shaft.state !== 'live') return { state: shaft.state, note: shaft.note || 'Waiting for gearbox output RPM' };
+        if (shaft.value === 0) return axleEstimate(0, ['gearboxOutputRpm'], 'Stationary gearbox output shaft');
+        const frontTorque = this.state(definitionsById.lmvFrontTorque);
+        if (frontTorque.state !== 'live') return { state: frontTorque.state, note: frontTorque.note || 'Waiting for actual front torque' };
+        if (!withinSkew(this.readings, frontShaftInputs, d.maxSkewMs)) {
+            return { state: 'stale', note: 'Front torque and gearbox shaft speed arrived too far apart' };
+        }
+        // An open LMV clutch has reported up to 2.5 Nm below zero. Keep the signed raw reading.
+        const torqueNm = frontTorque.value < 0 && frontTorque.value >= -2.5 ? 0 : frontTorque.value;
+        const frontHp = mechanicalHp(torqueNm, shaft.value);
+        if (!rear) return axleEstimate(frontHp, frontShaftInputs,
+            'LMV actual front torque × gearbox output angular speed, assuming negligible transfer-clutch slip');
+
+        const actual = this.state(definitionsById.gear);
+        const gear = actual.state === 'live' ? actual : this.state(definitionsById.gearSelection);
+        if (gear.state !== 'live' || gear.value < 1) return { state: 'unavailable', note: 'Rear estimate needs a reported forward gear' };
+        const engine = this.state(definitionsById.horsepower);
+        if (engine.state !== 'live') return { state: engine.state, note: 'Rear estimate needs fresh crankshaft power' };
+        if (!withinSkew(this.readings, ['rpm', 'torque', 'lmvFrontTorque', 'gearboxOutputRpm'], d.maxSkewMs)) {
+            return { state: 'stale', note: 'Engine and transfer-case inputs arrived too far apart' };
+        }
+        const rpm = this.readings.rpm.decoded.value;
+        if (!(rpm > 0 && shaft.inputRpm > 0) || Math.abs(rpm - shaft.inputRpm) > rpm * MAX_CONVERTER_SLIP_FRACTION) {
+            return { state: 'unavailable', note: 'Rear estimate needs engine and turbine speeds within 5%' };
+        }
+        if (frontHp * engine.value < 0 || Math.abs(frontHp) > Math.abs(engine.value)) {
+            return { state: 'unavailable', note: 'Front power is inconsistent with crankshaft power' };
+        }
+        return axleEstimate(engine.value - frontHp, rearShaftInputs,
+            'Crankshaft HP less estimated front HP, assuming low converter slip and negligible drivetrain losses');
+    }
     derivedValue(d, now) {
         const r = this.readings[d.id];
         if (!r.collecting) return { state: r.at ? 'stale' : 'waiting', note: 'Collection paused outside this page' };
-        if (d.id === 'refuelDistance2') return tripComputer.historyDistance(this);
+        if (d.historyDistance) return tripComputer.historyDistance(this, d.dependsOn);
         if (d.tpmsMeasure) {
             const raw = this.state(definitionsById[d.dependsOn[0]]), unit = this.state(definitionsById[d.dependsOn[1]]);
             if (raw.state !== 'live' || unit.state !== 'live') {
@@ -233,7 +292,8 @@ class Model {
                 'No fresh supported ' + (d.page === 'fuel' ? 'trip computer' : 'temperature') + ' source: ' +
                     ids.map((id) => definitionsById[id].name + ' (' + this.state(definitionsById[id]).state + ')').join(', ') };
         }
-        if (d.id === 'exhaust' || d.id === 'frontPower' || d.id === 'rearPower' || d.id === 'gForce') {
+        if (d.id === 'frontPower' || d.id === 'rearPower') return this.axlePower(d);
+        if (d.id === 'exhaust' || d.id === 'gForce') {
             const ids = d.dependsOn, a = this.readings[ids[0]], b = this.readings[ids[1]];
             const first = this.state(definitionsById[ids[0]]), second = this.state(definitionsById[ids[1]]);
             if (first.state !== 'live' || second.state !== 'live') return {
@@ -242,8 +302,7 @@ class Model {
                         [first.state, second.state].includes('unavailable') ? 'unavailable' :
                             [first.state, second.state].includes('stale') ? 'stale' : 'waiting',
                 note: 'Requires both fresh ' + (d.id === 'exhaust' ? 'DME electrical output readings; tester commands are not substituted' :
-                    d.id === 'gForce' ? 'lateral and longitudinal acceleration' :
-                        'crankshaft horsepower and reported transfer-case torque share') };
+                    'lateral and longitudinal acceleration') };
             if (Math.abs(a.at - b.at) > d.maxSkewMs) return { state: 'stale', note: 'Input deliveries are too far apart' };
             if (d.id === 'gForce') {
                 if (first.unit !== 'g' || second.unit !== 'g' || !Number.isFinite(first.value) || !Number.isFinite(second.value)) {
@@ -255,18 +314,6 @@ class Model {
                 return { state: 'live', value: Math.hypot(first.value, second.value), unit: 'g',
                     lateral: first.value, longitudinal: second.value,
                     quality: 'Combined lateral and longitudinal acceleration; local delivery skew ' + Math.abs(a.at - b.at) + ' ms' };
-            }
-            if (d.id === 'frontPower' || d.id === 'rearPower') {
-                if (first.unit !== 'hp' || second.unit !== '%' || !Number.isFinite(first.value) ||
-                    !Number.isFinite(second.value) || second.value < 0 || second.value > 100) {
-                    return { state: 'invalid', note: 'Axle power requires horsepower and a supported 0-100 torque share' };
-                }
-                if (now - a.at > d.staleMs || now - b.at > d.staleMs) {
-                    return { state: 'stale', note: 'Engine power or torque-share delivery is too old' };
-                }
-                const rear = second.value / 100;
-                return { state: 'live', value: first.value * (d.id === 'rearPower' ? rear : 1 - rear), unit: 'hp',
-                    quality: 'Estimated crankshaft HP allocated by reported torque share; assumes equal axle speeds and no drivetrain losses, not measured axle HP' };
             }
             return { state: 'live', value: first.value === second.value ? first.value : 'MIXED',
                 quality: 'Both current DME electrical output bands; mechanical flap position unmeasured' };
@@ -284,7 +331,7 @@ class Model {
         if (Math.abs(rpm.at - torque.at) > d.maxSkewMs) return { state: 'waiting', note: 'RPM and torque deliveries are too far apart to derive power' };
         const torqueNm = force.unit === 'Nm' ? force.value : force.unit === 'lb-ft' ? force.value / 0.7375621492772656 : NaN;
         if (!Number.isFinite(torqueNm)) return { state: 'invalid', note: 'Unsupported crankshaft-torque units' };
-        return { state: 'live', value: torqueNm * speed.value * (2 * Math.PI / 60) / 745.6998715822702, unit: 'hp',
+        return { state: 'live', value: mechanicalHp(torqueNm, speed.value), unit: 'hp',
             quality: 'Derived: crankshaft Nm × rpm × 2π / 60 / 745.6998715822702; delivery skew ' +
                 Math.abs(rpm.at - torque.at) + ' ms (local arrivals, not synchronized vehicle timestamps)' };
     }
@@ -294,13 +341,15 @@ class Model {
             r.raw = {};
             d.dependsOn.forEach((id, index) => { r.raw[id] = { value: inputs[index].raw, receivedAt: inputs[index].at || null }; });
             r.decoded = this.derivedValue(d, now);
-            if (d.preferred && r.sourceId !== r.decoded.sourceId) { this.gap(r); r.sourceId = r.decoded.sourceId; }
+            if (r.sourceId !== r.decoded.sourceId) { this.gap(r); r.sourceId = r.decoded.sourceId; }
             if (r.decoded.state !== 'live') { this.gap(r); return; }
             // Only a new input delivery creates a derived sample.
             // TPMS unit refreshes matter only if the unit changed. The wheel
             // measurement and its unit often arrive in two replies to one poll.
             const selected = d.preferred && (d.unit === 'F' || d.id === 'boost') && this.readings[r.decoded.sourceId];
-            const signature = d.ambientAdjusted ? inputs[0].samples :
+            const used = r.decoded.sampleInputs;
+            const signature = used ? used.map((id) => id + ':' + this.readings[id].samples).join('|') :
+                d.ambientAdjusted ? inputs[0].samples :
                 d.tpmsMeasure ? inputs[0].samples + ':' + inputs[1].decoded.value :
                 selected ? r.decoded.sourceId + ':' + selected.samples :
                 d.id === 'horsepower' && this.readings.rpm.decoded.value === 0 ?
@@ -309,14 +358,15 @@ class Model {
                 if (d.ambientAdjusted) r.lastValid.value = r.decoded.value;
                 return;
             }
-            const at = d.tpmsMeasure || d.ambientAdjusted ? inputs[0].at : selected && d.unit === 'F' ? selected.at : now;
+            const at = used ? Math.max(...used.map((id) => this.readings[id].at)) :
+                d.tpmsMeasure || d.ambientAdjusted ? inputs[0].at : selected && d.unit === 'F' ? selected.at : now;
             if (r.at && at - r.at > d.staleMs) this.gap(r);
             r.inputSignature = signature; r.at = at; r.samples++;
             r.arrivalKind = 'derived';
             this.record(d, r, at);
         });
     }
-    state(d) {
+    state(d, maxAgeMs = Infinity) {
         const r = this.readings[d.id], now = Date.now();
         if (r.transport) return Object.assign({}, r.transport, { value: r.lastValid && r.lastValid.value, retained: !!r.lastValid });
         if (d.dependsOn) {
@@ -326,7 +376,7 @@ class Model {
         }
         if (!d.source) return { state: 'unavailable', note: d.notes };
         if (!r.collecting && !r.at) return { state: 'waiting', note: 'Category is not being collected' };
-        if (r.at && (now - r.at > d.staleMs || !r.collecting)) {
+        if (r.at && (now - r.at > Math.min(d.staleMs, maxAgeMs) || !r.collecting)) {
             return { state: 'stale', value: r.lastValid && r.lastValid.value, retained: !!r.lastValid,
                 note: r.collecting ? 'No fresh delivery' : 'Collection paused outside this page' };
         }
@@ -341,7 +391,7 @@ class Model {
     }
     snapshot(d) {
         const r = this.readings[d.id], now = Date.now(), current = this.state(d);
-        return this.storage.snapshot({ schemaVersion: 1, savedAt: now, definitionVersion: 8,
+        return this.storage.snapshot({ schemaVersion: 1, savedAt: now, definitionVersion: 9,
             signal: { id: d.id, name: d.name, category: d.page, group: d.group, kind: d.kind,
                 interface: d.source ? D.IF[d.source] : null, instance: d.instance || '1',
                 field: d.field || null, member: d.member || null, sourceLead: d.lead || null,

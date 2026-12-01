@@ -5,7 +5,7 @@ const GET_TIMEOUT_MS = 1200;
 const drivingFast = new Set([
     'frontAxle', 'rearAxle', 'brakePressure', 'kickdown', 'parkingBrake',
     'swayFrontMotorActual', 'swayRearMotorActual', 'rearTorqueShare', 'rearDiffLockTorque',
-    'boostFes', 'boostAbsolute',
+    'boostFes', 'boostAbsolute', 'lmvFrontTorque', 'gearboxOutputRpm',
     'rpm', 'torque', 'gLat', 'gLong', 'horsepower', 'frontPower', 'rearPower', 'gForce',
 ]);
 function tyreField(d) {

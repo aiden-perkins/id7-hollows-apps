@@ -157,7 +157,7 @@ function axle(cv, t, vm, name, cx, cy) {
 }
 function powerBox(cv, t, vm, id, cx, cy) {
     const power = physical(vm, id, 'hp');
-    const shown = fmt(power.value, 0) + ' HP';
+    const shown = fmt(power.live ? power.value : null, 0) + ' HP';
     const options = { align: 'center', font: 'num' };
     const size = Math.min(22, 22 * 92 / Math.max(1, cv.textWidth(shown, 22, options)));
     const x = cx - POWER_BOX_HALF_WIDTH, y = cy - POWER_BOX_HALF_HEIGHT;

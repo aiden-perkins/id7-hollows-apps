@@ -2,7 +2,7 @@
   "id": "live_data_viewer",
   "title": "Live Data Viewer",
   "description": "Live driving dynamics, vehicle status, fuel levels and ethanol blending",
-  "version": "1.12.2",
+  "version": "1.12.7",
   "mguInternet": true,
   "vendor": "custom",
   "loggingId": "OA9E",
@@ -29,6 +29,12 @@
       "_optional": "Fuel tab factory trip computer",
       "gwsz": "rs",
       "bcDataAll": "rs"
+    },
+    "de.bmw.infotainment.ConsumptionHistory3": {
+      "_optional": "Fuel tab factory since-refuel distance",
+      "resetOption": "rs",
+      "unitDistance": "rs",
+      "counterDistance": "rs"
     },
     "de.bmw.infotainment.ConsumptionHistory2": {
       "_optional": "Fuel tab factory since-refuel distance",

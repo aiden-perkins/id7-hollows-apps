@@ -3,86 +3,132 @@
 const mgu = require('./kit/mgu');
 const Feed = require('./feed');
 const { channels } = require('./channels');
-const { draw, clearTable, pages, cadenceIds, STALE_MS } = require('./view');
+const { draw, clearGrid, displayValue, cadenceIds, STALE_MS } = require('./view');
 const milliseconds = require('./clock');
+
+function observe(history, ms) {
+    if (history.length === 21) history.shift();
+    history.push(ms);
+}
+
+function medians(pair) {
+    return pair.map((history) => {
+        if (!history.length) return '--';
+        const sorted = history.slice().sort((a, b) => a - b), mid = Math.floor(sorted.length / 2);
+        return Math.round((sorted[mid] + sorted[Math.floor((sorted.length - 1) / 2)]) / 2);
+    }).join('/');
+}
 
 mgu.run({
     start(ctx) {
-        const ui = ctx.ui;
-        const cells = new Map(channels.map((c) => [c.id, [null, null]]));
-        const trackCadence = new Set(cadenceIds);
-        let page = 0, rates = false, status = 'Waiting for the DMEs';
-        let loop = null, dirty = true, nextExpiry = Infinity, drawnAt = 0;
-        let connection = null, closed = false, generation = 0, active = null;
+        const ui = ctx.ui, cells = new Map(channels.map((c) => [c.id, { channel: c, banks: [null, null] }]));
+        const cadence = new Map(cadenceIds.map((id) => [id, [[], []]])), replies = [[], []], epochs = [0, 0];
+        let rates = ctx.settings.get('gridReading') === 'intervals', status = 'Waiting for the DMEs';
+        let summary = '', metricsChanged = true, nextSummary = 0;
+        let loop = null, dirty = true, nextExpiry = Infinity, nextSoftwarePaint = 0, paintTimer = null;
+        let connection = null, idleTimer = null, closed = false, generation = 0, active = null;
         let stopping = Promise.resolve();
 
-        const shown = () => !closed && ui.isVisible('MAIN') && !ui.isVisible('SETTINGS') && !ctx.display.sheet &&
-            (!ui.hasFocus || ui.hasFocus('MAIN'));
+        const focused = (name) => ui.isVisible(name) && (!ui.hasFocus || ui.hasFocus(name));
+        const foreground = () => !closed && (focused('MAIN') || focused('SETTINGS'));
+        const shown = () => !closed && focused('MAIN') && !ui.isVisible('SETTINGS') && !ctx.display.sheet;
         function kick() {
             if (!loop || !shown()) return;
-            // A renderer acknowledgement will wake the loop as soon as it can accept a frame.
-            if (ctx.display.gpu && ctx.display.active('MAIN') && ctx.display.gpu.waiting) return;
+            if (ctx.display.active('MAIN')) {
+                if (ctx.display.gpu && ctx.display.gpu.waiting) return;
+            } else {
+                const wait = nextSoftwarePaint - milliseconds();
+                if (wait > 0) {
+                    if (!paintTimer) paintTimer = setTimeout(() => { paintTimer = null; kick(); }, Math.ceil(wait));
+                    return;
+                }
+            }
+            if (paintTimer) { clearTimeout(paintTimer); paintTimer = null; }
             loop.kick();
         }
         function redraw() {
             if (!dirty) { dirty = true; kick(); }
         }
-        function clearBank(bank) {
-            if (bank !== undefined && bank !== null && bank !== 0 && bank !== 1) return;
-            for (const pair of cells.values()) {
-                if (bank !== 1) pair[0] = null;
-                if (bank !== 0) pair[1] = null;
+        function resetTiming(bank) {
+            // The old timestamp still controls its five-second tint. The next
+            // sample starts a new interval history after an actual connection gap.
+            for (let i = 0; i < 2; i++) {
+                if (bank !== undefined && bank !== i) continue;
+                epochs[i]++;
+                replies[i].length = 0;
+                for (const pair of cadence.values()) pair[i].length = 0;
             }
-            redraw();
+            metricsChanged = true;
         }
-        function accept(updates) {
-            if (!Array.isArray(updates)) return;
+        function accept(updates, bank, roundTrip) {
             const now = milliseconds();
+            if (Number.isFinite(roundTrip) && roundTrip >= 0) {
+                observe(replies[bank], roundTrip);
+                metricsChanged = true;
+            }
             let changed = false;
             for (const u of updates) {
-                if (!u || (u.bank !== 0 && u.bank !== 1) || !Number.isFinite(u.value) ||
+                const entry = cells.get(u.id);
+                if (!entry || (u.bank !== 0 && u.bank !== 1) || !Number.isFinite(u.value) ||
                     !Number.isFinite(u.time) || u.time <= 0 || u.time > now) continue;
-                const pair = cells.get(u.id);
-                if (!pair) continue;
-                const old = pair[u.bank];
-                if (old && u.time < old.time) continue;
-                if (old && u.time === old.time && u.value === old.value) continue;
-                let interval = null;
-                if (old) interval = u.time > old.time ? Math.round(u.time - old.time) : old.interval;
-                const cell = { value: u.value, time: u.time, interval };
-                if (trackCadence.has(u.id)) {
-                    cell.periods = old ? old.periods : [];
-                    if (old && u.time > old.time) {
-                        if (cell.periods.length === 21) cell.periods.shift();
-                        cell.periods.push(interval);
-                    }
+                let cell = entry.banks[u.bank];
+                if (!cell) {
+                    cell = entry.banks[u.bank] = { value: NaN, text: '--', time: -Infinity, epoch: -1,
+                        interval: null, intervalText: '--', intervalTime: -Infinity };
+                    changed = true;
                 }
-                pair[u.bank] = cell;
-                changed = true;
+                if (u.time < cell.time) continue;
+                const oldText = rates ? cell.intervalText : cell.text;
+                const oldStamp = rates ? cell.intervalTime : cell.time;
+                const oldCorrection = entry.channel.section === 'correction' && cell.value < 0;
+                if (u.time > cell.time && cell.epoch === epochs[u.bank]) {
+                    const period = u.time - cell.time, interval = Math.round(period);
+                    if (interval !== cell.interval) { cell.interval = interval; cell.intervalText = String(interval); }
+                    cell.intervalTime = u.time;
+                    const pair = cadence.get(u.id);
+                    if (pair) { observe(pair[u.bank], period); metricsChanged = true; }
+                }
+                if (u.value !== cell.value) {
+                    cell.value = u.value;
+                    cell.text = displayValue(u.value, entry.channel.digits);
+                }
+                cell.time = u.time;
+                cell.epoch = epochs[u.bank];
+                if (oldText !== (rates ? cell.intervalText : cell.text) || now - oldStamp >= STALE_MS ||
+                    (!rates && entry.channel.section === 'correction' && oldCorrection !== (cell.value < 0))) changed = true;
             }
             if (changed) redraw();
         }
+
         function setStatus(message) {
-            if (typeof message === 'string' && message && message !== status) {
-                status = message;
-                redraw();
-            }
+            if (message && message !== status) { status = message; redraw(); }
         }
         function collect() {
             let next = null;
-            if (shown()) {
+            if (foreground()) {
                 next = ctx.settings.get('transport');
                 if (next === 'enet-local') next += ':' + ctx.settings.get('enetIp3') + '.' + ctx.settings.get('enetIp4');
+            } else if (!closed && connection) {
+                // The HMI can announce the old state hidden before the new
+                // state is visible, including when moving into our own Settings.
+                if (!idleTimer) idleTimer = setTimeout(() => {
+                    idleTimer = null;
+                    if (!foreground()) switchConnection(null);
+                }, 250);
+                return;
             }
+            if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+            switchConnection(next);
+        }
+        function switchConnection(next) {
             if (next === connection) return;
             connection = next;
             const ticket = ++generation;
-            clearBank();
+            resetTiming();
             if (active) {
-                const feed = active;
+                const previous = active;
                 active = null;
-                try { stopping = Promise.resolve(feed.stop()).catch((e) => ctx.log.warn(e)); }
-                catch (e) { ctx.log.warn(e); }
+                stopping = previous.stop().catch((e) => ctx.log.warn(e));
             }
             if (!next) return;
             setStatus('Connecting to the DMEs');
@@ -90,67 +136,66 @@ mgu.run({
             stopping.then(() => {
                 if (!current()) return;
                 active = Feed.create(channels, {
-                    onValues(updates) { if (current()) accept(updates); },
-                    onInvalidated(bank) { if (current()) clearBank(bank); },
+                    onValues(updates, bank, rtt) { if (current()) accept(updates, bank, rtt); },
+                    onInvalidated(bank) { if (current()) resetTiming(bank); },
                     onStatus(message) { if (current()) setStatus(message); },
                 }, ctx);
                 return active.start();
             }).catch((e) => {
-                if (current()) setStatus('Telemetry unavailable. ' + (e && e.message || String(e)));
+                if (current()) setStatus('Telemetry unavailable. ' + (e.message || String(e)));
                 ctx.log.warn(e);
             });
         }
 
-        function openPage(index) {
-            if (!shown() || !Number.isInteger(index) || !pages[index] || index === page) return;
-            page = index;
-            redraw();
-        }
-        if (ctx.onTab) ctx.onTab(openPage);
-        ui.onClick('BTN_PREV', () => openPage((page + pages.length - 1) % pages.length));
-        ui.onClick('BTN_PAGE', () => openPage((page + 1) % pages.length));
-        ui.onClick('BTN_RATE', () => {
-            if (!shown()) return;
-            rates = !rates;
-            redraw();
-            return ui.text('BTN_RATE', rates ? 'Show values' : 'Show sample intervals');
-        });
         ui.onVisible(collect);
         if (ui.onFocus) ui.onFocus(collect);
-        ctx.settings.onChange(collect);
+        ctx.settings.onChange(() => {
+            rates = ctx.settings.get('gridReading') === 'intervals';
+            collect();
+            redraw();
+        });
         if (ctx.onLayout) ctx.onLayout(redraw);
         function close() {
             if (closed) return;
             closed = true;
             collect();
+            if (paintTimer) clearTimeout(paintTimer);
             if (loop) loop.stop();
-            clearTable(ctx.display);
+            clearGrid(ctx.display);
         }
         if (ctx.app && ctx.app.on) ctx.app.on('shutdown', close);
         process.once('exit', close);
 
-        // Data wakes both render paths. Idle ticks only expire individual samples.
-        loop = ctx.loop('MAIN', 25, async () => {
-            // The renderer draws Settings as a sheet on MAIN; the native HMI opens a separate state.
+        // Fresh samples wake the loop immediately. This lower software idle
+        // rate also avoids the kit's forced GC every three ticks on a steady grid.
+        loop = ctx.loop('MAIN', 8, async () => {
             collect();
             if (!shown()) return;
             const now = milliseconds();
-            if (!dirty && now >= drawnAt && now < nextExpiry) return;
-            let count = 0;
-            nextExpiry = Infinity;
-            for (const pair of cells.values()) {
-                for (const cell of pair) {
-                    if (!cell || cell.time > now || cell.time + STALE_MS <= now) continue;
-                    count++;
-                    nextExpiry = Math.min(nextExpiry, cell.time + STALE_MS);
-                }
+            if (metricsChanged && now >= nextSummary) {
+                const parts = cadenceIds.map((id) => medians(cadence.get(id)));
+                const next = 'Median ms   Reply ' + medians(replies) + '     Boost ' + parts[0] +
+                    '     RAM boost ' + parts[1] + '     Timing corr. C1 ' + parts[2];
+                if (summary !== next) { summary = next; dirty = true; }
+                metricsChanged = false;
+                nextSummary = now + 500;
             }
-            drawnAt = now;
+            if (!dirty && now < nextExpiry) return;
+            const gpu = ctx.display.active('MAIN');
+            if (!gpu && now < nextSoftwarePaint) { kick(); return; }
             dirty = false;
             try {
-                await ui.image('MAIN_GFX', draw(ctx, { page, cells, rates, now, count, status }));
+                const frame = draw(ctx, { cells, rates, now, status, cadence: summary });
+                nextExpiry = frame.nextExpiry;
+                const push = ui.image('MAIN_GFX', frame.canvas);
+                if (!gpu) {
+                    // The software HMI encodes its PNG on this same JS thread.
+                    // Leave time for diagnostic callbacks after expensive frames.
+                    const painted = milliseconds();
+                    nextSoftwarePaint = Math.max(now + 33, painted + Math.min(100, (painted - now) / 2));
+                }
+                await push;
             } finally {
-                // kick() inside ui.image() is ignored until the current frame finishes.
                 if (dirty && !closed) setImmediate(kick);
             }
         });

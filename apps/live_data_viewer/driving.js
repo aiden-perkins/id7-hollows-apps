@@ -3,9 +3,16 @@ const { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, temperatureColor, text, ge
 const { chassis, gMeter, pedalStatus, physical, liveRaw } = require('./dynamics');
 const Icons = require('./footer_icons');
 const { layer } = require('./kit/gauges');
-const { gallons, tankPercent } = require('./fuel_math');
 
+const PAGE_GUTTER = 16;
+const GAUGE_GAP = 24;
 const M850I_GEAR_RATIOS = [5.500, 3.520, 2.200, 1.720, 1.317, 1.000, 0.823, 0.640];
+const FOOTER_READOUTS = [
+    ['oilCds', Icons.oil, 'F', 0],
+    ['coolantCds', Icons.coolant, 'F', 0],
+    ['transmission2', Icons.transmission, 'F', 0],
+    ['voltage', Icons.battery, 'V', 2],
+];
 const EXHAUST_BUTTONS = [
     { mode: 'open', key: 'exhaustOpen' },
     { mode: 'closed', key: 'exhaustClosed' },
@@ -61,9 +68,11 @@ function barReading(vm, field) {
     return { value, live: current.live, text: fmt(value, field.places), unit: field.shownUnit };
 }
 function bars(cv, t, vm, box) {
-    const column = box.w / BARS.length, width = 48;
+    const column = (box.w + GAUGE_GAP) / BARS.length, width = column - GAUGE_GAP;
+    // Let ticks and centered labels extend past the outer tracks.
+    const layerX = box.x - GAUGE_GAP / 2, layerWidth = box.w + GAUGE_GAP;
     const top = box.y + 96, bottom = box.y + box.h - 8;
-    const scales = layer(['driving-bars', t.name, box.w, box.h].join('|'), box.w, box.h, (back) => {
+    const scales = layer(['driving-bars', t.name, layerWidth, box.h].join('|'), layerWidth, box.h, (back) => {
         BARS.forEach((field, index) => {
             const cx = column * (index + 0.5), x = cx - width / 2, height = bottom - top;
             text(back, field.label, cx, 22, column - 4, 16, t.dim, { align: 'center', font: 'bold' });
@@ -75,9 +84,9 @@ function bars(cv, t, vm, box) {
             }
         });
     }, cv.textScale);
-    cv.blit(scales, box.x, box.y);
+    cv.blit(scales, layerX, box.y);
     BARS.forEach((field, index) => {
-        const cx = box.x + column * (index + 0.5), x = cx - width / 2;
+        const cx = layerX + column * (index + 0.5), x = cx - width / 2;
         const current = barReading(vm, field), value = current.value;
         const rpm = field.id === 'rpm';
         const color = current.live ? field.color || t.accent : t.dim;
@@ -95,9 +104,9 @@ function bars(cv, t, vm, box) {
         if (rpm && current.live) shiftMarkers(cv, t, vm, x, width, yAt, value);
     });
 }
-function footerValue(cv, icon, shown, color, x, cy, width, maxSize = 36) {
+function footerValue(cv, icon, shown, color, x, cy, width) {
     const valueX = x + 44, available = width - 44, options = { font: 'num' };
-    const size = Math.min(maxSize, maxSize * (available - 2) / Math.max(1, cv.textWidth(shown, maxSize, options)));
+    const size = Math.min(36, 36 * (available - 2) / Math.max(1, cv.textWidth(shown, 36, options)));
     const symbol = layer('driving-icon|' + icon.name + '|' + color, 44, 44,
         (back) => icon(back, 22, 22, color), cv.textScale);
     cv.blit(symbol, x - 4, cy - 22);
@@ -108,18 +117,13 @@ function readout(cv, t, vm, id, icon, unit, x, cy, width, places) {
     const color = unit === 'F' ? temperatureColor(t, id, current) : (current.live ? t.accent : t.dim);
     footerValue(cv, icon, shown, color, x, cy, width);
 }
-function fuel(cv, t, vm, x, cy, width) {
-    const current = physical(vm, 'tankTotal', 'L');
-    const gal = gallons(current.value);
-    const shown = fmt(gal, 2) + ' G  ' + fmt(tankPercent(gal), 0) + '%';
-    footerValue(cv, Icons.fuel, shown, current.live ? t.accent : t.dim, x, cy, width, 32);
-}
-function exhaustControls(cv, t, vm, x, cy) {
-    const w = 140, h = 56, gap = 14, by = cy - h / 2;
+function exhaustControls(cv, t, vm, barBox, cy) {
+    const h = 56, by = cy - h / 2;
+    const w = (barBox.w - GAUGE_GAP * (EXHAUST_BUTTONS.length - 1)) / EXHAUST_BUTTONS.length;
     EXHAUST_BUTTONS.forEach(({ mode, key }, index) => {
-        const bx = x + index * (w + gap);
+        const bx = barBox.x + index * (w + GAUGE_GAP);
         const selected = vm.exhaustMode === mode;
-        const button = layer(['driving-exhaust', t.name, mode, selected].join('|'), w + 4, h + 4, (back) => {
+        const button = layer(['driving-exhaust', t.name, mode, selected, w].join('|'), w + 4, h + 4, (back) => {
             const fill = selected ? '#ffffff' : t.panelTop, ink = selected ? '#11151a' : t.text;
             const cx = w / 2 + 2, middle = h / 2 + 2;
             back.roundRect(2, 2, w, h, 7, fill);
@@ -132,23 +136,28 @@ function exhaustControls(cv, t, vm, x, cy) {
     });
 }
 module.exports = function driving(cv, t, vm) {
+    const left = vm.contentLeft + PAGE_GUTTER, right = vm.contentRight - PAGE_GUTTER;
     const top = vm.contentTop + 4, bottom = vm.contentBottom - 4;
     const footerTop = bottom - 88, height = footerTop - 12 - top;
-    gMeter(cv, t, vm, { x: 16, y: top, w: 256, h: height });
-    pedalStatus(cv, t, vm, 'parkingBrake', 'PARKING BRAKE', 78, top + height - 32, 124);
-    pedalStatus(cv, t, vm, 'kickdown', 'KICKDOWN', 210, top + height - 32, 124);
-    chassis(cv, t, vm, { x: 288, y: top, w: 740, h: height });
-    bars(cv, t, vm, { x: 1056, y: top, w: 528, h: height });
-    cv.line(16, footerTop, 1584, footerTop, 1, t.track);
+    const meterBox = { x: left, y: top, w: 256, h: height };
+    const chassisBox = { x: left + meterBox.w + PAGE_GUTTER, y: top, w: 740, h: height };
+    const divider = chassisBox.x + chassisBox.w, barLeft = divider + PAGE_GUTTER;
+    const barBox = { x: barLeft, y: top, w: right - barLeft, h: height };
+    gMeter(cv, t, vm, meterBox);
+    const pedalWidth = 124, pedalY = top + height - 32;
+    pedalStatus(cv, t, vm, 'parkingBrake', 'PARKING BRAKE', left + pedalWidth / 2, pedalY, pedalWidth);
+    pedalStatus(cv, t, vm, 'kickdown', 'KICKDOWN', left + meterBox.w - pedalWidth / 2, pedalY, pedalWidth);
+    chassis(cv, t, vm, chassisBox);
+    bars(cv, t, vm, barBox);
+    cv.line(left, footerTop, right, footerTop, 1, t.track);
     const footerMiddle = footerTop + 44;
-    readout(cv, t, vm, 'oilCds', Icons.oil, 'F', 16, footerMiddle, 152, 0);
-    readout(cv, t, vm, 'coolantCds', Icons.coolant, 'F', 184, footerMiddle, 152, 0);
-    readout(cv, t, vm, 'transmission2', Icons.transmission, 'F', 352, footerMiddle, 152, 0);
-    readout(cv, t, vm, 'voltage', Icons.battery, 'V', 520, footerMiddle, 168, 2);
-    fuel(cv, t, vm, 704, footerMiddle, 236);
+    const column = (divider - left) / (FOOTER_READOUTS.length + 1);
+    FOOTER_READOUTS.forEach(([id, icon, unit, places], index) => {
+        readout(cv, t, vm, id, icon, unit, left + index * column, footerMiddle, column - PAGE_GUTTER, places);
+    });
     const liveEthanol = Number.isFinite(vm.ethanolPct);
     footerValue(cv, Icons.ethanol, liveEthanol ? fmt(vm.ethanolPct, 1) + '%' : '--',
-        liveEthanol ? t.accent : t.dim, 956, footerMiddle, 156);
-    cv.line(1124, footerMiddle - 24, 1124, footerMiddle + 24, 1, t.track);
-    exhaustControls(cv, t, vm, 1136, footerMiddle);
+        liveEthanol ? t.accent : t.dim, divider - column, footerMiddle, column - PAGE_GUTTER);
+    cv.line(divider, footerMiddle - 24, divider, footerMiddle + 24, 1, t.track);
+    exhaustControls(cv, t, vm, barBox, footerMiddle);
 };

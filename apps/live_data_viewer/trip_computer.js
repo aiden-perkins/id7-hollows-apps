@@ -39,7 +39,7 @@ function consumption(count, unit) {
 }
 
 function decode(d, raw) {
-    // ConsumptionHistory2 delivers three independent scalar fields.
+    // Both ConsumptionHistory versions deliver the period, unit and count independently.
     if (d.field === 'resetOption') {
         const period = Number.isInteger(raw) ? resetPeriods[raw] : raw;
         return resetPeriods.includes(period) ? live(period, '') : invalid('Unknown trip period');
@@ -72,16 +72,15 @@ function decode(d, raw) {
     return consumption(trip.consumptionCombustionAverageDigit, v3 ? units.averageConsumptionCombustion : units.consumption);
 }
 
-function historyDistance(model) {
-    const ids = ['historyReset2', 'historyDistanceUnit2', 'historyDistanceCount2'];
+function historyDistance(model, ids) {
     const [period, unit, count] = ids.map((id) => model.state(model.definitions[id]));
     if (period.state === 'live' && period.value !== 'REFUEL') {
         return { state: 'unavailable', note: 'Trip distance is for a different reset period' };
     }
     const missing = [period, unit, count].find((s) => s.state !== 'live');
     if (missing) return { state: missing.state, note: missing.note };
-    const r = model.readings;
-    if (r.historyDistanceCount2.samples <= Math.max(r.historyReset2.countAtChange, r.historyDistanceUnit2.countAtChange)) {
+    const [periodReading, unitReading, countReading] = ids.map((id) => model.readings[id]);
+    if (countReading.samples <= Math.max(periodReading.countAtChange, unitReading.countAtChange)) {
         return { state: 'waiting', note: 'Waiting for distance in the current trip period and unit' };
     }
     return distance(count.value, unit.value);

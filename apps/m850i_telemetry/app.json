@@ -2,7 +2,7 @@
   "id": "m850i_telemetry",
   "title": "M850i Telemetry",
   "description": "Live boost, ignition correction and engine channels from both M850i DMEs",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "vendor": "custom",
   "mguInternet": true,
   "config": { "settingsPreferencesOnly": true },
@@ -22,14 +22,15 @@
       "title": "M850i Telemetry",
       "graphic": "MAIN_GFX",
       "buttons": [
-        ["BTN_PREV", "Previous"],
-        ["BTN_PAGE", "Next"],
-        ["BTN_RATE", "Show sample intervals"],
         ["BTN_SETTINGS", "Settings"]
       ]
     }
   ],
   "settings": [
+    {
+      "key": "gridReading", "label": "Grid readings", "type": "choice", "default": "values",
+      "options": [["values", "Channel values"], ["intervals", "Sample intervals (ms)"]]
+    },
     {
       "key": "transport", "label": "Diagnostic connection", "type": "choice", "default": "tasu",
       "options": [

@@ -8,8 +8,18 @@ const address = (n) => [Math.floor(n / 0x1000000), Math.floor(n / 0x10000) & 255
 const sizeOf = (field) => field.bytes * (field.count || 1);
 
 function record(did, fields, aggregate) {
-    const length = fields.reduce((total, f) => total + sizeOf(f), 0);
-    return { did, fields, length, aggregate };
+    const layout = [];
+    let length = 0, ambient = null;
+    for (const field of fields) {
+        for (let i = 0; i < (field.count || 1); i++) {
+            const name = field.count > 1 ? field.name + ' ' + (i + 1) : field.name;
+            const item = { field, name, offset: length, ram: name.startsWith('(RAM) ') };
+            if (name === AMBIENT && field.unit === 'hPa') ambient = item;
+            layout.push(item);
+            length += field.bytes;
+        }
+    }
+    return { did, fields, length, aggregate, layout, ambient };
 }
 
 // Multiple direct DIDs may be returned as an ordered subset. A missing or a
@@ -54,35 +64,30 @@ function displayUnits(raw, field, unit, ambient) {
     return NaN;
 }
 
-function publish(records, bank, time) {
-    const values = [];
+function publish(records, bank, time, roundTrip) {
+    // Resolve the shared pressure reference first, regardless of the ECU's
+    // record order. All byte offsets and array element names were prepared once.
     for (const sample of records) {
-        let at = 0;
-        for (const f of sample.entry.fields) {
-            for (let i = 0; i < (f.count || 1); i++) {
-                const name = f.count > 1 ? f.name + ' ' + (i + 1) : f.name;
-                const raw = scalar(sample.bytes, at, f);
-                at += f.bytes;
-                if (name === AMBIENT && f.unit === 'hPa') bank.session.ambient = raw > 0 ? raw : null;
-                values.push({ name, raw, field: f });
+        const ref = sample.entry.ambient;
+        if (ref) {
+            const raw = scalar(sample.bytes, ref.offset, ref.field);
+            bank.session.ambient = raw > 0 ? raw : null;
+        }
+    }
+    const updates = [];
+    for (const sample of records) {
+        for (const item of sample.entry.layout) {
+            const c = bank.channels.get(item.name);
+            if (!c) continue;
+            const raw = scalar(sample.bytes, item.offset, item.field);
+            const value = displayUnits(raw, item.field, c.unit, bank.session.ambient);
+            if (Number.isFinite(value)) {
+                updates.push({ id: c.id, bank: bank.index, value, time });
+                if (item.ram && bank.ramSeen.size < bank.ramCount) bank.ramSeen.add(c.id);
             }
         }
     }
-    // Resolve the reference after decoding the entire frame, even when the RAM
-    // record arrived first. An absent reference only invalidates gauge pressures.
-    // The native decoder retains one ambient reference across the logger's groups.
-    const ambient = bank.session.ambient;
-    const updates = [];
-    for (const item of values) {
-        const c = bank.channels.get(item.name);
-        if (!c) continue;
-        const value = displayUnits(item.raw, item.field, c.unit, ambient);
-        if (Number.isFinite(value)) {
-            updates.push({ id: c.id, bank: bank.index, value, time });
-            if (c.id.startsWith('(RAM) ')) bank.ramSeen.add(c.id);
-        }
-    }
-    if (updates.length) bank.session.values(updates);
+    if (updates.length) bank.session.values(updates, bank.index, roundTrip);
 }
 
 module.exports = { word, address, sizeOf, record, unpack, publish };

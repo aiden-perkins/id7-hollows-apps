@@ -2,10 +2,7 @@
 
 ## current problems/things to change
 
-- max timing correct still doesnt work
-- xdrive still doesnt work
-- accel pedal still doesnt work great - match upstream
-- fix the exhaust icons
+- test
 
 ## tabs
 
@@ -101,3 +98,14 @@ To change these display defaults, edit the two temperature columns and rebuild L
 *   boost source shouldnt be selectable - keep it the same as it is
 *   add 5 minutes to graph window
 *   what is category order, remove this, not sure why its here
+
+ill have u try a few things first before we meet up, prolly not gonna work but its worth a shot
+
+first thing is have you tried connecting/searching for updates at a different real world location? could just be bad cellular at ur house or smth
+next I would make sure data is on, go to Apps -> All Apps -> System settings -> Data Privacy - make sure "No service" isn't selected
+lastly, go to Apps -> Vehicle -> Vehicle status -> Check Control - is there anything here? send photo if possible
+
+if none of those work i have more things I can try with ista in person with my laptop, i can do it remotely but yeah u need a windows laptop & enet cable
+
+lmk if u do just want to meet up
+

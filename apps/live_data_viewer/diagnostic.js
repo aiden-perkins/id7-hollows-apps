@@ -74,7 +74,7 @@ class DiagnosticServices {
         this.statusPage = statusPage; this.liveGauges = liveGauges;
         const active = definitions.filter((d) => d.diag);
         const engine = this.model.settings.bm3Engine;
-        const sourceFor = (d) => [d.id, D.sourceKey(d), d.field, d.diag, d.diagCandidates, d.fallbackFor,
+        const sourceFor = (d) => [d.id, D.sourceKey(d), d.field, d.diag, d.diagCandidates, d.fallbackFor, d.fallbackMaxAgeMs,
             d.selectDiagCandidates ? engine : null];
         const signature = JSON.stringify([page, active.map((d) => [sourceFor(d), d.focusedFast, d.statusPoll,
             d.pollMs, d.sampleMs, d.refreshPriority, d.batchPressure, d.background])]);
@@ -421,7 +421,7 @@ class DiagnosticServices {
         const groups = this.groups.filter((group) => {
             if (this.pending.has(group.target)) return false;
             const wanted = (!group.boost || needBoost) && group.entries.some(({ d }) =>
-                !d.fallbackFor || this.model.state(this.model.definitions[d.fallbackFor]).state !== 'live');
+                !d.fallbackFor || this.model.state(this.model.definitions[d.fallbackFor], d.fallbackMaxAgeMs).state !== 'live');
             if (!wanted && group.batchCheck) this._checkBatchMember(group, false);
             return wanted;
         });

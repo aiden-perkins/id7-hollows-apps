@@ -15,7 +15,7 @@ const IF = {
     tpms: 'de.bmw.infotainment.vehicle.TPMS', vehicle: 'de.bmw.infotainment.vehicle.Vehicle',
     sensors: 'de.bmw.infotainment.vehicle.TPMSInternalData',
     resetLogic3: 'de.bmw.infotainment.resetlogic.ResetLogic3', resetLogic2: 'de.bmw.infotainment.resetlogic.ResetLogic2',
-    history2: 'de.bmw.infotainment.ConsumptionHistory2',
+    history3: 'de.bmw.infotainment.ConsumptionHistory3', history2: 'de.bmw.infotainment.ConsumptionHistory2',
 };
 const definitions = [];
 // BMW M Laptimer scalings reused by kit/runtime/car.js; values are stored in US display units.
@@ -292,12 +292,24 @@ candidate('tyreTemperatureUnit', 'Reported tire temperature unit', 'sources', 'T
 });
 candidate('rearTorqueShare', 'Rear axle torque share', 'driving', 'Drivetrain', 'thermal', 'basicDataSet',
     'valueDistributionLongitudinalTorqueRearAxisFrontAxis', 65535,
-    'Saved Car Vitals config.torqueSplitRear: raw * 0.01 percent toward the rear axle; front is 100 minus rear. Reuses the upstream scale/convention, not independently calibrated axle power. Requires a documented valid qualifier; no DB32, clutch-position or drive-mode estimate is substituted.',
+    'Car Vitals config.torqueSplitRear: raw * 0.01 percent toward the rear axle; front is 100 minus rear. The distribution bar uses this qualified factory signal.',
     { read: false, decoder: 'torqueShareRear', qualifier: 'qualifierValueDistributionLongitudinalTorqueRearAxisFrontAxis',
         validQualifiers: { 2: 'SIGNALWERT_IST_GUELTIG', 10: 'SIGNALWERT_IST_GUELTIG__REKALIBRIERUNGSBEDARF' } });
-['frontPower', 'rearPower'].forEach((id, index) => add(id, (index ? 'Rear' : 'Front') + ' axle power (estimated)', 'driving', 'Drivetrain', {
-    kind: 'derived', numeric: true, unit: 'hp', dependsOn: ['horsepower', 'rearTorqueShare'], staleMs: 2000, maxSkewMs: 1000,
-    notes: 'Estimated crankshaft horsepower allocated using the reported BasicDataSet front/rear torque share. Assumes equal axle speeds and ignores drivetrain losses; not measured delivered axle or wheel horsepower. Both inputs must be live, at most 2 seconds old and delivered within 1 second. No DB32, clutch-position or drive-mode split estimate is substituted.' }));
+const axlePowerSkewMs = 1000;
+const axleFallback = { pollMs: 100, staleMs: 2000, fallbackFor: 'rearTorqueShare', fallbackMaxAgeMs: axlePowerSkewMs };
+diagnostic('lmvFrontTorque', 'Transfer-case actual front torque', 'sources', 'Drivetrain', 0x19, 0xDB32, 0, 2, {
+    ...axleFallback, unit: 'Nm', scale: 0.25, physicalMin: -200, physicalMax: 2500, diag: { signed: true, exactBytes: 8 },
+    notes: 'ISTA LMV_G11 LMV_MOMENT: actual torque at +0, actual qualifier at +2. Uses the Car Vitals plausibility range and the observed operating qualifier 0x0002. The requested torque at +4 is a separate quantity.' });
+diagnostic('gearboxOutputRpm', 'Transmission output shaft speed', 'sources', 'Drivetrain', 0x18, 0xDA2A, 2, 2, {
+    ...axleFallback, unit: 'rpm', physicalMin: 0, physicalMax: 10000, diag: { signed: true, exactBytes: 4 },
+    notes: 'ISTA GSZFBCE EINAUSGANG_DREHZAHL: signed BE16 input and output shaft speeds at +0 and +2, each 1 rpm/count, range 0–10000 rpm. One reply supplies both speeds.' });
+['frontPower', 'rearPower'].forEach((id, index) => {
+    const inputs = ['horsepower', 'rearTorqueShare', 'lmvFrontTorque', 'gearboxOutputRpm'];
+    if (index) inputs.push('rpm', 'torque', 'gear', 'gearSelection');
+    add(id, (index ? 'Rear' : 'Front') + ' axle power (estimated)', 'driving', 'Drivetrain', {
+        kind: 'derived', numeric: true, unit: 'hp', dependsOn: inputs, staleMs: 2000, maxSkewMs: axlePowerSkewMs,
+        notes: 'Prefer engine HP allocated by the qualified factory torque split. With no fresh split, estimate front HP from LMV actual torque and gearbox output RPM, assuming equal propshaft speeds. Rear HP is the crankshaft remainder in a forward gear with low converter slip and excludes any correction for drivetrain losses.' });
+});
 ['Right', 'Left'].forEach((side, index) => {
     const target = 0x12 + index;
     diagnostic('exhaustCommand' + side, side + ' DME tester exhaust command', 'sources', 'Exhaust', target, 0x62FD, 0, 2, {
@@ -386,16 +398,23 @@ for (const version of [3, 2]) {
     tripField('refuelMpg' + version, 'Average MPG since refuel', source, 'bcDataAll', 'consumptionCombustionAverageDigit', 'MPG');
 }
 tripField('refuelDistance3', 'Distance since refuel', 'resetLogic3', 'bcDataAll', 'counterDistance', 'mi');
-tripField('historyReset2', 'Trip distance period', 'history2', 'resetOption', null, '', { tripContext: true });
-tripField('historyDistanceUnit2', 'Trip distance unit', 'history2', 'unitDistance', null, '', { tripContext: true });
-tripField('historyDistanceCount2', 'Trip distance counter', 'history2', 'counterDistance', null, 'raw');
-add('refuelDistance2', 'Factory distance since refuel', 'fuel', 'Trip computer', {
-    kind: 'derived', numeric: true, unit: 'mi', dependsOn: ['historyReset2', 'historyDistanceUnit2', 'historyDistanceCount2'],
-    notes: 'ConsumptionHistory2 distance only during the REFUEL period in its reported distance unit.' });
-for (const [id, name, unit] of [['odometer', 'Odometer', 'mi'], ['refuelDistance', 'Distance since refuel', 'mi'],
-    ['refuelMpg', 'Average MPG since refuel', 'MPG']]) {
+for (const [version, id] of [[3, 'refuelDistanceHistory3'], [2, 'refuelDistance2']]) {
+    const source = 'history' + version, period = 'historyReset' + version;
+    const unit = 'historyDistanceUnit' + version, count = 'historyDistanceCount' + version;
+    tripField(period, 'Trip distance period', source, 'resetOption', null, '', { tripCountId: count });
+    tripField(unit, 'Trip distance unit', source, 'unitDistance', null, '', { tripCountId: count });
+    tripField(count, 'Trip distance counter', source, 'counterDistance', null, 'raw');
+    add(id, 'ConsumptionHistory' + version + ' distance since refuel', 'fuel', 'Trip computer', {
+        kind: 'derived', numeric: true, unit: 'mi', historyDistance: true, dependsOn: [period, unit, count],
+        notes: 'Use this history counter only during its REFUEL period and in its reported distance unit.' });
+}
+for (const [id, name, unit, inputs] of [
+    ['odometer', 'Odometer', 'mi', ['odometer3', 'odometer2']],
+    ['refuelDistance', 'Distance since refuel', 'mi', ['refuelDistance3', 'refuelDistanceHistory3', 'refuelDistance2']],
+    ['refuelMpg', 'Average MPG since refuel', 'MPG', ['refuelMpg3', 'refuelMpg2']],
+]) {
     add(id, name, 'fuel', 'Trip computer', { kind: 'derived', numeric: true, unit, preferred: true,
-        dependsOn: [id + '3', id + '2'], notes: 'Prefer ResetLogic3, then the factory trip computer.' });
+        dependsOn: inputs, notes: 'Prefer ResetLogic3, then the factory trip computer.' });
 }
 
 diagnostic('fuelHighActual', 'High-pressure fuel (actual)', 'health', 'Fuel system', 0x12, 0xF423, 0, 2, {
@@ -555,6 +574,20 @@ function decode(d, raw) {
         if (conversion.physicalMin !== undefined && celsius < conversion.physicalMin ||
             conversion.physicalMax !== undefined && celsius > conversion.physicalMax) {
             return { state: 'invalid', note: 'Diagnostic value outside the documented upstream physical range' };
+        }
+        if (d.id === 'lmvFrontTorque') {
+            // Full UDS frame: 62 DB 32, actual Nm word, actual qualifier word, requested Nm/qualifier.
+            const q = raw.uds && raw.uds.length === 11 ? raw.uds[5] * 256 + raw.uds[6] : null;
+            if (q !== 2) return { state: 'unavailable', note: 'Unconfirmed LMV actual-torque qualifier: ' + q };
+            return { state: 'live', value: physical, unit: 'Nm',
+                quality: 'LMV actual torque; qualifier 0x0002 observed on the M850i and in G22 driving data. LMV_G11 supplies no qualifier enum.' };
+        }
+        if (d.id === 'gearboxOutputRpm') {
+            if (!raw.uds || raw.uds.length !== 7) return { state: 'invalid', note: 'Incomplete EGS shaft-speed pair' };
+            const input = raw.uds[3] * 256 + raw.uds[4];
+            // A negative signed word also falls outside the documented 0–10000 rpm range.
+            return { state: 'live', value: physical, unit: 'rpm', inputRpm: input <= 10000 ? input : null,
+                quality: 'GSZFBCE transmission output speed, with turbine speed from the same reply' };
         }
         return { state: 'live', value: physical, unit: d.unit, quality: 'Documented diagnostic conversion; ' +
             (d.diag.validAt !== undefined || d.diag.qualityAt !== undefined ? 'documented qualifier accepted' :

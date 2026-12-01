@@ -44,7 +44,15 @@ class Link {
             const op = this.queue.splice(i, 1)[0];
             this.pending.set(op.target, op);
             const timeLimit = op.sid === 0x2c ? 1600 : 1000;
-            op.timer = setTimeout(() => this.finish(op, fault('Response timed out', 'timeout')), timeLimit);
+            const expire = () => {
+                // The native SDK serializes method calls. Waiting for the
+                // other DME's verdict must not consume this DME's reply window.
+                if (op.sentAt === undefined) return this.finish(op, fault('Diagnostic queue busy', 'busy'));
+                const remaining = op.sentAt + timeLimit - milliseconds();
+                if (remaining > 0) op.timer = setTimeout(expire, Math.ceil(remaining));
+                else this.finish(op, fault('Response timed out', 'timeout'));
+            };
+            op.timer = setTimeout(expire, timeLimit);
             this.send(op, timeLimit).then(() => {
                 op.accepted = true;
                 if (op.reply) this.finish(op, null, op.reply);
@@ -56,16 +64,24 @@ class Link {
         if (this.pending.get(op.target) !== op) return;
         clearTimeout(op.timer);
         this.pending.delete(op.target);
-        if (error) op.reject(error);
+        if (error && error.kind === 'busy' && op.sid === 0x22 && !op.deferred && this.pending.size && this.limit === 1) {
+            // The other DME still has the gateway. Keep the refused read's FIFO
+            // place and retry it once after that reply, with a fresh timeout.
+            const { target, sid, data, accepts, resolve, reject } = op;
+            this.queue.unshift({ target, sid, data, accepts, resolve, reject, deferred: true });
+        } else if (error) op.reject(error);
         else if (result.uds[0] === 0x7f) {
             op.reject(fault('NRC ' + result.uds[2].toString(16).toUpperCase(), 'nrc', result.uds[2]));
-        } else op.resolve(result);
+        } else {
+            if (op.sid === 0x22 && this.noteRead) this.noteRead(op, result.time);
+            op.resolve(result);
+        }
         this.pump();
     }
 
     receive(target, uds) {
         const op = this.pending.get(target);
-        if (!op || !op.sent || !uds.length) return;
+        if (!op || op.sentAt === undefined || !uds.length) return;
         if (uds[0] === 0x7f) {
             if (uds.length !== 3 || uds[1] !== op.sid) return;
             if (uds[2] === 0x78) {
@@ -78,7 +94,8 @@ class Link {
                 return;
             }
         } else if (uds[0] !== op.sid + 0x40 || !op.accepts(uds)) return;
-        const result = { uds, time: milliseconds() };
+        const time = milliseconds();
+        const result = { uds, time, roundTrip: time - op.sentAt };
         if (op.accepted) this.finish(op, null, result);
         else if (!op.reply) op.reply = result;
     }
@@ -99,6 +116,9 @@ class TasuLink extends Link {
         super();
         this.ctx = ctx;
         this.name = 'Head unit';
+        this.parallelDelay = 2000;
+        this.serialReads = 0;
+        this.parallelReads = 0;
     }
 
     async open() {
@@ -109,10 +129,15 @@ class TasuLink extends Link {
         if (this.closed) { this.release(); return; }
         await signals.on(p, 'sendTasuResponse', (event) => {
             if (this.closed || !event || ![0, 'NO_ERROR'].includes(event.errorCode)) return;
-            const b = toBytes(event.udsResponse);
+            const raw = event.udsResponse, payload = raw && raw.data || raw;
+            const b = Array.isArray(payload) || payload instanceof Uint8Array ? payload : toBytes(payload);
             // The M850i capture carries tester F2, ECU at 6 and a BE16 UDS length at 7.
             if (b.length >= 10 && b[1] === 0xf2 && b[2] !== 0x7f &&
-                b[7] * 256 + b[8] === b.length - 9) this.receive(b[6], b.slice(9));
+                b[7] * 256 + b[8] === b.length - 9 && this.pending.has(b[6])) {
+                // Snapshot native bytes once. Individual DIDs are Buffer slices
+                // of this response, including when the method verdict arrives later.
+                this.receive(b[6], Buffer.from(b).slice(9));
+            }
         }, this.ctx.log);
         if (this.closed) return;
         await signals.onAvailable(p, (available) => {
@@ -128,21 +153,35 @@ class TasuLink extends Link {
         const p = this.proxy;
         const guard = { callMethod: (name, args, ms) => {
             if (this.closed || this.pending.get(op.target) !== op) throw fault('Request expired', 'link');
-            op.sent = true;
+            const other = this.pending.get(op.target === TARGETS[0] ? TARGETS[1] : TARGETS[0]);
+            op.overlap = !!other && other.sentAt !== undefined && !other.reply;
+            op.sentAt = milliseconds();
             return p.callMethod(name, args, ms);
         } };
         const ack = await this.ctx.signals.call(guard, 'sendTasuRequest', {
             sourceAddress: 0xf2, targetAddress: op.target, serviceID: op.sid,
             subroutineID: 0, udsData: Buffer.from(op.data), udsDataLength: op.data.length, deadlockTime: 0,
         }, timeout);
+        if (this.closed || this.pending.get(op.target) !== op) return;
         const verdict = ack && typeof ack === 'object' ? ack.TasuErrorEnum : ack;
         if ([0, 1, 'NO_ERROR', 'REQUEST_PENDING'].includes(verdict)) return;
         if (verdict === 7 || verdict === 'APP_REQUEST_TEMPORARILY_NOT_ACCEPTED') {
-            // Some TASU providers only accept one job at a time. FIFO then alternates the two banks.
+            // A transient busy can occur during setup. Serve one DME at a time
+            // until enough successful reads justify another two-bank attempt.
             this.limit = 1;
+            this.serialReads = 0;
+            this.parallelReads = 0;
+            this.parallelAt = milliseconds() + this.parallelDelay;
+            if (op.overlap) this.parallelDelay = Math.min(60000, this.parallelDelay * 2);
             throw fault('Head unit busy', 'busy');
         }
         throw fault('TASU ' + String(verdict), 'verdict');
+    }
+
+    noteRead(op, time) {
+        if (this.limit === 1) {
+            if (++this.serialReads >= 8 && time >= this.parallelAt) this.limit = 2;
+        } else if (op.overlap && ++this.parallelReads >= 4) this.parallelDelay = 2000;
     }
 
     release() {
@@ -213,7 +252,7 @@ class EnetLink extends Link {
         frame.writeUInt16BE(1, 4);
         frame[6] = ENET_TESTER; frame[7] = op.target; frame[8] = op.sid;
         Buffer.from(op.data).copy(frame, 9);
-        op.sent = true;
+        op.sentAt = milliseconds();
         this.socket.write(frame);
     }
 

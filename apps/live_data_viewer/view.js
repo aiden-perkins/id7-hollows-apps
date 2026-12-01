@@ -24,7 +24,9 @@ function draw(ctx, vm) {
     const headH = cv.chrome ? FULL.headH : 0;
     const contentTop = full ? (headH - cv.place.oy) / cv.place.scale + 8 : G.TOP;
     const contentBottom = full ? (cv.place.h - cv.place.oy) / cv.place.scale - 8 : cv.h - 8;
-    const page = Object.assign({}, vm, { contentTop, contentBottom });
+    const contentLeft = full ? FULL.src.x : 0;
+    const contentRight = full ? FULL.src.x + FULL.src.w : cv.w;
+    const page = Object.assign({}, vm, { contentTop, contentBottom, contentLeft, contentRight });
     if (vm.page === 'driving') driving(cv, t, page);
     else if (vm.page === 'status') status(cv, t, page, ctx.display);
     else if (vm.page === 'fuel') fuel.draw(cv, t, page);

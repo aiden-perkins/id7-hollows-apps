@@ -6,9 +6,9 @@ const alternatives = require('./did_fallbacks');
 const { word, address, sizeOf, record, unpack, publish } = require('./records');
 const now = require('./clock');
 
-// One complete sample every 65 ms if the selected transport and ECU can deliver it.
-// The CSVs' median row interval is 90 ms. Account for request time in this budget.
-const INTERVAL = 65, SLOT_FIRST = 0xf300, SLOT_LAST = 0xf30f;
+// Start-to-start, including the request itself. A slower reply costs no extra
+// sleep. Keep the original pacing on individual noncritical fallback reads.
+const BATCH_MS = 25, SINGLE_MS = 65, SLOT_FIRST = 0xf300, SLOT_LAST = 0xf30f;
 const CRITICAL = /Boost|Ambient Pressure|Ignition Timing Corr\.|^(Engine speed|Vehicle Speed)$/;
 const sizeOrRange = (e) => e.kind === 'layout' || (e.kind === 'nrc' && [0x13, 0x14, 0x31].includes(e.code));
 const temporary = (e) => ['timeout', 'busy', 'verdict', 'link'].includes(e.kind) ||
@@ -26,8 +26,20 @@ function splitFields(fields) {
     })]);
 }
 
-function group(records) {
-    return { records, due: 0, failures: 0, critical: records.some((r) => r.fields.some((f) => CRITICAL.test(f.name))) };
+function group(records, confirmed) {
+    return { records, due: 0, failures: 0, replyMs: null, confirmed: !!confirmed, refused: new WeakSet(),
+        critical: records.some((r) => r.fields.some((f) => CRITICAL.test(f.name))) };
+}
+
+const period = (g) => g.critical || g.records.length > 1 || g.records[0].aggregate ? BATCH_MS : SINGLE_MS;
+
+function timelyBatch(a, b, elapsed) {
+    if (![a.replyMs, b.replyMs, elapsed].every(Number.isFinite)) return true;
+    // Compare against the working plan. With one critical group its two turns
+    // per general turn shorten the fast-channel budget. Allow for bus jitter.
+    let budget = a.replyMs + b.replyMs;
+    if (a.critical !== b.critical) budget -= (a.critical ? b : a).replyMs / 2;
+    return elapsed <= Math.max(BATCH_MS, budget) * 1.25 + 5;
 }
 
 // BM3's 3.28.002 planner budgets 57 ordinary or 83 RAM data bytes and up to
@@ -74,6 +86,10 @@ class Bank {
         this.ramError = '';
         this.alternates = new Map();
         this.directMemory = new Map();
+        this.requests = new WeakMap();
+        this.combineAfter = 0;
+        this.combineMisses = 0;
+        this.triedSingleSlot = false;
 
         const ordinary = [];
         for (const field of profile.ordinary) {
@@ -104,11 +120,15 @@ class Bank {
     }
 
     async read(records) {
-        const ids = [];
-        for (const r of records) ids.push(...word(r.did));
-        const first = new Set(records.map((r) => r.did));
-        const reply = await this.link.request(this.target, 0x22, ids, (u) => first.has(u[1] * 256 + u[2]));
-        return { samples: unpack(reply.uds, records), time: reply.time };
+        let request = this.requests.get(records);
+        if (!request) {
+            const data = [], ids = new Set();
+            for (const r of records) { data.push(...word(r.did)); ids.add(r.did); }
+            request = { data, accepts: (u) => ids.has(u[1] * 256 + u[2]) };
+            this.requests.set(records, request);
+        }
+        const reply = await this.link.request(this.target, 0x22, request.data, request.accepts);
+        return { samples: unpack(reply.uds, records), time: reply.time, roundTrip: reply.roundTrip };
     }
 
     async identify() {
@@ -152,13 +172,18 @@ class Bank {
     dropNames(fields) {
         const names = new Set(fields.map((f) => f.name));
         for (const g of this.groups.slice()) {
-            g.records = g.records.filter((r) => r.aggregate || !r.fields.every((f) => names.has(f.name)));
+            const remaining = g.records.filter((r) => r.aggregate || !r.fields.every((f) => names.has(f.name)));
+            if (remaining.length === g.records.length) continue;
+            g.records = remaining;
+            g.confirmed = false;
+            g.replyMs = null;
+            g.refused = new WeakSet();
             if (!g.records.length) this.groups.splice(this.groups.indexOf(g), 1);
             else g.critical = g.records.some((r) => r.fields.some((f) => CRITICAL.test(f.name)));
         }
     }
 
-    async vacant(preferRamSlot) {
+    async vacant(preferRamSlot, spareOnly) {
         // Only NRC 31 on the exact read indicates a candidate is unused. A
         // positive response belongs to an existing reader and is left alone.
         const preferred = preferRamSlot ? SLOT_FIRST + 1 : SLOT_FIRST;
@@ -171,23 +196,32 @@ class Bank {
             try { await this.link.request(this.target, 0x22, id, (u) => u[1] === id[0] && u[2] === id[1]); }
             catch (e) { if (e.kind === 'nrc' && e.code === 0x31) return did; throw e; }
             this.slots.add(did);
+            if (spareOnly) break;
         }
         throw fault('Measurement blocks occupied', 'occupied');
     }
 
     async define(job) {
-        const { fields } = job;
+        const { fields, replace } = job;
         if (!fields.length) return;
-        const did = await this.vacant(job.preferRamSlot);
-        if (!this.active()) return;
-        const id = word(did), byDid = fields.filter((f) => f.did !== undefined);
-        const byAddress = fields.filter((f) => f.address !== undefined);
-        const block = record(did, byDid.concat(byAddress), true);
-        this.slots.add(did);
+        if (replace && !replace.every((old) => this.groups.includes(old.group) && old.records === old.group.records)) {
+            if (job.block) await this.release(job.block.did);
+            return;
+        }
+        if (!job.block) {
+            const did = await this.vacant(job.preferRamSlot, !!replace);
+            if (!this.active()) return;
+            const regular = fields.filter((f) => f.did !== undefined);
+            const ram = fields.filter((f) => f.address !== undefined);
+            job.block = record(did, regular.concat(ram), true);
+            job.parts = [regular, ram].filter((part) => part.length);
+            this.slots.add(did);
+        }
+        const block = job.block, did = block.did, id = word(did);
+        let replyMs;
         try {
-            for (const source of [byDid, byAddress]) {
-                if (!source.length) continue;
-                const mode = source === byDid ? 1 : 2;
+            while (job.parts.length) {
+                const source = job.parts[0], mode = source[0].did !== undefined ? 1 : 2;
                 const data = [mode, ...id];
                 if (mode === 2) data.push(0x24);
                 for (const f of source) {
@@ -198,29 +232,42 @@ class Bank {
                     await this.link.request(this.target, 0x2c, data,
                         (u) => u.length === 4 && u[1] === mode && u[2] === id[0] && u[3] === id[1]);
                 } catch (e) { e.defineMode = mode; throw e; }
-                // A confirmed first definition establishes ownership even if the append fails.
                 this.owned.add(did);
+                job.parts.shift();
                 if (!this.active()) return;
+                // A spare-slot trial yields between steps so the established
+                // groups can keep delivering samples during the trial.
+                if (replace) { this.jobs.unshift(job); return; }
             }
-            // Some DMEs reject or replace an existing definition. Trust the
-            // mixed layout only after the ECU returns its full concatenated width.
             const result = await this.read([block]);
             if (!this.active()) return;
             this.lastGood = result.time;
             publish(result.samples, this, result.time);
+            replyMs = result.roundTrip;
+            if (replace && !timelyBatch(replace[0].group, replace[1].group, replyMs)) {
+                // One slow frame can be jitter. Let the original groups poll before
+                // the second comparison, then discard a consistently slower block.
+                if (job.slow) await this.release(did);
+                else { job.slow = true; this.jobs.push(job); }
+                return;
+            }
         } catch (e) {
             if (this.owned.has(did)) await this.release(did);
             else if (e.kind === 'nrc' || e.kind === 'busy') this.slots.delete(did);
+            job.block = null;
             throw e;
         }
-        this.dropNames(fields);
-        const packed = this.groups.find((g) => !g.divided && g.records.every((r) => r.aggregate) &&
-            g.records.reduce((n, r) => n + r.length + 2, block.length + 3) <= 240);
-        if (packed) {
-            packed.records.push(block);
-            packed.critical = packed.critical || fields.some((f) => CRITICAL.test(f.name));
-            packed.due = 0;
-        } else this.groups.push(group([block]));
+        // The entire ordered payload has now been read successfully.
+        if (replace) {
+            for (const old of replace) {
+                this.groups.splice(this.groups.indexOf(old.group), 1);
+                for (const r of old.records) this.jobs.push({ type: 'release', did: r.did });
+            }
+        } else this.dropNames(fields);
+        const verified = group([block], true);
+        verified.replyMs = replyMs;
+        verified.due = this.lastGood + BATCH_MS;
+        this.groups.push(verified);
     }
 
     async release(did) {
@@ -294,7 +341,7 @@ class Bank {
             else if (job.type === 'release') await this.release(job.did);
             else await this.define(job);
         } catch (e) {
-            if (!this.active()) return;
+            if (!this.active() || job.replace) return;
             this.lastError = e.message;
             const retries = job.retries || 0;
             if (temporary(e) && retries < 2) {
@@ -313,31 +360,96 @@ class Bank {
         this.session.status();
     }
 
+    pairFor(g, time) {
+        if (!g.confirmed || g.failures || g.memory || this.groups.length < 2 ||
+            time < this.combineAfter || this.combineMisses >= 12 ||
+            this.jobs.some((job) => job.type === 'define' && (!job.due || job.due <= time))) return null;
+        for (const peer of this.groups) {
+            if (peer === g || peer.memory || !peer.confirmed || peer.failures || g.refused.has(peer.records)) continue;
+            const records = g.records.concat(peer.records);
+            if (records.reduce((n, r) => n + 2 + r.length, 1) > 240 ||
+                new Set(records.map((r) => r.did)).size !== records.length) continue;
+            return { peer, records };
+        }
+        return null;
+    }
+
+    refusePair(g, pair, trySingleSlot) {
+        const peer = pair.peer;
+        g.refused.add(peer.records);
+        peer.refused.add(g.records);
+        this.combineMisses++;
+        this.combineAfter = now() + 1500;
+        if (!trySingleSlot || this.triedSingleSlot || this.groups.length !== 2 || this.software !== 'V4C9J7N6B' ||
+            !pair.records.every((r) => r.aggregate && this.owned.has(r.did))) return;
+
+        // Some DMEs answer just the first block in a multiple-DID request.
+        // Try the same verified measurements under ONE echoed DID. Each of the
+        // two definition requests stays inside BM3's source-type byte budget.
+        const fields = [].concat(...pair.records.map((r) => r.fields));
+        const regular = fields.filter((f) => f.did !== undefined), ram = fields.filter((f) => f.address !== undefined);
+        if (!regular.length || !ram.length || regular.length > 40 || ram.length > 40 ||
+            regular.reduce((n, f) => n + sizeOf(f), 0) > 57 || ram.reduce((n, f) => n + sizeOf(f), 0) > 83) return;
+        this.triedSingleSlot = true;
+        this.jobs.push({ type: 'define', fields, preferRamSlot: false,
+            replace: [g, peer].map((old) => ({ group: old, records: old.records })) });
+    }
+
     async poll(g) {
-        const started = now();
+        const started = now(), pair = this.pairFor(g, started);
         try {
             let result;
             if (g.memory) {
                 const f = g.memory, len = sizeOf(f);
                 const reply = await this.link.request(this.target, 0x23, [0x14, ...address(f.address), len],
                     (u) => u.length === len + 1);
-                result = { samples: [{ entry: g.records[0], bytes: reply.uds.slice(1) }], time: reply.time };
-            } else result = await this.read(g.records);
+                result = { samples: [{ entry: g.records[0], bytes: reply.uds.slice(1) }],
+                    time: reply.time, roundTrip: reply.roundTrip };
+            } else result = await this.read(pair ? pair.records : g.records);
             if (!this.active()) return;
             const samples = result.samples;
             this.lastGood = result.time;
-            publish(samples, this, result.time);
+            publish(samples, this, result.time, result.roundTrip);
             g.failures = 0;
             this.badReads = 0;
-            if (samples.length < g.records.length) {
+            if (pair && (samples.length !== pair.records.length || !timelyBatch(g, pair.peer, result.roundTrip))) {
+                // Account for the measurements that actually arrived and keep
+                // both working plans. The missing measurements stay due.
+                this.refusePair(g, pair, true);
                 const present = new Set(samples.map((s) => s.entry));
-                this.isolate(g.records.filter((r) => !present.has(r)), g, true);
-                g.records = samples.map((s) => s.entry);
-                g.critical = g.records.some((r) => r.fields.some((f) => CRITICAL.test(f.name)));
+                for (const part of [g, pair.peer]) {
+                    part.due = part.records.every((r) => present.has(r)) ? started + period(part) : 0;
+                }
+            } else {
+                if (pair) {
+                    this.groups.splice(this.groups.indexOf(pair.peer), 1);
+                    g.records = pair.records;
+                    g.critical = g.critical || pair.peer.critical;
+                    g.replyMs = null;
+                    g.refused = new WeakSet();
+                }
+                if (samples.length < g.records.length) {
+                    const present = new Set(samples.map((s) => s.entry));
+                    this.isolate(g.records.filter((r) => !present.has(r)), g, true);
+                    g.records = samples.map((s) => s.entry);
+                    g.critical = g.records.some((r) => r.fields.some((f) => CRITICAL.test(f.name)));
+                    g.refused = new WeakSet();
+                }
+                g.confirmed = true;
+                if (Number.isFinite(result.roundTrip)) {
+                    g.replyMs = g.replyMs === null ? result.roundTrip : (3 * g.replyMs + result.roundTrip) / 4;
+                }
+                g.due = started + period(g);
             }
-            g.due = started + INTERVAL;
         } catch (e) {
             if (!this.active()) return;
+            if (pair) {
+                // A failed optimization cannot split, suppress or back off an
+                // independently working group. Transient congestion gets a cooldown.
+                if (temporary(e) && e.kind !== 'timeout') this.combineAfter = now() + 5000;
+                else this.refusePair(g, pair, sizeOrRange(e));
+                return;
+            }
             this.lastError = e.message;
             this.badReads++;
             if (g.memory && e.kind === 'timeout') {
@@ -364,13 +476,10 @@ class Bank {
 
     isolate(records, parent, partial, error) {
         if (records.length > 1 || partial) {
-            const parts = records.length > 1 ? halves(records) : [records];
+            const parts = partial ? [records] : halves(records);
             for (const part of parts) {
-                const next = group(part);
-                next.divided = true;
-                this.groups.push(next);
+                this.groups.push(group(part));
             }
-            parent.divided = true;
         } else {
             const r = records[0];
             if (r.aggregate) {
@@ -386,16 +495,19 @@ class Bank {
     }
 
     nextGroup(time) {
-        const due = this.groups.filter((g) => g.due <= time).sort((a, b) => a.due - b.due);
-        if (!due.length) return null;
         // In split mode boost and correction get two turns for every general
         // turn when both are overdue. Within each class the oldest group wins.
-        const fast = due.find((g) => g.critical), other = due.find((g) => !g.critical);
+        let fast = null, other = null;
+        for (const g of this.groups) {
+            if (g.due > time) continue;
+            if (g.critical) { if (!fast || g.due < fast.due) fast = g; }
+            else if (!other || g.due < other.due) other = g;
+        }
         if (fast && other) {
             if (this.fastTurns < 2) { this.fastTurns++; return fast; }
             this.fastTurns = 0; return other;
         }
-        return due[0];
+        return fast || other;
     }
 
     async run() {
@@ -410,8 +522,10 @@ class Bank {
                 this.lastSetup = false;
                 await this.poll(g);
             } else {
-                const next = this.groups.map((item) => item.due).concat(this.jobs.map((job) => job.due));
-                await this.session.wait(Math.max(1, Math.min(250, Math.min.apply(null, next) - time)));
+                let next = time + 250;
+                for (const item of this.groups) next = Math.min(next, item.due);
+                for (const job of this.jobs) next = Math.min(next, job.due);
+                await this.session.wait(Math.max(1, next - time));
             }
         }
     }
