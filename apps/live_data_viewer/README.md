@@ -20,7 +20,6 @@
 | Coolant Temperature                  | F                         | N/A | N/A             | 1s                                 |                         | done                                           |
 | Oil Temperature                      | F                         | N/A | N/A             | 1s                                 |                         | done                                           |
 | Transmission Temperature             | F                         | N/A | N/A             | 1s                                 |                         | done                                           |
-| Fuel Tank                            | Gal/%                     | N/A | N/A             | 5s                                 |                         | done                                           |
 | Battery                              | V                         | N/A | N/A             | 5s                                 |                         | done                                           |
 | G-Force Meter                        | G                         | 0   | 1.5             | instant/AFAP                       |                         | done                                           |
 | Tire Temperature                     | F                         | N/A | N/A             | 5s                                 |                         | done                                           |

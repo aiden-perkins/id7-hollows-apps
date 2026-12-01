@@ -66,6 +66,7 @@ class SensorClient extends EventEmitter {
         this.lastUptime = null;
         this.lastAdvance = null;
         this.sampleAt = null;
+        this.lastReported = null;
         this.state = this.empty('disabled');
     }
 
@@ -149,6 +150,14 @@ class SensorClient extends EventEmitter {
             this.invalidate('stale');
             return;
         }
+        // A tab can reopen the same sensor while it is still serving the
+        // previous sequence. Keep the measurement identity across HTTP sessions.
+        const previous = this.lastReported;
+        if (progressed && (!previous || previous.address !== this.address ||
+            previous.sequence !== p.sequence || p.uptime_ms < previous.uptime)) {
+            this.emit('sample', Date.now() - Math.round(now - this.sampleAt));
+        }
+        this.lastReported = { address: this.address, sequence: p.sequence, uptime: p.uptime_ms };
         this.publish({ status: 'ok', valid: true, frequency_hz: p.frequency_hz,
             ethanol_pct: p.ethanol_pct, signal_age_ms: p.signal_age_ms, address: this.address, receivedAt: now });
     }

@@ -3,7 +3,8 @@ const mgu = require('./kit/mgu');
 const D = require('./definitions');
 const { Storage, normalizeSettings } = require('./storage');
 const { Model } = require('./model');
-const { Services, FAST_POLL_MS } = require('./services');
+const { Services, FAST_POLL_MS, expand } = require('./services');
+const { SampleVisit } = require('./sample_visit');
 const V = require('./view');
 const Demo = require('./demo');
 const { StatusTiming } = require('./bm3_feed');
@@ -16,11 +17,11 @@ const NANO_AP_ADDRESS = '192.168.4.1';
 const statusIds = ['driveMode'].concat(Status.ids);
 const drivingIds = D.definitions.filter((d) => d.page === 'driving' || d.pages && d.pages.includes('driving'))
     .map((d) => d.id);
-const rateIds = ['rpm', 'torque', 'boost', 'horsepower', 'gForce', 'wheelSpeedFLH', 'frontAxleNative', 'frontAxle',
-    'rearAxle', 'swayFrontMotorActual', 'swayRearMotorActual', 'rearTorqueShare', 'lmvFrontTorque', 'gearboxOutputRpm',
-    'frontPower', 'rearPower', 'rearDiffLockTorque',
-    'acceleratorNative', 'kickdown', 'parkingBrake', 'coolantCds', 'oilCds', 'transmission2', 'voltage',
-    'tankTotal', 'tyreTempFLH', 'pressureFLH'];
+const ratesByPage = {
+    driving: Array.from(expand(drivingIds)).concat('ethanolPct'),
+    status: Array.from(expand(statusIds)).concat(...Status.cylinderRows.map((row) => row.map((n) => 'timingCorrection' + n))),
+    fuel: Array.from(expand(Fuel.ids)).concat('ethanolPct'),
+};
 
 function normalizeAppearance(settings) {
     // The Store kit otherwise applies its old theme migration after a fresh install's first save.
@@ -53,7 +54,9 @@ mgu.run({
             dirty = true;
             kick();
         };
-        const model = new Model(storage, redraw, (error) => { tell(error.message); ctx.log.warn(error); }, displayed);
+        let visit = null;
+        const sample = (id, at) => { if (visit) visit.sample(id, at); };
+        const model = new Model(storage, redraw, (error) => { tell(error.message); ctx.log.warn(error); }, displayed, sample);
         Object.assign(ctx.settings.values, model.settings);
         normalizeAppearance(ctx.settings);
         if (storage.error) ctx.log.warn(storage.error);
@@ -62,13 +65,14 @@ mgu.run({
         const canDemo = emulator || ctx.preview;
         const ethanol = new SensorClient();
         ethanol.on('update', redraw);
+        ethanol.on('sample', (at) => sample('ethanolPct', at));
         const demoDriveMode = () => ctx.settings.get('demoDriveMode') || 'SPORT EXPERT';
         let demo = canDemo && ctx.settings.get('demo') === 'on' ? new Demo(model.settings, demoDriveMode()) : null;
         const services = new Services(ctx, model);
         const timing = new StatusTiming(ctx, services.diagnostic, () => {
             if (state.page === 'status') redraw();
-        });
-        let collection = null, collectionEngine = null, timingEngine = null, visit = null;
+        }, sample);
+        let collection = null, collectionEngine = null, timingEngine = null;
         let collectionGeneration = 0, timingGeneration = 0, timingTransition = Promise.resolve();
         const shown = () => ui.isVisible('MAIN') && !ui.isVisible('SETTINGS') &&
             !(ctx.display && ctx.display.sheet) && (!ui.hasFocus || ui.hasFocus('MAIN'));
@@ -76,16 +80,12 @@ mgu.run({
             state.notice = message; state.noticeUntil = Date.now() + 5000;
             redraw();
         };
-        function finishVisit() {
+        function finishVisit(defer = false) {
             if (!visit) return;
-            const { page, start, ids, counts, draws } = visit;
+            const completed = visit, end = Date.now();
             visit = null;
-            const seconds = (Date.now() - start) / 1000;
-            if (seconds < 1) return;
-            const rates = ids.map((id, i) => id + '=' + ((model.readings[id].validSamples - counts[i]) / seconds).toFixed(2));
-            const title = page === 'driving' ? 'Driving' : 'Car Status';
-            const frames = page === 'driving' ? ', draws/s=' + (draws / seconds).toFixed(2) : '';
-            ctx.log.info(title + ' ' + seconds.toFixed(1) + ' s' + frames + ', valid samples/s ' + rates.join(' '));
+            if (defer) setImmediate(() => completed.log(ctx.log, end));
+            else completed.log(ctx.log, end);
         }
         function collect(visible = shown()) {
             if (closed) return;
@@ -93,16 +93,8 @@ mgu.run({
             const engine = model.settings.bm3Engine;
             if (next === collection && engine === collectionEngine) return;
             if (collection !== next) {
-                finishVisit();
-                if (next === 'driving' || next === 'status') {
-                    const start = Date.now();
-                    // Count the absolute ECU measurements even if the ambient reference needed for PSI is missing.
-                    const ids = next === 'driving' ? rateIds : Status.gaugeIds.map((id) => {
-                        const d = model.definitions[id];
-                        return d.ambientAdjusted ? d.dependsOn[0] : id;
-                    }).concat('statusAmbientPressure');
-                    visit = { page: next, start, nextFrameAt: start, draws: 0, ids, counts: ids.map((id) => model.readings[id].validSamples) };
-                }
+                finishVisit(true);
+                if (ratesByPage[next]) visit = new SampleVisit(next, ratesByPage[next], Date.now());
             }
             collection = next; collectionEngine = engine; collectionGeneration++;
             const readEthanol = (next === 'driving' || next === 'fuel') && !canDemo;
@@ -195,7 +187,7 @@ mgu.run({
             if (loop) loop.stop();
             clearInterval(demoTimer);
             Status.clearTrends(ctx.display);
-            services.activate([], false, 'status');
+            services.activate([], true, 'status');
             try { await timing.stop(); }
             catch (e) { ctx.log.warn(e); }
             finally { services.close(); }
@@ -209,7 +201,7 @@ mgu.run({
             if (!visible && !(sheet && ui.isVisible('MAIN') && !ui.isVisible('SETTINGS'))) return;
             if (!visible && !dirty) return;
             const now = Date.now();
-            const drivingVisit = visit && visit.page === 'driving' ? visit : null;
+            const frameVisit = visit, drivingVisit = frameVisit && frameVisit.page === 'driving' ? frameVisit : null;
             const due = drivingVisit ? now >= drivingVisit.nextFrameAt :
                 state.page === 'status' ? Status.trendsDue(now) : demo || now - lastDraw >= 1000;
             if (!dirty && !due) return;
@@ -225,7 +217,7 @@ mgu.run({
                     displayed, timing, setExhaust, blend, setBlend,
                     ethanolPct: demo ? demo.ethanolPct : ethanol.running ? ethanol.snapshot().ethanol_pct : null,
                     notice: state.noticeUntil > now ? state.notice : '' })));
-                if (drivingVisit) drivingVisit.draws++;
+                if (frameVisit && frameVisit === visit) frameVisit.draws++;
             } finally {
                 // The kit ignores kick() while a frame is being presented.
                 if (dirty) setImmediate(() => { if (dirty) kick(); });

@@ -515,7 +515,7 @@ function decode(d, raw) {
         }
         if (typeof value !== 'number') return { state: 'live', value: JSON.stringify(value) };
         const percent = value * 0.025;
-        if (percent < -2 || percent > 102) return { state: 'invalid', note: 'Pedal angle outside the Signals range' };
+        if (!Number.isFinite(percent) || percent < -2 || percent > 102) return { state: 'invalid', note: 'Pedal angle outside the Signals range' };
         return { state: 'live', value: percent, unit: '%' };
     }
     const qualifier = d.qualifier ? raw[d.qualifier] : undefined;

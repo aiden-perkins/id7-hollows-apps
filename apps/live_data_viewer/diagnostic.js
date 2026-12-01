@@ -114,8 +114,6 @@ class DiagnosticServices {
                 pollMs: group.focusedFast ? FAST_POLL_MS : Math.min(...group.entries.map(({ d }) => d.pollMs || FAST_POLL_MS)) };
             const old = previous.get(group.key);
             if (old && old.signature === group.signature) {
-                old.batchCheck = null;
-                if (!statusPage) old.servedOrder = 0;
                 if (schedule.pollMs < old.pollMs) old.nextAt = Math.min(old.nextAt, now);
                 return Object.assign(old, schedule);
             }
@@ -124,6 +122,11 @@ class DiagnosticServices {
             }
             return Object.assign(group, schedule);
         });
+        for (const group of this.groups) {
+            if (group.batchCheck && group.batchCheck.groups.some((member) => !this.groups.includes(member))) {
+                this._checkBatchMember(group, false);
+            }
+        }
         this._wake();
     }
     async setExhaust(mode) {
@@ -435,7 +438,7 @@ class DiagnosticServices {
                 Math.min(target.elapsed || 0, group.pollMs / 2) : 0;
             return Math.max((group.nextAt || 0) - lead, target && target.retryAt || 0);
         };
-        const targetSlots = this.statusPage && this.readWindow - this.pending.size > 1 ? new Map() : null;
+        const targetSlots = this.liveGauges && this.readWindow - this.pending.size > 1 ? new Map() : null;
         let fast = null, timed = null, prime = null, nextInstrumentAt = Infinity;
         for (const group of groups) {
             const recheck = group.batchCheck && group.batchCheck.pending.has(group);
@@ -446,7 +449,7 @@ class DiagnosticServices {
             if (at > now) continue;
             // Start with the measured barometric reference, then learn each pressure's
             // width once. Other controllers can start their own reads during these waits.
-            if (this.statusPage && (recheck || group.lastStartAt === undefined && (group.reference || group.focusedFast)) &&
+            if ((recheck || this.statusPage && group.lastStartAt === undefined && (group.reference || group.focusedFast)) &&
                 (!prime || group.reference)) prime = group;
             if (!instrument(group)) continue;
             if (group.timed) {
@@ -510,12 +513,13 @@ class DiagnosticServices {
             length >= requiredPayload(c) && (c.exactBytes === undefined || length === c.exactBytes));
     }
     _dueBatch(first, groups, now) {
-        if (first.batchCheck) return [first];
-        if (first.sid !== 0x22 || first.payloadBytes === undefined) {
-            // Some ROMs expose boost actual and target in different fields of one
-            // SAE PID. One single-PID reply can validate both decoders independently.
-            return this.statusPage ? [first].concat(groups.filter((g) => g !== first && !g.batchCheck && g.sid === first.sid &&
-                g.target === first.target && identifier(g) === identifier(first) && g.nextAt <= now)) : [first];
+        const same = groups.filter((g) => g !== first && g.sid === first.sid && g.target === first.target &&
+            identifier(g) === identifier(first) && g.nextAt <= now);
+        if (first.sid !== 0x22 || first.batchCheck || first.payloadBytes === undefined ||
+            same.some((g) => g.batchCheck || g.payloadBytes !== first.payloadBytes)) {
+            // A single identifier can validate several independent field decoders,
+            // including while an ECU's multi-read capability is being rechecked.
+            return [first].concat(same);
         }
         const batch = [first], widths = new Map([[identifier(first), first.payloadBytes]]);
         const target = this.targets.get(first.target);
@@ -530,11 +534,11 @@ class DiagnosticServices {
             if (g.nextAt > now) return -1;
             // Spend a slot on an overdue slower DID before it misses another period.
             // This matters when the ECU accepts only two or three identifiers.
-            if (this.statusPage && !g.focusedFast && now - g.nextAt >= g.pollMs / 2 &&
-                (g.timed || !target || target.elapsed < g.pollMs)) return 3;
-            return this.statusPage && g.focusedFast ? 2 : instrument(g) ? 1 : 0;
+            if (this.liveGauges && !g.focusedFast && now - g.nextAt >= g.pollMs / 2 &&
+                (g.timed || this.statusPage && (!target || target.elapsed < g.pollMs))) return 3;
+            return this.liveGauges && g.focusedFast ? 2 : instrument(g) ? 1 : 0;
         };
-        for (const group of peers.sort((a, b) => priority(b) - priority(a) || (this.statusPage ? dueOrder(a, b) : a.nextAt - b.nextAt))) {
+        for (const group of peers.sort((a, b) => priority(b) - priority(a) || dueOrder(a, b))) {
             const did = identifier(group);
             if (widths.has(did)) {
                 if (widths.get(did) !== group.payloadBytes) continue;
@@ -555,14 +559,16 @@ class DiagnosticServices {
             const did = uds[at] * 256 + uds[at + 1];
             if (!widths.has(did) || replies.has(did)) return null;
             const end = at + 2 + widths.get(did);
-            if (end > uds.length) return null;
+            // A short final field cannot supply a reading. Earlier complete
+            // fields retain their validated widths and echoed identifiers.
+            if (end > uds.length) break;
             replies.set(did, { ecu: frame.ecu, uds: [0x62].concat(uds.slice(at, end)) });
             at = end;
         }
         return replies.size ? replies : null;
     }
     _recoverBatch(op, error, now) {
-        const target = this.statusPage && this.targets.get(op.target);
+        const target = this.targets.get(op.target);
         // Each width came from a successful single read. Keep it on a size refusal.
         if (target && error.nrc === 0x13) {
             target.maxDids = Math.min(target.maxDids || MAX_DIDS, op.widths.size - 1);
@@ -585,7 +591,7 @@ class DiagnosticServices {
         // Relearn the widths after a malformed reply. Repeated failures leave
         // those members on individual reads for the normal diagnostic retry period.
         op.groups.forEach((g) => {
-            const firstMalformed = this.statusPage && error.kind === 'batchPayload' &&
+            const firstMalformed = error.kind === 'batchPayload' &&
                 (g.lastMalformedAt === undefined || now - g.lastMalformedAt >= STATUS_RETRY_MS);
             g.payloadBytes = undefined; g.nextAt = now;
             g.batchAfter = firstMalformed ? now : now + STATUS_RETRY_MS;
@@ -745,7 +751,7 @@ class DiagnosticServices {
         }
         if (current && op.dispatched && (op.accepted || error && error.kind === 'timeout')) {
             const target = this.targets.get(op.group.target) || { misses: 0, retryAt: 0 };
-            target.elapsed = Math.max(1, now - op.startedAt);
+            if (reply && reply.ecu === op.target) target.elapsed = Math.max(1, reply.receivedAt - op.startedAt);
             if (error && error.kind === 'timeout') {
                 // Some transports accept an overlapping send but lose its reply.
                 // Two newly silent, distinct ECUs warrant a trial back in serial mode.
@@ -759,7 +765,7 @@ class DiagnosticServices {
                 // A silent ECU may have many due status DIDs. After two misses
                 // probe one at a time with backoff instead of paying every timeout.
                 target.misses++;
-                const recentlyAnswered = this.statusPage && !op.group.timing && !op.group.control &&
+                const recentlyAnswered = this.liveGauges && !op.group.timing && !op.group.control &&
                     target.lastReplyAt !== undefined && now - target.lastReplyAt <= STATUS_REQUEST_MS * 2;
                 target.retryAt = now + (target.misses === 1 ? (recentlyAnswered ? 0 : op.requestMs) :
                     Math.min(30000, 5000 * Math.pow(2, Math.min(3, target.misses - 2))));
@@ -782,7 +788,7 @@ class DiagnosticServices {
         } else if (current && op.batch && error) {
             this._recoverBatch(op, error, now);
         } else if (current) {
-            const deliveries = this.statusPage && op.groups.length > 1 ? [] : null;
+            const deliveries = op.groups.length > 1 || !op.group.control && op.group.entries.length > 1 ? [] : null;
             op.groups.forEach((group) => {
                 if (group.control || !this.groups.includes(group)) return;
                 const part = op.batch ? reply.replies.get(identifier(group)) : reply;
@@ -797,12 +803,12 @@ class DiagnosticServices {
                     // Keep pressures on a shared phase after discovery, an OBD fallback
                     // or a split batch. Skip missed slots without adding a reply-time delay.
                     group.nextAt = this.statusEpoch + (Math.floor((op.startedAt - this.statusEpoch) / cadence) + 1) * cadence;
-                } else if (instrument(group)) {
+                } else {
                     // Advance from the requested slot. A late start doesn't shift
                     // every subsequent reading, and missed slots never accumulate.
                     const missed = Math.max(0, Math.floor((op.startedAt - group.nextAt) / cadence));
                     group.nextAt += (missed + 1) * cadence;
-                } else group.nextAt = (paced ? op.startedAt : now) + cadence;
+                }
                 if (op.batch && !delivered) {
                     // Confirm this gauge on its own before advancing its existing fallback list.
                     group.payloadBytes = undefined; group.nextAt = now;
@@ -854,18 +860,18 @@ class DiagnosticServices {
         const elapsed = op.dispatched ? Math.max(1, now - op.startedAt) : 0;
         if (elapsed && op.accepted) op.groups.forEach((group) => {
             group.lastReadMs = elapsed; group.lastStartAt = op.startedAt;
-            if (this.statusPage) group.servedOrder = ++this.servedOrder;
+            if (this.liveGauges) group.servedOrder = ++this.servedOrder;
         });
         if (instrument(op.group) && op.accepted) this.footerStreak = op.group.timed ? this.footerStreak + 1 : 0;
         if (this.liveGauges && !instrument(op.group) && !op.group.control) {
-            const target = this.statusPage && this.targets.get(op.target);
+            const target = this.targets.get(op.target);
             const factor = target && target.maxDids === 1 ? 2 : BACKGROUND_COST_FACTOR;
             this.backgroundTurnAt = now + Math.max(FAST_POLL_MS, elapsed * factor);
             if (target) { target.lastBackgroundAt = now; target.backgroundTurnAt = this.backgroundTurnAt; }
         }
         if (op.group.timing) {
             const { error, reply, at } = op.result;
-            const details = { dispatched: op.dispatched, verdict: op.verdict,
+            const details = { dispatched: op.dispatched, startedAt: op.startedAt, verdict: op.verdict,
                 queueMs: Math.max(0, (op.dispatched ? op.startedAt : at) - op.group.queuedAt),
                 elapsedMs: op.dispatched ? Math.max(0, at - op.startedAt) : 0 };
             if (error) op.group.reject(Object.assign(new Error(error.note), details, { kind: error.kind, busy: error.busy }));

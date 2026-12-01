@@ -18,9 +18,9 @@ function axleEstimate(value, sampleInputs, quality) {
 }
 
 class Model {
-    constructor(storage, changed, saveFailed, displayed) {
+    constructor(storage, changed, saveFailed, displayed, onValidSample) {
         this.storage = storage; this.changed = changed; this.saveFailed = saveFailed; this.settings = storage.loadSettings();
-        this.displayed = displayed;
+        this.displayed = displayed; this.onValidSample = onValidSample; this.delivery = 0;
         this.definitions = definitionsById;
         this.startedAt = Date.now(); this.readings = {}; this.active = new Set();
         this.routes = new Map(); this.derived = [];
@@ -35,7 +35,7 @@ class Model {
         this.storage.settings(s); this.settings = s;
         if (key === 'boostSource') {
             const r = this.readings.boost;
-            r.min = null; r.max = null; r.history = []; r.breakNext = true; r.inputSignature = null;
+            r.min = null; r.max = null; r.history = []; r.breakNext = true;
             this.updateDerived(Date.now());
         }
         this.changed();
@@ -47,7 +47,12 @@ class Model {
         this.derived = D.definitions.filter((d) => d.dependsOn && this.active.has(d.id));
         D.definitions.forEach((d) => {
             const r = this.readings[d.id], collecting = !!(d.source || d.dependsOn) && this.active.has(d.id);
-            if (r.collecting !== collecting) this.gap(r);
+            if (r.collecting !== collecting) {
+                this.gap(r);
+                if (collecting && d.source && r.samples && !r.transport) {
+                    r.transport = { state: 'waiting', note: 'Collection resumed; waiting for a fresh delivery' };
+                }
+            }
             r.collecting = collecting;
             if (!collecting || !d.source) return;
             const source = D.sourceKey(d);
@@ -122,9 +127,9 @@ class Model {
     receive(key, field, raw, arrivalKind, at = Date.now()) {
         const route = this.routes.get(key + '/' + field);
         if (!route) return;
-        const now = Date.now();
+        const now = Date.now(), delivery = ++this.delivery;
         this.receiveDirect(route, raw, arrivalKind, at, now);
-        this.updateDerived(now, route.derived);
+        this.updateDerived(now, route.derived, delivery);
         if (route.visible) {
             const differs = (d) => this.differsFromDisplay(d, this.readings[d.id].decoded);
             if (route.direct.some(differs) || route.derived.some(differs)) this.changed(field);
@@ -133,7 +138,7 @@ class Model {
     receiveBatch(deliveries, at) {
         // Publish a physical reply atomically. An ambient DID and five pressure DIDs
         // in one frame must use the same reference, regardless of their wire order.
-        const affected = new Set(), now = Date.now();
+        const affected = new Set(), now = Date.now(), delivery = ++this.delivery;
         let redraw = false, visible = false;
         const differs = (d) => this.differsFromDisplay(d, this.readings[d.id].decoded);
         for (const { key, field, raw } of deliveries) {
@@ -147,7 +152,7 @@ class Model {
             }
         }
         const derived = this.derived.filter((d) => affected.has(d));
-        this.updateDerived(now, derived);
+        this.updateDerived(now, derived, delivery);
         if (redraw || visible && derived.some(differs)) this.changed();
     }
     boostFromDme() {
@@ -155,13 +160,17 @@ class Model {
         if (this.settings.boostSource === 'dme') return true;
         return this.state(definitionsById.boostFes).state !== 'live' || !this.settings.boostSeen.includes('boostFes');
     }
-    record(d, r, now) {
-        if (r.decoded.state !== 'live') { this.gap(r); return; }
-        r.validSamples++;
+    retain(d, r, now) {
         r.lastValid = { value: r.decoded.value, unit: r.decoded.unit || '', at: now };
         if (d.id === 'gForce') {
             r.lastValid.lateral = r.decoded.lateral; r.lastValid.longitudinal = r.decoded.longitudinal;
         }
+    }
+    record(d, r, now) {
+        if (r.decoded.state !== 'live') { this.gap(r); return; }
+        r.validSamples++; r.delivery = this.delivery;
+        this.retain(d, r, now);
+        if (this.onValidSample) this.onValidSample(d.id, now);
         if (!d.numeric || !Number.isFinite(r.decoded.value)) return;
         const value = r.decoded.value;
         if ((d.id === 'boostFes' || d.id === 'boostDme') && !this.settings.boostSeen.includes(d.id)) {
@@ -335,35 +344,39 @@ class Model {
             quality: 'Derived: crankshaft Nm × rpm × 2π / 60 / 745.6998715822702; delivery skew ' +
                 Math.abs(rpm.at - torque.at) + ' ms (local arrivals, not synchronized vehicle timestamps)' };
     }
-    updateDerived(now, definitions = this.derived) {
+    updateDerived(now, definitions = this.derived, delivery) {
         definitions.forEach((d) => {
-            const r = this.readings[d.id], inputs = d.dependsOn.map((id) => this.readings[id]);
+            const r = this.readings[d.id];
             r.raw = {};
-            d.dependsOn.forEach((id, index) => { r.raw[id] = { value: inputs[index].raw, receivedAt: inputs[index].at || null }; });
+            for (const id of d.dependsOn) {
+                const input = this.readings[id];
+                r.raw[id] = { value: input.raw, receivedAt: input.at || null };
+            }
             r.decoded = this.derivedValue(d, now);
             if (r.sourceId !== r.decoded.sourceId) { this.gap(r); r.sourceId = r.decoded.sourceId; }
             if (r.decoded.state !== 'live') { this.gap(r); return; }
-            // Only a new input delivery creates a derived sample.
-            // TPMS unit refreshes matter only if the unit changed. The wheel
-            // measurement and its unit often arrive in two replies to one poll.
-            const selected = d.preferred && (d.unit === 'F' || d.id === 'boost') && this.readings[r.decoded.sourceId];
-            const used = r.decoded.sampleInputs;
-            const signature = used ? used.map((id) => id + ':' + this.readings[id].samples).join('|') :
-                d.ambientAdjusted ? inputs[0].samples :
-                d.tpmsMeasure ? inputs[0].samples + ':' + inputs[1].decoded.value :
-                selected ? r.decoded.sourceId + ':' + selected.samples :
-                d.id === 'horsepower' && this.readings.rpm.decoded.value === 0 ?
-                    this.readings.rpm.samples + ':stopped' : inputs.map((input) => input.samples).join(':');
-            if (r.inputSignature === signature) {
-                if (d.ambientAdjusted) r.lastValid.value = r.decoded.value;
+            let measures = r.decoded.sampleInputs || d.dependsOn;
+            if (d.preferred) measures = [r.decoded.sourceId];
+            else if (d.tpmsMeasure || d.ambientAdjusted || d.id === 'boostDme') measures = [d.dependsOn[0]];
+            else if (d.historyDistance) measures = [d.dependsOn[2]];
+            else if (d.id === 'horsepower' && this.readings.rpm.decoded.value === 0) measures = ['rpm'];
+            let at = 0, freshAt = null;
+            for (const id of measures) {
+                const input = this.readings[id];
+                at = Math.max(at, input.at);
+                if (delivery && input.delivery === delivery) freshAt = input.at;
+            }
+            // References, unit reports and source selection can change the
+            // displayed value of an existing measurement without delivering one.
+            if (freshAt === null) {
+                r.at = at;
+                if (!r.lastValid || r.lastValid.at !== at || r.lastValid.value !== r.decoded.value) this.retain(d, r, at);
                 return;
             }
-            const at = used ? Math.max(...used.map((id) => this.readings[id].at)) :
-                d.tpmsMeasure || d.ambientAdjusted ? inputs[0].at : selected && d.unit === 'F' ? selected.at : now;
-            if (r.at && at - r.at > d.staleMs) this.gap(r);
-            r.inputSignature = signature; r.at = at; r.samples++;
+            if (r.at && freshAt - r.at > d.staleMs) this.gap(r);
+            r.at = freshAt; r.samples++;
             r.arrivalKind = 'derived';
-            this.record(d, r, at);
+            this.record(d, r, freshAt);
         });
     }
     state(d, maxAgeMs = Infinity) {

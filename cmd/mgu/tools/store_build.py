@@ -18,10 +18,12 @@ UPSTREAM_COMMIT = '9b5e9cf8a49399939d51d3458fb29b6a3cec8346'
 UPSTREAM_SHA256 = '153634148de77dfa88b21a3c7d9c1afd6d27ad528f932f79f98666e02dfeb150'
 AUTOSTART_COMMIT = '71253d0424609c8fb1a47503fdaef4cd88ae403a'
 AUTOSTART_SHA256 = 'f205bc309b24f4cb1eeb65bb1c063ea051b2e469687101c63d4c6dff72cd9e56'
+VIEWER_SIGNALS_COMMIT = '71253d0424609c8fb1a47503fdaef4cd88ae403a'
+VIEWER_SIGNALS_SHA256 = '952b0e2c5854dcf7bf4c9b3ab4f86a5a98328daff6c631abc6b60e62f3b67d98'
 UPSTREAM_URL = 'https://codeload.github.com/cauliflowermossgrape/idrive7-apps/tar.gz/'
 
 
-def fetch_upstream(work, app):
+def fetch_upstream(work, app, viewer=False):
     commit, checksum = (AUTOSTART_COMMIT, AUTOSTART_SHA256) if app in ('sol', 'trip_data') else (UPSTREAM_COMMIT, UPSTREAM_SHA256)
     archive = work / 'upstream.tar.gz'
     digest = hashlib.sha256()
@@ -63,6 +65,16 @@ def fetch_upstream(work, app):
             with source.extractfile(member) as content, target.open('wb') as output:
                 shutil.copyfileobj(content, output)
     archive.unlink()
+    if viewer:
+        # Import just the fair native-call queue. The viewer's rendering and
+        # diagnostic protocol modules keep their existing Store versions.
+        url = 'https://raw.githubusercontent.com/cauliflowermossgrape/idrive7-apps/' + VIEWER_SIGNALS_COMMIT + '/kit/runtime/signals.js'
+        request = Request(url, headers={'User-Agent': 'id7-hollows-apps-store-build'})
+        with urlopen(request, timeout=60) as response:
+            signals = response.read()
+        if hashlib.sha256(signals).hexdigest() != VIEWER_SIGNALS_SHA256:
+            raise RuntimeError('Viewer signals.js checksum does not match the pinned revision')
+        (destination / 'kit' / 'runtime' / 'signals.js').write_bytes(signals)
     return destination
 
 
@@ -86,7 +98,7 @@ def main():
         parser.error('App ID must match its directory name')
 
     with tempfile.TemporaryDirectory(prefix='mgu-store-upstream-') as temporary:
-        tooling = fetch_upstream(Path(temporary), args.app)
+        tooling = fetch_upstream(Path(temporary), args.app, viewer=spec.get('loggingId') == 'OA9E')
         upstream.build(argparse.Namespace(root=root, upstream=tooling, node=node, app=args.app))
         package = root / 'dist' / (args.app + '@' + spec['version'] + '.tgz')
         shutil.copyfile(package, output / package.name)

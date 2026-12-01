@@ -21,11 +21,12 @@ const statusFast = new Set([
     'fuelHighTargetAbsolute', 'oilPressureAbsolute',
 ]);
 const notificationFeeds = new WeakMap();
+const dependencies = new Map(D.definitions.filter((d) => d.dependsOn).map((d) => [d.id, d.dependsOn]));
 function expand(ids) {
     const expanded = new Set(ids);
     for (const id of expanded) {
-        const d = D.definitions.find((entry) => entry.id === id);
-        if (d && d.dependsOn) d.dependsOn.forEach((input) => expanded.add(input));
+        const inputs = dependencies.get(id);
+        if (inputs) inputs.forEach((input) => expanded.add(input));
     }
     return expanded;
 }
@@ -39,14 +40,25 @@ class Services {
     constructor(ctx, model) {
         this.ctx = ctx; this.model = model; this.signals = ctx.signals;
         this.connections = {}; this.closed = false; this.ids = [];
-        this.pedalWatch = null; this.pedalTimer = null; this.latestPedal = null;
+        this.keepPedal = false;
+        this.setupTail = Promise.resolve();
         this.diagnostic = new DiagnosticServices(ctx, model);
     }
     alive(c) { return !this.closed && !c.closed && this.connections[c.key] === c; }
+    setup(c, operation) {
+        // proxy/on/onAvailable share the kit's urgent lane with TASU sends.
+        // Submit one ordinary setup at a time so a cold tab cannot fill that lane.
+        const job = this.setupTail.then(() => {
+            if (!this.alive(c)) throw new Error('Connection closed before native setup');
+            return operation();
+        });
+        this.setupTail = job.catch(() => {});
+        return job;
+    }
     dispose(c) {
         clearTimeout(c.retryTimer);
         if (c.closed) return;
-        c.closed = true; clearTimeout(c.waitTimer); clearTimeout(c.pollTimer);
+        c.closed = true; clearTimeout(c.waitTimer); clearTimeout(c.pollTimer); clearTimeout(c.subscriptionTimer);
         if (c.detach) c.detach();
         if (c.proxy && c.proxy.shutdown) Promise.resolve().then(() => c.proxy.shutdown()).catch((e) => this.ctx.log.warn(e));
     }
@@ -74,42 +86,34 @@ class Services {
         c.detach = () => feed.listeners.delete(receive);
         try {
             const watch = await deadline(feed.ready, 5000, 'Vehicle notification subscription');
-            if (watch.error) throw new Error(watch.error);
+            if (watch && watch.error) throw new Error(watch.error);
+            c.ready = true;
         } catch (error) {
             if (this.alive(c)) {
-                this.dispose(c);
+                if (feeds.get(key) === feed) feeds.delete(key);
                 this.model.transport(key, null, 'unavailable', error.message);
+                this.reconnect(c);
             }
         }
     }
-    watchPedal(d) {
-        if (this.pedalWatch || (this.ctx.preview && !this.signals.hasNative())) return;
-        const key = D.sourceKey(d);
-        this.pedalWatch = this.signals.watch(D.IF[d.source], d.instance || '1', {
-            [d.field]: (raw) => {
-                if (!this.closed && raw && typeof raw === 'object') this.latestPedal = { raw, at: Date.now() };
-            },
-        }, this.ctx.log).catch((error) => { this.ctx.log.warn(error); });
-        // Upstream Live Data keeps the newest struct and samples it on its 100 ms Signals tick.
-        this.pedalTimer = setInterval(() => {
-            const sample = this.latestPedal;
-            if (!sample) return;
-            this.latestPedal = null;
-            this.model.receive(key, d.field, sample.raw, 'notification', sample.at);
-        }, FAST_POLL_MS);
-        if (this.pedalTimer.unref) this.pedalTimer.unref();
+    reconnect(c) {
+        this.dispose(c);
+        c.retryTimer = setTimeout(() => {
+            if (!this.closed && this.connections[c.key] === c && Object.keys(c.def.fields).length) this.open(c.def);
+        }, 5000);
     }
     activate(ids, force, page, statusIds = []) {
         if (this.closed) return;
         const status = expand(statusIds);
         const foreground = expand(ids);
         const statusInBackground = page === 'driving' || page === 'fuel';
-        const requested = D.definitions.filter((d) => foreground.has(d.id) || status.has(d.id));
+        if (page === 'demo' || force) this.keepPedal = false;
+        if (foreground.has('acceleratorNative')) this.keepPedal = true;
+        const requested = D.definitions.filter((d) => foreground.has(d.id) || status.has(d.id) ||
+            this.keepPedal && d.id === 'acceleratorNative');
         this.ids = requested.map((d) => d.id);
-        // Live Data keeps the pedal subscription and its latest struct after leaving the page.
-        const collecting = new Set(this.ids);
-        if (this.pedalWatch) collecting.add('acceleratorNative');
-        this.model.activate(collecting, page === 'background' ? [] : statusInBackground ? foreground : this.ids);
+        const visible = statusInBackground ? foreground : new Set([...foreground, ...status]);
+        this.model.activate(this.ids, page === 'background' ? [] : visible);
         const wanted = {};
         const active = requested.map((d) => {
             if (page === 'driving' && foreground.has(d.id)) {
@@ -134,13 +138,12 @@ class Services {
         });
         this.diagnostic.activate(active.filter((d) => d.diag), page);
         active.filter((d) => d.source && !d.diag).forEach((d) => {
-            if (d.id === 'acceleratorNative') { this.watchPedal(d); return; }
             const key = D.sourceKey(d);
             if (!wanted[key]) wanted[key] = { key, iface: D.IF[d.source], instance: d.instance || '1', fields: {} };
             const fields = wanted[key].fields, field = fields[d.field];
             const pollMs = tyreField(d) ? Math.max(5000, d.pollMs || 0) : d.pollMs || FAST_POLL_MS;
             if (!field) {
-                fields[d.field] = { read: !!d.read, pollMs, sampleMs: d.sampleMs || 0 };
+                fields[d.field] = { read: !!d.read, pollMs, sampleMs: d.sampleMs || 0, pedal: d.id === 'acceleratorNative' };
             } else {
                 field.read = field.read || !!d.read;
                 field.pollMs = Math.min(field.pollMs, pollMs);
@@ -149,18 +152,22 @@ class Services {
         });
         Object.keys(this.connections).forEach((key) => {
             const c = this.connections[key], next = wanted[key];
-            if (force || !next) {
+            if (force || page === 'demo' || !next && (!c.ready || c.closed)) {
                 this.dispose(c); delete this.connections[key];
             } else {
-                // CDS and FES also serve Driving. Keep shared fields and in-flight
-                // getters alive when adding or removing Driving's other fields.
+                const fields = next ? next.fields : {};
+                // Keep a connected proxy and its installed handlers warm. Only
+                // requested fields publish notifications or schedule getters.
                 Object.keys(c.def.fields).forEach((field) => {
-                    const previous = c.def.fields[field], current = next.fields[field];
-                    if (current && previous.read === current.read && previous.pollMs === current.pollMs &&
-                        previous.sampleMs === current.sampleMs) next.fields[field] = previous;
+                    const previous = c.def.fields[field], current = fields[field];
+                    if (!current || previous.read !== current.read) return;
+                    if (current.pollMs < previous.pollMs) previous.nextAt = 0;
+                    if (current.sampleMs < previous.sampleMs) previous.publishAt = 0;
+                    fields[field] = Object.assign(previous, current);
                 });
-                c.def.fields = next.fields;
-                if (c.ready) this.subscribe(c);
+                c.def.fields = fields;
+                clearTimeout(c.pollTimer); c.wakeAt = Infinity;
+                if (c.ready && c.proxy) this.subscribe(c);
                 this.fetch(c);
             }
         });
@@ -168,7 +175,7 @@ class Services {
     }
     async open(def) {
         const c = { key: def.key, def, proxy: null, closed: false, available: false, ready: false,
-            reads: {}, subscribed: new Set(), epoch: 0, pollTimer: null, wakeAt: Infinity };
+            reads: {}, subscriptions: new Map(), epoch: 0, pollTimer: null, wakeAt: Infinity };
         this.connections[c.key] = c;
         this.model.transport(c.key, null, 'waiting', 'Connecting to vehicle provider');
         if (!this.signals.hasNative()) {
@@ -177,11 +184,15 @@ class Services {
             return;
         }
         try {
-            const opening = this.signals.proxy(def.iface, def.instance);
-            opening.then((p) => { if (!this.alive(c)) this.dispose({ proxy: p }); }).catch(() => {});
-            c.proxy = await deadline(opening, 5000, 'Connect');
+            await this.setup(c, () => {
+                const opening = this.signals.proxy(def.iface, def.instance).then((proxy) => {
+                    if (this.alive(c)) c.proxy = proxy;
+                    else this.dispose({ proxy });
+                });
+                return deadline(opening, 5000, 'Connect');
+            });
             if (!this.alive(c)) return;
-            await deadline(this.signals.onAvailable(c.proxy, (available) => {
+            await this.setup(c, () => deadline(this.signals.onAvailable(c.proxy, (available) => {
                 if (!this.alive(c) || available === c.available) return;
                 c.epoch++; clearTimeout(c.pollTimer); c.wakeAt = Infinity;
                 Object.values(c.def.fields).forEach((field) => {
@@ -191,39 +202,67 @@ class Services {
                 this.model.transport(c.key, null, available ? 'waiting' : 'unavailable',
                     available ? 'Provider connected; waiting for field data' : 'Vehicle provider unavailable');
                 if (available) { clearTimeout(c.waitTimer); this.fetch(c); }
-            }), 2000, 'Availability subscription');
+            }), 2000, 'Availability subscription'));
             if (!this.alive(c)) return;
             if (!c.available) c.waitTimer = setTimeout(() => {
                 if (this.alive(c) && !c.available) this.model.transport(c.key, null, 'unavailable', 'No provider announcement received');
             }, 5000);
             c.ready = true;
+            this.fetch(c);
             await this.subscribe(c);
         } catch (e) {
             if (!this.alive(c)) return;
             this.model.transport(c.key, null, 'error', e.message);
-            this.dispose(c);
-            c.retryTimer = setTimeout(() => {
-                if (!this.closed && this.connections[c.key] === c) this.open(c.def);
-            }, 5000);
+            this.reconnect(c);
         }
     }
     async subscribe(c) {
         if (c.subscribing) return;
         c.subscribing = true;
+        clearTimeout(c.subscriptionTimer);
         while (this.alive(c)) {
-            const field = Object.keys(c.def.fields).find((name) => !c.subscribed.has(name));
-            if (!field) break;
-            try {
-                await deadline(this.signals.on(c.proxy, field, (raw) => {
-                    if (this.alive(c) && c.available && c.def.fields[field]) {
-                        this.notification(c, field, raw);
-                    }
-                }, this.ctx.log), 2000, field + ' subscription');
-            } catch (e) {
-                if (this.alive(c)) this.model.transport(c.key, field, 'error', 'Subscription: ' + e.message);
+            const now = Date.now();
+            const fields = Object.keys(c.def.fields);
+            const field = fields.find((name) => {
+                const attempt = c.subscriptions.get(name);
+                return !attempt || attempt.retryAt <= now;
+            });
+            if (!field) {
+                const next = fields.reduce((at, name) => Math.min(at, c.subscriptions.get(name).retryAt), Infinity);
+                if (Number.isFinite(next)) c.subscriptionTimer = setTimeout(() => this.subscribe(c), Math.max(0, next - now));
+                break;
             }
-            c.subscribed.add(field);
-            this.fetch(c);
+            const subscription = c.subscriptions.get(field) || { attempts: 0, active: 0 };
+            c.subscriptions.set(field, subscription);
+            const attempt = ++subscription.attempts;
+            subscription.retryAt = Infinity;
+            const installed = () => {
+                subscription.active = Math.max(subscription.active, attempt);
+                subscription.retryAt = Infinity;
+            };
+            try {
+                await this.setup(c, () => {
+                    if (subscription.active) return;
+                    if (!c.def.fields[field]) { c.subscriptions.delete(field); return; }
+                    const subscribing = this.signals.on(c.proxy, field, (raw) => {
+                        if (!this.alive(c) || c.subscriptions.get(field) !== subscription) return;
+                        // A binding can start delivering before its acknowledgement, even
+                        // after a timeout. Only one installed handler publishes this field.
+                        if (!subscription.active) installed();
+                        const options = c.def.fields[field];
+                        if (subscription.active === attempt && options && (c.available || options.pedal)) this.notification(c, field, raw);
+                    }, this.ctx.log);
+                    return deadline(Promise.resolve(subscribing).then(installed), 2000, field + ' subscription');
+                });
+            } catch (e) {
+                if (subscription.active) continue;
+                subscription.retryAt = Date.now() + 5000;
+                const options = c.def.fields[field];
+                if (this.alive(c) && options) {
+                    if (options.read) this.ctx.log.warn(c.key + '/' + field + ' subscription: ' + e.message);
+                    else this.model.transport(c.key, field, 'error', 'Subscription: ' + e.message);
+                }
+            }
         }
         c.subscribing = false;
     }
@@ -239,18 +278,27 @@ class Services {
     }
     publish(c, field, raw, kind, at) {
         const options = c.def.fields[field], now = Date.now();
-        if (options.failures && kind === 'notification') options.nextAt = now + options.pollMs;
-        options.failures = 0;
         if (options.sampleMs) {
-            options.publishAt = now + options.sampleMs;
-            options.pending = null;
-            if (kind === 'notification') options.nextAt = options.publishAt;
+            const slot = options.publishAt || now;
+            if (slot <= now) options.publishAt = now + options.sampleMs - (now - slot) % options.sampleMs;
         }
+        options.pending = null;
+        options.failures = 0;
         this.model.receive(c.key, field, raw, kind, at);
     }
     notification(c, field, raw) {
         const options = c.def.fields[field], now = Date.now();
+        if (options.pedal) {
+            // This broadcast can arrive without a provider announcement. The
+            // pedal source supplies structs and has no getter to seed it.
+            if (!raw || typeof raw !== 'object') return;
+            if (c.waitTimer) { clearTimeout(c.waitTimer); c.waitTimer = null; }
+        }
         options.notifiedAt = now;
+        if (options.read) {
+            options.nextAt = now + options.pollMs;
+            if (c.proxy) this.wakeAt(c, options.nextAt);
+        }
         const op = c.reads[field];
         if (op) { op.notified = true; op.notification = raw; }
         if (now < options.publishAt) {
@@ -314,10 +362,10 @@ class Services {
         Object.keys(c.def.fields).forEach((field) => {
             const options = c.def.fields[field], pending = options.pending;
             if (pending) {
-                if (now < options.publishAt) { this.wakeAt(c, options.publishAt); return; }
-                this.publish(c, field, pending.raw, 'notification', pending.at);
+                if (now < options.publishAt) this.wakeAt(c, options.publishAt);
+                else this.publish(c, field, pending.raw, 'notification', pending.at);
             }
-            if (!c.available || !c.ready || !c.subscribed.has(field) || !options.read || c.reads[field]) return;
+            if (!c.available || !c.ready || !options.read || c.reads[field]) return;
             const at = Math.max(options.nextAt || 0, options.notifiedAt ? options.notifiedAt + options.pollMs : 0);
             if (at <= now) this.read(c, field).catch(() => {});
             else this.wakeAt(c, at);
@@ -336,13 +384,10 @@ class Services {
         return this.diagnostic.setExhaust(mode);
     }
     close() {
-        this.closed = true; this.latestPedal = null;
-        clearInterval(this.pedalTimer);
-        if (this.pedalWatch) this.pedalWatch.then((watch) => watch && watch.shutdown && watch.shutdown())
-            .catch((error) => this.ctx.log.warn(error));
+        this.closed = true;
         this.diagnostic.close();
         Object.keys(this.connections).forEach((key) => this.dispose(this.connections[key]));
         this.connections = {};
     }
 }
-module.exports = { Services, FAST_POLL_MS };
+module.exports = { Services, FAST_POLL_MS, expand };

@@ -26,6 +26,7 @@ const number = { font: 'num' };
 const right = { align: 'right', font: 'num' }, centered = { align: 'center', font: 'num' };
 const TREND_INTERVAL_MS = 250;
 let trendCache = null;
+const trendStarts = new WeakMap();
 
 function trendsDue(now) {
     return !trendCache || now < trendCache.at || now - trendCache.at >= TREND_INTERVAL_MS;
@@ -139,6 +140,58 @@ function dashedLine(cv, prior, x, y, color, left) {
         if (b > a) cv.line(prior.x + a, prior.y + dy * a / dx, prior.x + b, prior.y + dy * b / dx, 2, color);
     }
 }
+function trendSeries(history, staleMs, start, now, width) {
+    const points = [], scale = width / (now - start);
+    let low = Infinity, high = -Infinity, column = -1, first = -1, last, min, max;
+    let previousAt = null;
+    function append(point) {
+        const n = points.length;
+        if (n >= 2 && points[n - 2] && points[n - 1] &&
+            points[n - 2].value === point.value && points[n - 1].value === point.value) points[n - 1] = point;
+        else points.push(point);
+    }
+    function flush() {
+        if (first < 0) return;
+        append(history[first]);
+        const a = Math.min(min, max), b = Math.max(min, max);
+        if (a > first && a < last) append(history[a]);
+        if (b > first && b < last && b !== a) append(history[b]);
+        if (last > first) append(history[last]);
+        first = -1;
+    }
+    // Histories append and trim from the front. Reuse the first visible point
+    // while the window advances, including after old points have been trimmed.
+    const saved = trendStarts.get(history);
+    let begin = saved && start >= saved.start ? Math.max(0, history.lastIndexOf(saved.point, saved.index)) : 0;
+    while (begin < history.length && history[begin].at < start) begin++;
+    if (history.length) {
+        const index = Math.min(begin, history.length - 1);
+        trendStarts.set(history, { start, index, point: history[index] });
+    }
+    // Keep first, extrema and last in time order within each plot pixel.
+    // Detect breaks before coalescing so long steady runs stay connected.
+    for (let i = begin; i < history.length; i++) {
+        const { at, value } = history[i];
+        const visible = at >= start && at <= now && Number.isFinite(value);
+        if (!visible || previousAt !== null && (at < previousAt || at - previousAt > staleMs)) {
+            flush();
+            if (points.length && points[points.length - 1]) points.push(null);
+            previousAt = null;
+            if (!visible) continue;
+        }
+        const pixel = Math.floor((at - start) * scale);
+        if (pixel !== column || first < 0) {
+            flush(); column = pixel; first = min = max = i;
+        } else {
+            if (value < history[min].value) min = i;
+            if (value > history[max].value) max = i;
+        }
+        last = i; previousAt = at;
+        low = Math.min(low, value); high = Math.max(high, value);
+    }
+    flush();
+    return { points, low, high };
+}
 function sparkline(cv, t, vm, ids, colors, x, y, w, h, now, pressure, places) {
     const windowMs = vm.model.settings.trendSeconds * 1000, start = now - windowMs;
     cv.roundRect(x, y, w, h, 5, t.panelTop);
@@ -151,15 +204,9 @@ function sparkline(cv, t, vm, ids, colors, x, y, w, h, now, pressure, places) {
     }
     let low = Infinity, high = -Infinity;
     const lines = ids.map((id) => {
-        const history = vm.model.readings[id].history;
-        let first = history.length;
-        while (first > 0 && history[first - 1].at >= start) first--;
-        for (let i = first; i < history.length; i++) {
-            const { value, at } = history[i];
-            if (!Number.isFinite(value) || at > now) continue;
-            low = Math.min(low, value); high = Math.max(high, value);
-        }
-        return { history, first, staleMs: vm.model.definitions[id].staleMs };
+        const series = trendSeries(vm.model.readings[id].history, vm.model.definitions[id].staleMs, start, now, width);
+        low = Math.min(low, series.low); high = Math.max(high, series.high);
+        return series.points;
     });
     if (!Number.isFinite(low)) return;
     const minSpan = instrument ? pressureSpan[ids[0]] || 10 : 1;
@@ -169,19 +216,18 @@ function sparkline(cv, t, vm, ids, colors, x, y, w, h, now, pressure, places) {
         text(cv, fmt(base + span, digits), edge, top + 11, 39, 14, t.dim, right);
         text(cv, fmt(base, digits), edge, top + height, 39, 14, t.dim, right);
     }
-    lines.forEach(({ history, first, staleMs }, series) => {
+    lines.forEach((points, series) => {
         const primary = lines.length > 1 && series === 0;
         let prior = null;
-        for (let i = first; i < history.length; i++) {
-            const point = history[i];
-            if (!Number.isFinite(point.value) || point.at > now) { prior = null; continue; }
+        for (const point of points) {
+            if (!point) { prior = null; continue; }
             const px = left + width * (point.at - start) / windowMs;
             const py = top + height * (1 - (point.value - base) / span);
-            if (prior && point.at - prior.at <= staleMs) {
+            if (prior) {
                 if ((instrument || t.upstream) && pressure && series === 1) dashedLine(cv, prior, px, py, colors[series], left);
                 else cv.line(prior.x, prior.y, px, py, primary ? 4 : 2, colors[series]);
             } else cv.circle(px, py, primary ? 3 : 2, colors[series]);
-            prior = { x: px, y: py, at: point.at };
+            prior = { x: px, y: py };
         }
         if ((instrument || t.upstream) && prior) {
             if (!pressure && series === 1) cv.arc(prior.x, prior.y, 3, 5, 0, 360, colors[series]);

@@ -85,8 +85,8 @@ function correctionEntries(definitions, allowSixSlots) {
 }
 
 class StatusTiming {
-    constructor(ctx, diagnostic, changed) {
-        this.ctx = ctx; this.diagnostic = diagnostic; this.changed = changed;
+    constructor(ctx, diagnostic, changed, onValidSample) {
+        this.ctx = ctx; this.diagnostic = diagnostic; this.changed = changed; this.onValidSample = onValidSample;
         this.run = null; this.task = null; this.timingEngine = null;
         this.identities = new Map(); this.uncertainSlots = new Map();
         this.banks = [0x12, 0x13].map((target) => ({ target, timingPeaks: {}, timingRom: null }));
@@ -396,9 +396,9 @@ class StatusTiming {
             lastAt: 0, failures: 0 };
         await this._define(session, bank, did, entries, 'Define ' + name);
         try {
-            const { uds } = await this._readGroup(session, bank, group, 'Verify ' + name, SETUP_DEADLINE_MS);
+            const reply = await this._readGroup(session, bank, group, 'Verify ' + name, SETUP_DEADLINE_MS);
             if (!this._active(session)) throw fault('Acquisition stopped', 'cancelled', 'Verify ' + name);
-            this._publish(bank, group, uds);
+            this._publish(bank, group, reply.uds, reply.receivedAt);
             this._issue(bank, name, null);
             this.ctx.log.info('Car Status DME 0x' + hex(bank.target) + ' / ' + (bank.rom || session.run.engine) +
                 ' / verified ' + name + ' ' + hex(did, 4) + ' (' + entries.length + ' channels, ' + group.bytes + ' bytes)');
@@ -411,11 +411,13 @@ class StatusTiming {
     }
     async _readGroup(session, bank, group, phase, timeoutMs) {
         const reply = await this._request(session, bank, phase, 0x22, word(group.did), { timeoutMs, length: group.bytes + 3 });
+        const slot = group.nextAt || reply.startedAt;
+        group.nextAt = slot + (Math.max(0, Math.floor((reply.startedAt - slot) / STATUS_POLL_MS)) + 1) * STATUS_POLL_MS;
         group.timeoutMs = Math.min(SETUP_DEADLINE_MS, Math.max(POLL_DEADLINE_MS, Math.ceil(reply.elapsedMs * 1.5)));
         return reply;
     }
-    _publish(bank, group, uds) {
-        const now = Date.now(), period = group.lastAt && !group.failures ? now - group.lastAt : 0;
+    _publish(bank, group, uds, now) {
+        const period = group.lastAt && !group.failures ? now - group.lastAt : 0;
         const expiresAt = now + Math.max(MIN_FRESH_MS, Math.min(MAX_FRESH_MS, period * 1.5));
         group.lastAt = now;
         let offset = 3, redraw = false;
@@ -431,7 +433,10 @@ class StatusTiming {
             }
             bank.samples[id] = { value, expiresAt };
             delete bank.reasons[id];
-            if (Math.abs(value) <= 90) bank.timingPeaks[id] = Math.max(bank.timingPeaks[id] || 0, Math.abs(value));
+            if (Math.abs(value) <= 90) {
+                bank.timingPeaks[id] = Math.max(bank.timingPeaks[id] || 0, Math.abs(value));
+                if (this.onValidSample) this.onValidSample('timingCorrection' + (bank.target === 0x12 ? id : id + 4), now);
+            }
             if (priorPeak !== bank.timingPeaks[id] || wasFresh !== timingFresh(bank.samples[id], now)) redraw = true;
         }
         if (redraw) this.changed();
@@ -439,12 +444,14 @@ class StatusTiming {
     async _serve(session, bank, group) {
         try {
             while (this._active(session)) {
-                await this._wait(session.run, group.retryAt ? group.retryAt - Date.now() : group.lastAt + STATUS_POLL_MS - Date.now());
+                const due = group.retryAt || group.nextAt;
+                await this._wait(session.run, due - Date.now());
                 if (!this._active(session)) break;
+                if (Date.now() < due) continue;
                 try {
-                    const { uds } = await this._readGroup(session, bank, group, 'Poll ' + group.name, group.timeoutMs);
+                    const reply = await this._readGroup(session, bank, group, 'Poll ' + group.name, group.timeoutMs);
                     if (!this._active(session)) break;
-                    this._publish(bank, group, uds);
+                    this._publish(bank, group, reply.uds, reply.receivedAt);
                     group.failures = 0; group.retryAt = 0;
                     this._issue(bank, group.name, null);
                 } catch (error) {
