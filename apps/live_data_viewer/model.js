@@ -1,5 +1,6 @@
 'use strict';
 const D = require('./definitions');
+const tripComputer = require('./trip_computer');
 const definitionsById = {};
 D.definitions.forEach((d) => { definitionsById[d.id] = d; });
 class Model {
@@ -96,8 +97,14 @@ class Model {
         route.direct.forEach((d) => {
             const r = this.readings[d.id];
             if (r.at && now - r.at > d.staleMs) this.gap(r);
+            const decoded = D.decode(d, raw);
+            if (d.tripContext && (r.transport || now - r.at > d.staleMs ||
+                r.decoded.state !== decoded.state || r.decoded.value !== decoded.value)) {
+                // A cached count from the previous scope or unit cannot describe the new one.
+                r.countAtChange = this.readings.historyDistanceCount2.samples;
+            }
             r.raw = raw; r.at = now; r.samples++;
-            r.arrivalKind = arrivalKind; r.transport = null; r.decoded = D.decode(d, raw);
+            r.arrivalKind = arrivalKind; r.transport = null; r.decoded = decoded;
             this.record(d, r, now);
         });
         this.updateDerived(now, route.derived);
@@ -138,6 +145,7 @@ class Model {
     derivedValue(d, now) {
         const r = this.readings[d.id];
         if (!r.collecting) return { state: r.at ? 'stale' : 'waiting', note: 'Collection paused outside this page' };
+        if (d.id === 'refuelDistance2') return tripComputer.historyDistance(this);
         if (d.tpmsMeasure) {
             const raw = this.state(definitionsById[d.dependsOn[0]]), unit = this.state(definitionsById[d.dependsOn[1]]);
             if (raw.state !== 'live' || unit.state !== 'live') {
@@ -196,7 +204,7 @@ class Model {
             }
             return { state: 'unavailable', note: boost ?
                 'No fresh selected boost source' + (choice === 'auto' ? '; Auto waits for 0.03 bar variation to confirm a source' : '') :
-                'No fresh supported temperature source: ' +
+                'No fresh supported ' + (d.page === 'fuel' ? 'trip computer' : 'temperature') + ' source: ' +
                     ids.map((id) => definitionsById[id].name + ' (' + this.state(definitionsById[id]).state + ')').join(', ') };
         }
         if (d.id === 'exhaust' || d.id === 'frontPower' || d.id === 'rearPower' || d.id === 'gForce') {

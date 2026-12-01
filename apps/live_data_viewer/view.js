@@ -4,17 +4,22 @@ const { FULL } = require('./kit/display');
 const { text } = require('./instruments');
 const driving = require('./driving');
 const { draw: status } = require('./status');
+const fuel = require('./fuel');
 
-const titles = { driving: 'Driving', status: 'Car Status' };
+const titles = { driving: 'Driving', status: 'Car Status', fuel: 'Fuel' };
 const pages = Object.keys(titles);
 
 function draw(ctx, vm) {
     const cv = ctx.canvas(1600, 520), t = ctx.theme();
     cv.clear(t.bg);
+    cv.sliders = [];
+    cv.targets = [];
     const tabs = pages.map((id) => titles[id]);
     if (!(cv.chrome && ctx.display && ctx.display.own && ctx.display.own())) tabs.push('Settings');
-    G.frame(cv, t, tabs, pages.indexOf(vm.page),
-        vm.demo ? [{ text: 'DEMO', color: t.accent }] : ctx.preview ? [{ text: 'PREVIEW', color: t.accent }] : []);
+    const sel = pages.indexOf(vm.page);
+    const badges = vm.demo ? [{ text: 'DEMO', color: t.accent }] : ctx.preview ? [{ text: 'PREVIEW', color: t.accent }] : [];
+    G.frame(cv, t, tabs, sel, badges);
+    if (!cv.chrome) cv.tabInfo = { tabs, sel, badges };
     const full = cv.chrome && cv.place && cv.place.full;
     const headH = cv.chrome ? FULL.headH : 0;
     const contentTop = full ? (headH - cv.place.oy) / cv.place.scale + 8 : G.TOP;
@@ -22,6 +27,7 @@ function draw(ctx, vm) {
     const page = Object.assign({}, vm, { contentTop, contentBottom });
     if (vm.page === 'driving') driving(cv, t, page);
     else if (vm.page === 'status') status(cv, t, page, ctx.display);
+    else if (vm.page === 'fuel') fuel.draw(cv, t, page);
 
     if (vm.notice) {
         cv.roundRect(330, contentBottom - 31, 850, 28, 5, t.panelTop);

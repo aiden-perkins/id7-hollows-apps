@@ -2,7 +2,9 @@
 const fs = require('fs');
 const path = require('path');
 function normalizeSettings(values) {
-    values.section = ['status', 'temperatures', 'health'].includes(values.section) ? 'status' : 'driving';
+    if (values.section !== 'fuel') {
+        values.section = ['status', 'temperatures', 'health'].includes(values.section) ? 'status' : 'driving';
+    }
     // Both the kit and the model merge this file on upgrade.
     delete values.refreshMs;
     delete values.theme;

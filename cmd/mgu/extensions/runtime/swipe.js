@@ -30,7 +30,13 @@ function swipeTouch(display, phase, x, y, left) {
         const sx = x * pl.scale + pl.ox, sy = y * pl.scale + pl.oy;
         if (pl.full && (sx < left - pl.x || sx >= pl.w || sy < 0 ||
             sy >= pl.h - display.barH() || sy < display.headH() && sx >= display.headEnd)) return false;
-        display.swipe = { x, y, tabs: info.tabs, selected: info.sel, count, place: pl, axis: null };
+        const slider = display.pageSliders && display.pageSliders.find((s) =>
+            x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h);
+        display.swipe = { x, y, tabs: info.tabs, selected: info.sel, count, place: pl, axis: null, slider };
+        if (slider) {
+            slider.move(x, false);
+            return true;
+        }
         return false;
     }
 
@@ -48,6 +54,12 @@ function swipeTouch(display, phase, x, y, left) {
         }
     }
     if (gesture.cancelled) {
+        if (phase === 3) cancelSwipe(display);
+        return true;
+    }
+    // A contact that starts on a slider keeps that slider until the finger lifts.
+    if (gesture.slider) {
+        gesture.slider.move(x, phase === 3);
         if (phase === 3) cancelSwipe(display);
         return true;
     }

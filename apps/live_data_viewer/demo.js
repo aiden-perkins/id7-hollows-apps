@@ -1,11 +1,12 @@
 'use strict';
 const VitalsDemo = require('./vitals_demo');
 const D = require('./definitions');
+const { CAPACITY_GAL, gallons } = require('./fuel_math');
 
 const units = {
     rpm: 'rpm', speed: 'mph', boost: 'psi', torque: 'lb-ft', horsepower: 'hp',
     brakePressure: 'bar', acceleratorNative: '%', accelerator: '%', steering: 'deg', frontAxle: 'deg', rearAxle: 'deg', gLat: 'g', gLong: 'g', gForce: 'g', altitude: 'ft',
-    voltage: 'V', tankTotal: 'L', tankLeft: 'L', tankRight: 'L',
+    voltage: 'V', tankTotal: 'L', tankLeft: 'L', tankRight: 'L', odometer: 'mi', refuelDistance: 'mi', refuelMpg: 'MPG',
     oil: 'F', coolant: 'F', oilCds: 'F', coolantCds: 'F', transmission1: 'F', transmission2: 'F', converter: 'F',
     iat: 'F', iatBank1: 'F', iatBank2: 'F', outside: 'F', chargeAir: 'F', preThrottleAir: 'F', cabin: 'F',
     chargeCoolerCoolant: 'F', exhaustBank1: 'F', exhaustBank2: 'F', catalystBank1: 'F', catalystBank2: 'F',
@@ -43,6 +44,7 @@ class Demo {
     constructor(settings, driveMode) {
         this.settings = settings; this.driveMode = driveMode; this.definitions = {}; this.readings = {};
         this.at = Date.now(); this.startedAt = this.at;
+        this.ethanolPct = 42.5;
         this.swayStartedAt = null;
         this.sim = new VitalsDemo();
         D.definitions.forEach((d) => {
@@ -64,6 +66,7 @@ class Demo {
         data.throttle = data.powerPct / 100;
         const seconds = (this.at - this.startedAt) / 1000, wave = Math.sin(seconds / 19);
         const tank = Math.max(0, 38.562 - seconds / 600), highTarget = 1800 + data.throttle * 900;
+        const refuelMpg = 16.8, refuelDistance = (CAPACITY_GAL - gallons(tank)) * refuelMpg;
         const swaySeconds = this.swayStartedAt === null ? 0 : (this.at - this.swayStartedAt) / 1000;
         const demand = corneringDemand(swaySeconds), response = corneringDemand(swaySeconds - 0.16);
         const motorPosition = corneringDemand(swaySeconds - 0.28), lateralG = demand * 0.8;
@@ -79,6 +82,7 @@ class Demo {
             gForce: Math.hypot(lateralG, data.gLong),
             altitude: 1240 + 160 * Math.sin(seconds / 90), voltage: 14.32 + wave * 0.12,
             tankTotal: tank, tankLeft: tank * 0.499, tankRight: tank * 0.501,
+            odometer: 48021 + refuelDistance, refuelDistance, refuelMpg,
             oil: data.oil * 1.8 + 32, coolant: data.coolant * 1.8 + 32,
             oilCds: data.oil * 1.8 + 32, coolantCds: data.coolant * 1.8 + 32,
             transmission1: 185 + wave * 4, transmission2: 188 + Math.sin(seconds / 23) * 4, converter: 197 + wave * 5,

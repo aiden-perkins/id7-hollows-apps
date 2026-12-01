@@ -1,6 +1,7 @@
 'use strict';
 
 const bm3Catalog = require('./bm3_catalog');
+const tripComputer = require('./trip_computer');
 
 const IF = {
     engine: 'de.bmw.infotainment.vehicle.CDS', speed: 'de.bmw.infotainment.vehicle.Vehicle2',
@@ -13,6 +14,8 @@ const IF = {
     powertrain: 'de.bmw.powertrain.Powertrain', pedal: 'de.bmw.powertrain.AcceleratorPedal',
     tpms: 'de.bmw.infotainment.vehicle.TPMS', vehicle: 'de.bmw.infotainment.vehicle.Vehicle',
     sensors: 'de.bmw.infotainment.vehicle.TPMSInternalData',
+    resetLogic3: 'de.bmw.infotainment.resetlogic.ResetLogic3', resetLogic2: 'de.bmw.infotainment.resetlogic.ResetLogic2',
+    history2: 'de.bmw.infotainment.ConsumptionHistory2',
 };
 const definitions = [];
 // BMW M Laptimer scalings reused by kit/runtime/car.js; values are stored in US display units.
@@ -372,6 +375,29 @@ for (let i = 1; i <= 4; i++) {
         'ISTA KOMBSP18 TANKINHALT: KOMBI 0x60, UDS 22 D11F; right, left, undamped total and damped total are big-endian unsigned 16-bit / 128 litres. Tank phase must be 1 (sensors OK). US gallons are derived from litres.',
         { instance: 'SystemFunctionsInternalTasuInst1', decoder: 'diagnosticFuel', pollMs: 5000,
             diag: { target: 0x60, sid: 0x22, did: 0xD11F, at: item[2], bytes: 2, minBytes: 9, validAt: 8, validValues: [1] } }));
+
+function tripField(id, name, source, field, member, unit, options) {
+    candidate(id, name, 'fuel', 'Trip computer', source, field, member, null,
+        IF[source] + '.' + field, Object.assign({ decoder: 'tripComputer', numeric: !!unit, unit, pollMs: 5000, staleMs: 15000 }, options));
+}
+for (const version of [3, 2]) {
+    const source = 'resetLogic' + version;
+    tripField('odometer' + version, 'Odometer', source, 'gwsz', 'drivenDistance', 'mi');
+    tripField('refuelMpg' + version, 'Average MPG since refuel', source, 'bcDataAll', 'consumptionCombustionAverageDigit', 'MPG');
+}
+tripField('refuelDistance3', 'Distance since refuel', 'resetLogic3', 'bcDataAll', 'counterDistance', 'mi');
+tripField('historyReset2', 'Trip distance period', 'history2', 'resetOption', null, '', { tripContext: true });
+tripField('historyDistanceUnit2', 'Trip distance unit', 'history2', 'unitDistance', null, '', { tripContext: true });
+tripField('historyDistanceCount2', 'Trip distance counter', 'history2', 'counterDistance', null, 'raw');
+add('refuelDistance2', 'Factory distance since refuel', 'fuel', 'Trip computer', {
+    kind: 'derived', numeric: true, unit: 'mi', dependsOn: ['historyReset2', 'historyDistanceUnit2', 'historyDistanceCount2'],
+    notes: 'ConsumptionHistory2 distance only during the REFUEL period in its reported distance unit.' });
+for (const [id, name, unit] of [['odometer', 'Odometer', 'mi'], ['refuelDistance', 'Distance since refuel', 'mi'],
+    ['refuelMpg', 'Average MPG since refuel', 'MPG']]) {
+    add(id, name, 'fuel', 'Trip computer', { kind: 'derived', numeric: true, unit, preferred: true,
+        dependsOn: [id + '3', id + '2'], notes: 'Prefer ResetLogic3, then the factory trip computer.' });
+}
+
 diagnostic('fuelHighActual', 'High-pressure fuel (actual)', 'health', 'Fuel system', 0x12, 0xF423, 0, 2, {
     unit: 'psi', scale: 0.1 * 14.503773773020923, physicalMin: 0, physicalMax: 500 * 14.503773773020923,
     pages: ['health', 'temperatures'],
@@ -450,6 +476,7 @@ const modeNames = { 1: 'SPORT_DYNAMIC', 2: 'SPORT_EXPERT', 3: 'SPORT_INDIVIDUAL'
 const tractionNames = { 0: 'DSC_EIN', 1: 'DSC_AUS', 2: 'ANFAHRHILFE_AKTIV', 4: 'TRAKTIONSMODUS_EIN' };
 const tractionLabels = { DSC_EIN: 'DSC ON', DSC_AUS: 'DSC OFF', ANFAHRHILFE_AKTIV: 'START ASSIST', TRAKTIONSMODUS_EIN: 'TRACTION' };
 function decode(d, raw) {
+    if (d.decoder === 'tripComputer') return tripComputer.decode(d, raw);
     if (!raw || typeof raw !== 'object') return { state: 'invalid', note: 'Missing or malformed payload' };
     if (d.decoder === 'height') {
         const p = raw.position || {}, h = p.height || {};

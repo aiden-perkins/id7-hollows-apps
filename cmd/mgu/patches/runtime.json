@@ -35,6 +35,11 @@
         "file": "display.js"
     },
     {
+        "new": "        if (!this.sheet) { this.pageSliders = r.sliders || []; this.pageTargets = r.targets || [];",
+        "old": "        if (!this.sheet) { this.pageTargets = r.targets || [];",
+        "file": "display.js"
+    },
+    {
         "new": "    _touch(phase, x, y) {\n        if (swipeTouch(this, phase, x, y, HMI.left)) return;",
         "old": "    _touch(phase, x, y) {",
         "file": "display.js"

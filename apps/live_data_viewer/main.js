@@ -8,6 +8,8 @@ const V = require('./view');
 const Demo = require('./demo');
 const { StatusTiming } = require('./bm3_feed');
 const Status = require('./status');
+const Fuel = require('./fuel');
+const { sliders } = require('./fuel_math');
 const { SensorClient } = require('./sensor-client');
 
 const NANO_AP_ADDRESS = '192.168.4.1';
@@ -22,6 +24,11 @@ mgu.run({
         const displayed = new Map();
         normalizeSettings(ctx.settings.values);
         const state = { page: ctx.settings.get('section'), exhaustMode: null, notice: '', noticeUntil: 0 };
+        const blend = {};
+        for (const { key, min, max, initial } of sliders) {
+            const value = ctx.settings.get(key);
+            blend[key] = Number.isInteger(value) && value >= min && value <= max ? value : initial;
+        }
         const kick = () => {
             // A pending renderer acknowledgement already schedules the next frame.
             if (!closed && loop && !(ctx.display && ctx.display.gpu && ctx.display.active('MAIN') && ctx.display.gpu.waiting)) loop.kick();
@@ -63,9 +70,10 @@ mgu.run({
             const engine = model.settings.bm3Engine;
             if (next === collection && engine === collectionEngine) return;
             collection = next; collectionEngine = engine; collectionGeneration++;
-            const readEthanol = next === 'driving' && !canDemo;
+            const readEthanol = (next === 'driving' || next === 'fuel') && !canDemo;
             if (ethanol.running !== readEthanol) ethanol.configure(NANO_AP_ADDRESS, readEthanol);
-            services.activate(next === 'driving' ? drivingIds : [], false, next, demo ? [] : statusIds);
+            const foreground = next === 'driving' ? drivingIds : next === 'fuel' ? Fuel.ids : [];
+            services.activate(foreground, false, next, demo ? [] : statusIds);
 
             // Keep the same timing session across tabs so its cylinder peaks include the drive.
             const nextEngine = !demo && /^[NS]63/.test(engine) && !ctx.preview && ctx.signals.hasNative() ? engine : null;
@@ -94,6 +102,15 @@ mgu.run({
             model.configure(key, value);
             Object.assign(ctx.settings.values, model.settings);
             if (demo) demo.settings = model.settings;
+        }
+        function setBlend({ key, min, max }, input, released) {
+            if (closed || state.page !== 'fuel' || !shown()) return;
+            const value = Math.max(min, Math.min(max, input));
+            if (blend[key] !== value) { blend[key] = value; redraw(); }
+            if (released && ctx.settings.get(key) !== value) {
+                try { configure(key, value); }
+                catch (e) { tell(e.message); ctx.log.warn(e); }
+            }
         }
         ctx.settings.onChange((key) => {
             if (closed) return;
@@ -167,7 +184,8 @@ mgu.run({
             displayed.clear();
             try {
                 await ui.image('MAIN_GFX', V.draw(ctx, Object.assign({}, state, { model: demo || model, demo: !!demo,
-                    displayed, timing, setExhaust, ethanolPct: ethanol.running ? ethanol.snapshot().ethanol_pct : null,
+                    displayed, timing, setExhaust, blend, setBlend,
+                    ethanolPct: demo ? demo.ethanolPct : ethanol.running ? ethanol.snapshot().ethanol_pct : null,
                     notice: state.noticeUntil > now ? state.notice : '' })));
             } finally {
                 // The kit ignores kick() while a frame is being presented.

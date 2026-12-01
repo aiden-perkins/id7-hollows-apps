@@ -2,10 +2,8 @@
 const { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, temperatureColor, text, get, fmt } = require('./instruments');
 const { chassis, gMeter, pedalStatus, physical, liveRaw } = require('./dynamics');
 const Icons = require('./footer_icons');
+const { gallons, tankPercent } = require('./fuel_math');
 
-const LITRES_PER_US_GALLON = 3.785411784;
-// Display reference requested for this car; not an ECU-reported capacity.
-const FUEL_CAPACITY_G = 18;
 const M850I_GEAR_RATIOS = [5.500, 3.520, 2.200, 1.720, 1.317, 1.000, 0.823, 0.640];
 const EXHAUST_BUTTONS = [
     { mode: 'open', key: 'exhaustOpen' },
@@ -103,9 +101,8 @@ function readout(cv, t, vm, id, icon, unit, x, cy, width, places) {
 }
 function fuel(cv, t, vm, x, cy, width) {
     const current = physical(vm, 'tankTotal', 'L');
-    const gallons = current.value === null ? null : current.value / LITRES_PER_US_GALLON;
-    const percent = gallons === null ? null : Math.max(0, Math.min(100, gallons / FUEL_CAPACITY_G * 100));
-    const shown = fmt(gallons, 2) + ' G  ' + fmt(percent, 0) + '%';
+    const gal = gallons(current.value);
+    const shown = fmt(gal, 2) + ' G  ' + fmt(tankPercent(gal), 0) + '%';
     footerValue(cv, Icons.fuel, shown, current.live ? t.accent : t.dim, x, cy, width, 32);
 }
 function exhaustControls(cv, t, vm, x, cy) {
@@ -122,7 +119,6 @@ function exhaustControls(cv, t, vm, x, cy) {
     });
 }
 module.exports = function driving(cv, t, vm) {
-    cv.targets = [];
     const top = vm.contentTop + 4, bottom = vm.contentBottom - 4;
     const footerTop = bottom - 88, height = footerTop - 12 - top;
     gMeter(cv, t, vm, { x: 16, y: top, w: 256, h: height });

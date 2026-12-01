@@ -1,8 +1,8 @@
 {
   "id": "live_data_viewer",
   "title": "Live Data Viewer",
-  "description": "Live driving dynamics and vehicle status",
-  "version": "1.11.7",
+  "description": "Live driving dynamics, vehicle status, fuel levels and ethanol blending",
+  "version": "1.12.0",
   "mguInternet": true,
   "vendor": "custom",
   "loggingId": "OA9E",
@@ -19,6 +19,22 @@
     "de.bmw.infotainment.vehicle.Vehicle2": {
       "statusCarSpeed2": "rs",
       "statusStandstillFunctions": "rs"
+    },
+    "de.bmw.infotainment.resetlogic.ResetLogic3": {
+      "_optional": "Fuel tab odometer and since-refuel trip readings",
+      "gwsz": "rs",
+      "bcDataAll": "rs"
+    },
+    "de.bmw.infotainment.resetlogic.ResetLogic2": {
+      "_optional": "Fuel tab factory trip computer",
+      "gwsz": "rs",
+      "bcDataAll": "rs"
+    },
+    "de.bmw.infotainment.ConsumptionHistory2": {
+      "_optional": "Fuel tab factory since-refuel distance",
+      "resetOption": "rs",
+      "unitDistance": "rs",
+      "counterDistance": "rs"
     },
     "de.bmw.infotainment.drivingexcitement.FES": {
       "statusFESVehicleDynamicSwitchHMI": "rs",
@@ -93,7 +109,7 @@
   "settings": [
     {
       "key": "section", "label": "Initial page", "type": "choice", "default": "driving",
-      "options": [["driving", "Driving"], ["status", "Car Status"]]
+      "options": [["driving", "Driving"], ["status", "Car Status"], ["fuel", "Fuel"]]
     },
     {
       "key": "bm3Engine", "label": "Car Status engine family (confirm exact family)", "type": "choice", "default": "unset",

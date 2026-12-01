@@ -94,19 +94,20 @@ class Services {
         if (this.closed) return;
         const status = expand(statusIds);
         const foreground = expand(ids);
+        const statusInBackground = page === 'driving' || page === 'fuel';
         const requested = D.definitions.filter((d) => foreground.has(d.id) || status.has(d.id));
         this.ids = requested.map((d) => d.id);
         // Live Data keeps the pedal subscription and its latest struct after leaving the page.
         const collecting = new Set(this.ids);
         if (this.pedalWatch) collecting.add('acceleratorNative');
-        this.model.activate(collecting, page === 'driving' ? foreground : this.ids);
+        this.model.activate(collecting, statusInBackground ? foreground : this.ids);
         const wanted = {};
         const active = requested.map((d) => {
             if (page === 'driving' && foreground.has(d.id) && drivingFast.has(d.id)) {
                 return Object.assign({}, d, { pollMs: 100, focusedFast: true });
             }
             if (status.has(d.id)) {
-                const background = page === 'driving' && !foreground.has(d.id);
+                const background = statusInBackground && !foreground.has(d.id);
                 const batchPressure = statusFast.has(d.id);
                 const pollMs = batchPressure ? 500 : background ? Math.max(1000, d.pollMs || 0) : 1000;
                 return Object.assign({}, d, { pollMs, statusPoll: true, background, batchPressure });

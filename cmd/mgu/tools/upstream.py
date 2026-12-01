@@ -125,7 +125,8 @@ def build(args):
         if local and args.app == 'data_logger':
             # Package the same readers and definitions, not an independently maintained fork.
             viewer = args.root / 'apps' / 'live_data_viewer'
-            for name in ('definitions.js', 'bm3_catalog.js', 'model.js', 'services.js', 'diagnostic.js', 'storage.js'):
+            for name in ('definitions.js', 'bm3_catalog.js', 'trip_computer.js', 'fuel_math.js',
+                         'model.js', 'services.js', 'diagnostic.js', 'storage.js'):
                 shutil.copy2(viewer / name, app / name)
             trip = args.root / 'apps' / 'trip_data'
             (app / 'trip_data').mkdir()
