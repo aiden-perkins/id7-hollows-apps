@@ -12,7 +12,7 @@ class Model {
         this.routes = new Map(); this.derived = [];
         D.definitions.forEach((d) => { this.readings[d.id] = {
             decoded: { state: d.source || d.dependsOn ? 'waiting' : 'unavailable', note: d.source || d.dependsOn ? 'Select the category to collect data' : d.notes },
-            raw: null, at: 0, lastValid: null, samples: 0, history: [], min: null, max: null,
+            raw: null, at: 0, lastValid: null, samples: 0, validSamples: 0, history: [], min: null, max: null,
             collecting: false, transport: null, breakNext: true,
         }; });
     }
@@ -90,28 +90,51 @@ class Model {
         });
         if (redraw) this.changed();
     }
-    receive(key, field, raw, arrivalKind) {
-        const route = this.routes.get(key + '/' + field);
-        if (!route) return;
-        const now = Date.now();
+    receiveDirect(route, raw, arrivalKind, at, now) {
         route.direct.forEach((d) => {
             const r = this.readings[d.id];
-            if (r.at && now - r.at > d.staleMs) this.gap(r);
+            if (r.at && at - r.at > d.staleMs) this.gap(r);
             const decoded = D.decode(d, raw);
             if (d.tripContext && (r.transport || now - r.at > d.staleMs ||
                 r.decoded.state !== decoded.state || r.decoded.value !== decoded.value)) {
                 // A cached count from the previous scope or unit cannot describe the new one.
                 r.countAtChange = this.readings.historyDistanceCount2.samples;
             }
-            r.raw = raw; r.at = now; r.samples++;
+            r.raw = raw; r.at = at; r.samples++;
             r.arrivalKind = arrivalKind; r.transport = null; r.decoded = decoded;
-            this.record(d, r, now);
+            this.record(d, r, at);
         });
+    }
+    receive(key, field, raw, arrivalKind, at = Date.now()) {
+        const route = this.routes.get(key + '/' + field);
+        if (!route) return;
+        const now = Date.now();
+        this.receiveDirect(route, raw, arrivalKind, at, now);
         this.updateDerived(now, route.derived);
         if (route.visible) {
             const differs = (d) => this.differsFromDisplay(d, this.readings[d.id].decoded);
             if (route.direct.some(differs) || route.derived.some(differs)) this.changed(field);
         }
+    }
+    receiveBatch(deliveries, at) {
+        // Publish a physical reply atomically. An ambient DID and five pressure DIDs
+        // in one frame must use the same reference, regardless of their wire order.
+        const affected = new Set(), now = Date.now();
+        let redraw = false, visible = false;
+        const differs = (d) => this.differsFromDisplay(d, this.readings[d.id].decoded);
+        for (const { key, field, raw } of deliveries) {
+            const route = this.routes.get(key + '/' + field);
+            if (!route) continue;
+            this.receiveDirect(route, raw, 'diagnostic', at, now);
+            route.derived.forEach((d) => affected.add(d));
+            if (route.visible) {
+                visible = true;
+                if (route.direct.some(differs)) redraw = true;
+            }
+        }
+        const derived = this.derived.filter((d) => affected.has(d));
+        this.updateDerived(now, derived);
+        if (redraw || visible && derived.some(differs)) this.changed();
     }
     boostFromDme() {
         if (!this.readings.boostAbsolute.collecting || this.settings.boostSource === 'fes') return false;
@@ -120,6 +143,7 @@ class Model {
     }
     record(d, r, now) {
         if (r.decoded.state !== 'live') { this.gap(r); return; }
+        r.validSamples++;
         r.lastValid = { value: r.decoded.value, unit: r.decoded.unit || '', at: now };
         if (d.id === 'gForce') {
             r.lastValid.lateral = r.decoded.lateral; r.lastValid.longitudinal = r.decoded.longitudinal;
@@ -130,17 +154,19 @@ class Model {
             if (r.firstBoost === undefined) r.firstBoost = value;
             else if (Math.abs(value - r.firstBoost) >= 0.03 * 14.503773773020923) {
                 this.settings.boostSeen = this.settings.boostSeen.concat(d.id);
-                try { this.storage.settings(this.settings); } catch (error) { this.saveFailed(error); }
+                this.storage.rememberBoost(d.id).catch((error) => this.saveFailed(error));
             }
         }
         r.min = r.min === null ? value : Math.min(r.min, value);
         r.max = r.max === null ? value : Math.max(r.max, value);
         let point = r.history[r.history.length - 1];
         const sampleMs = d.id === 'gForce' ? 100 : 500;
-        if (r.breakNext || !point || now - point.at >= sampleMs) { point = { at: now, value }; r.history.push(point); }
-        else point.value = value;
+        if (r.breakNext || !point || now - point.at >= sampleMs) {
+            point = { at: now, value }; r.history.push(point);
+            this.prune(r);
+        } else point.value = value;
         if (d.id === 'gForce') { point.lateral = r.decoded.lateral; point.longitudinal = r.decoded.longitudinal; }
-        r.breakNext = false; this.prune(r);
+        r.breakNext = false;
     }
     derivedValue(d, now) {
         const r = this.readings[d.id];
@@ -271,14 +297,23 @@ class Model {
             if (d.preferred && r.sourceId !== r.decoded.sourceId) { this.gap(r); r.sourceId = r.decoded.sourceId; }
             if (r.decoded.state !== 'live') { this.gap(r); return; }
             // Only a new input delivery creates a derived sample.
-            const signature = d.id === 'boost' ? r.decoded.sourceId + ':' + this.readings[r.decoded.sourceId].samples :
+            // TPMS unit refreshes matter only if the unit changed. The wheel
+            // measurement and its unit often arrive in two replies to one poll.
+            const selected = d.preferred && (d.unit === 'F' || d.id === 'boost') && this.readings[r.decoded.sourceId];
+            const signature = d.ambientAdjusted ? inputs[0].samples :
+                d.tpmsMeasure ? inputs[0].samples + ':' + inputs[1].decoded.value :
+                selected ? r.decoded.sourceId + ':' + selected.samples :
                 d.id === 'horsepower' && this.readings.rpm.decoded.value === 0 ?
                     this.readings.rpm.samples + ':stopped' : inputs.map((input) => input.samples).join(':');
-            if (r.inputSignature === signature) return;
-            if (r.at && now - r.at > d.staleMs) this.gap(r);
-            r.inputSignature = signature; r.at = now; r.samples++;
+            if (r.inputSignature === signature) {
+                if (d.ambientAdjusted) r.lastValid.value = r.decoded.value;
+                return;
+            }
+            const at = d.tpmsMeasure || d.ambientAdjusted ? inputs[0].at : selected && d.unit === 'F' ? selected.at : now;
+            if (r.at && at - r.at > d.staleMs) this.gap(r);
+            r.inputSignature = signature; r.at = at; r.samples++;
             r.arrivalKind = 'derived';
-            this.record(d, r, now);
+            this.record(d, r, at);
         });
     }
     state(d) {

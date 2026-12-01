@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const boostSources = ['boostFes', 'boostDme'];
 function normalizeSettings(values) {
     if (values.section !== 'fuel') {
         values.section = ['status', 'temperatures', 'health'].includes(values.section) ? 'status' : 'driving';
@@ -20,6 +21,8 @@ class Storage {
             trendSeconds: 180,
             boostSource: 'auto', boostSeen: [], bm3Engine: 'unset' };
         try {
+            const seen = boostSources.filter((id) => fs.existsSync(path.join(this.dir, id + '.seen')));
+            defaults.boostSeen = seen;
             const s = JSON.parse(fs.readFileSync(path.join(this.dir, 'settings.json'), 'utf8'));
             if (!s || s.schemaVersion !== 1 || s.units !== 'US' || s.precision !== 3 || s.dateFormat !== 'US12' ||
                 ![60, 180, 600].includes(s.trendSeconds))
@@ -27,11 +30,20 @@ class Storage {
             return Object.assign(defaults, { trendSeconds: Math.max(180, s.trendSeconds),
                 boostSource: ['auto', 'fes', 'dme'].includes(s.boostSource) ? s.boostSource : 'auto',
                 bm3Engine: typeof s.bm3Engine === 'string' && /^[A-Za-z0-9-]{1,24}$/.test(s.bm3Engine) ? s.bm3Engine : 'unset',
-                boostSeen: Array.isArray(s.boostSeen) ? s.boostSeen.filter((id) => ['boostFes', 'boostDme'].includes(id)) : [] });
+                boostSeen: boostSources.filter((id) => seen.includes(id) || Array.isArray(s.boostSeen) && s.boostSeen.includes(id)) });
         } catch (e) {
             if (e.code !== 'ENOENT') { this.error = 'Settings preserved: ' + e.message; this.blocked = true; }
             return defaults;
         }
+    }
+    rememberBoost(id) {
+        if (this.blocked) return Promise.reject(new Error(this.error));
+        if (!boostSources.includes(id)) return Promise.reject(new Error('Unknown boost source'));
+        // Confirmation is additive. A marker per source avoids rewriting the kit's
+        // shared preferences from a live sample, even when both sources confirm together.
+        return new Promise((resolve, reject) => {
+            fs.writeFile(path.join(this.dir, id + '.seen'), '', { flag: 'a' }, (error) => error ? reject(error) : resolve());
+        });
     }
     settings(value) {
         if (this.blocked) throw new Error(this.error);

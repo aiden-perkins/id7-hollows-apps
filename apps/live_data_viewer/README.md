@@ -13,33 +13,33 @@
 
 #### data
 
-| Data                                 | units                     | min | max             | need to be fast?                   | graphic                           | notes                                          |
-| ------------------------------------ | ------------------------- | --- | --------------- | ---------------------------------- | --------------------------------- | ---------------------------------------------- |
-| RPM                                  | #                         | 0   | 7000            | instant/as fast as possible (AFAP) | bar graph                         | done                                           |
-| Torque                               | lb/ft                     | 0   | 1000            | instant/AFAP                       | bar graph                         | done                                           |
-| Boost                                | psi                       | 0   | 32              | instant/AFAP                       | bar graph                         | done                                           |
-| Power                                | hp                        | 0   | 1000            | instant/AFAP                       | bar graph                         | done                                           |
-| Exhaust Valve Controller             | open/closed               | N/A | N/A             | N/A                                | graphic/buttons                   | done                                           |
-| Coolant Temperature                  | F                         | N/A | N/A             | 1s                                 | # + units (#u)                    | changes color based on readiness               |
-| Oil Temperature                      | F                         | N/A | N/A             | 1s                                 | #u                                | changes color based on readiness               |
-| Transmission Temperature             | F                         | N/A | N/A             | 1s                                 | #u                                | changes color based on readiness               |
-| Fuel Tank                            | Gal/%                     | N/A | N/A             | 5s                                 | #u                                | done                                           |
-| Battery                              | V                         | N/A | N/A             | 5s                                 | #u                                | done                                           |
-| G-Force Meter                        | G                         | 0   | 1.5             | instant/AFAP                       | circular with dot                 | done                                           |
-| Tire Temperature                     | F                         | N/A | N/A             | 5s                                 | next to each wheel #u             | changes color based on readiness               |
-| Tire Speed                           | raw / mph                 | N/A | N/A             | instant/AFAP                       | next to each wheel #u             | needs to be confirmed                          |
-| Tire Pressure                        | psi                       | N/A | N/A             | 5s                                 | next to each wheel #u             | done                                           |
-| Front Wheel Steering Angle           | degrees                   | N/A | N/A             | instant/AFAP                       | wheel moves #u                    | done                                           |
-| Rear Wheel Steering Angle            | degrees                   | N/A | N/A             | instant/AFAP                       | wheel moves #u                    | too slow                                       |
-| Front Sway Bar Torque                | nm                        | -?  | ?               | instant/AFAP                       | bar on front axle #u              | need to check                                  |
-| Rear Sway Bar Torque                 | nm                        | -?  | ?               | instant/AFAP                       | bar on rear axle #u               | need to check                                  |
-| Transfer Case Power Distribution     | % / estimated hp          | 0%  | 100%            | instant/AFAP                       | vertical bar and axle HP readouts | need to check                                  |
-| Rear Differential Power Distribution | hp/lb-ft/%                | ?   | ?               | instant/AFAP                       | bar on rear axle #u               | need to check                                  |
-| Front Automatic Differential Brake   | ?                         | ?   | ?               | instant/AFAP                       | bar on front axle #u              | needs datasource                               |
-| Accelerator Pedal                    | %                         | 0   | 100             | instant/AFAP                       | bar graph                         | jumps around all over the place - not accurate |
-| Brake Pedal                          | raw / bar                 | 0   | 62 raw / 84 bar | instant/AFAP                       | bar graph                         | testing new data source                        |
-| Kickdown                             | on/off                    | N/A | N/A             | instant/AFAP                       | unsure                            | too slow                                       |
-| Parking Brake                        | on/releasing/engaging/off | N/A | N/A             | instant/AFAP                       | unsure                            | done                                           |
+| Data                                 | units                     | min | max             | need to be fast?                   | status                  | notes                                          |
+| ------------------------------------ | ------------------------- | --- | --------------- | ---------------------------------- | ----------------------- | ---------------------------------------------- |
+| RPM                                  | #                         | 0   | 7000            | instant/as fast as possible (AFAP) | keep upstream           | done                                           |
+| Torque                               | lb/ft                     | 0   | 1000            | instant/AFAP                       | keep how it is/upstream | done                                           |
+| Boost                                | psi                       | 0   | 32              | instant/AFAP                       | keep how it is/upstream | done                                           |
+| Power                                | hp                        | 0   | 1000            | instant/AFAP                       | keep upstream           | done                                           |
+| Exhaust Valve Controller             | open/closed               | N/A | N/A             | N/A                                | keep upstream           | done                                           |
+| Coolant Temperature                  | F                         | N/A | N/A             | 1s                                 |                         | done                                           |
+| Oil Temperature                      | F                         | N/A | N/A             | 1s                                 |                         | done                                           |
+| Transmission Temperature             | F                         | N/A | N/A             | 1s                                 |                         | done                                           |
+| Fuel Tank                            | Gal/%                     | N/A | N/A             | 5s                                 |                         | done                                           |
+| Battery                              | V                         | N/A | N/A             | 5s                                 |                         | done                                           |
+| G-Force Meter                        | G                         | 0   | 1.5             | instant/AFAP                       |                         | done                                           |
+| Tire Temperature                     | F                         | N/A | N/A             | 5s                                 |                         | done                                           |
+| Tire Speed                           | raw / mph                 | N/A | N/A             | instant/AFAP                       |                         | done                                           |
+| Tire Pressure                        | psi                       | N/A | N/A             | 5s                                 |                         | done                                           |
+| Front Wheel Steering Angle           | degrees                   | N/A | N/A             | instant/AFAP                       |                         | done                                           |
+| Rear Wheel Steering Angle            | degrees                   | N/A | N/A             | instant/AFAP                       |                         | too slow                                       |
+| Front Sway Bar Torque                | nm                        | -?  | ?               | instant/AFAP                       |                         | need to check                                  |
+| Rear Sway Bar Torque                 | nm                        | -?  | ?               | instant/AFAP                       |                         | need to check                                  |
+| Transfer Case Power Distribution     | % / estimated hp          | 0%  | 100%            | instant/AFAP                       |                         | need to check                                  |
+| Rear Differential Power Distribution | hp/lb-ft/%                | ?   | ?               | instant/AFAP                       |                         | need to check                                  |
+| Front Automatic Differential Brake   | ?                         | ?   | ?               | instant/AFAP                       |                         | needs datasource                               |
+| Accelerator Pedal                    | %                         | 0   | 100             | instant/AFAP                       |                         | jumps around all over the place - not accurate |
+| Brake Pedal                          | raw / bar                 | 0   | 62 raw / 84 bar | instant/AFAP                       |                         | testing new data source                        |
+| Kickdown                             | on/off                    | N/A | N/A             | instant/AFAP                       |                         | too slow                                       |
+| Parking Brake                        | on/releasing/engaging/off | N/A | N/A             | instant/AFAP                       |                         | done                                           |
 
 #### temperature readiness
 

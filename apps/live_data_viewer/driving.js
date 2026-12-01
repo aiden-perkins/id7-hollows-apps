@@ -2,6 +2,7 @@
 const { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, temperatureColor, text, get, fmt } = require('./instruments');
 const { chassis, gMeter, pedalStatus, physical, liveRaw } = require('./dynamics');
 const Icons = require('./footer_icons');
+const { layer } = require('./kit/gauges');
 const { gallons, tankPercent } = require('./fuel_math');
 
 const M850I_GEAR_RATIOS = [5.500, 3.520, 2.200, 1.720, 1.317, 1.000, 0.823, 0.640];
@@ -62,6 +63,19 @@ function barReading(vm, field) {
 function bars(cv, t, vm, box) {
     const column = box.w / BARS.length, width = 48;
     const top = box.y + 96, bottom = box.y + box.h - 8;
+    const scales = layer(['driving-bars', t.name, box.w, box.h].join('|'), box.w, box.h, (back) => {
+        BARS.forEach((field, index) => {
+            const cx = column * (index + 0.5), x = cx - width / 2, height = bottom - top;
+            text(back, field.label, cx, 22, column - 4, 16, t.dim, { align: 'center', font: 'bold' });
+            back.roundRect(x, 96, width, height, 6, t.track);
+            back.strokeRoundRect(x, 96, width, height, 6, 2, t.tick);
+            for (let tick = 0; tick <= 4; tick++) {
+                const y = box.h - 8 - height * tick / 4;
+                back.line(x + width + 3, y, x + width + 8, y, 1, t.tick);
+            }
+        });
+    }, cv.textScale);
+    cv.blit(scales, box.x, box.y);
     BARS.forEach((field, index) => {
         const cx = box.x + column * (index + 0.5), x = cx - width / 2;
         const current = barReading(vm, field), value = current.value;
@@ -70,28 +84,23 @@ function bars(cv, t, vm, box) {
         const readoutColor = rpm && current.live ? rpmColor(t, value) : color;
         const shown = current.text, options = { align: 'center', font: 'num' };
         const size = Math.min(34, 34 * (column - 8) / Math.max(1, cv.textWidth(shown, 34, options)));
-        text(cv, field.label, cx, box.y + 22, column - 4, 16, t.dim, { align: 'center', font: 'bold' });
         text(cv, shown, cx, box.y + 60, column - 8, size, readoutColor, options);
         text(cv, current.unit, cx, box.y + 83, column - 8, 17, t.dim, { align: 'center' });
-        cv.roundRect(x, top, width, bottom - top, 6, t.track);
         const max = current.max || field.max;
         const yAt = (v) => bottom - 3 - (bottom - top - 6) * Math.max(0, Math.min(1, v / max));
         const y = yAt(value || 0), height = bottom - 3 - y;
         if (height > 0) cv.roundRect(x + 3, y, width - 6, height, Math.min(4, height / 2), color);
         if (rpm) rpmRedline(cv, t, x, width, yAt, current);
         if (height > 4) cv.line(x + 7, y + 2, x + width - 7, y + 2, 2, current.live ? t.text : t.dim);
-        cv.strokeRoundRect(x, top, width, bottom - top, 6, 2, t.tick);
-        [0, 0.25, 0.5, 0.75, 1].forEach((fraction) => {
-            const y = bottom - (bottom - top) * fraction;
-            cv.line(x + width + 3, y, x + width + 8, y, 1, t.tick);
-        });
         if (rpm && current.live) shiftMarkers(cv, t, vm, x, width, yAt, value);
     });
 }
 function footerValue(cv, icon, shown, color, x, cy, width, maxSize = 36) {
     const valueX = x + 44, available = width - 44, options = { font: 'num' };
     const size = Math.min(maxSize, maxSize * (available - 2) / Math.max(1, cv.textWidth(shown, maxSize, options)));
-    icon(cv, x + 18, cy, color);
+    const symbol = layer('driving-icon|' + icon.name + '|' + color, 44, 44,
+        (back) => icon(back, 22, 22, color), cv.textScale);
+    cv.blit(symbol, x - 4, cy - 22);
     cv.text(shown, valueX, cy + size * 0.36, size, color, options);
 }
 function readout(cv, t, vm, id, icon, unit, x, cy, width, places) {
@@ -108,13 +117,17 @@ function fuel(cv, t, vm, x, cy, width) {
 function exhaustControls(cv, t, vm, x, cy) {
     const w = 140, h = 56, gap = 14, by = cy - h / 2;
     EXHAUST_BUTTONS.forEach(({ mode, key }, index) => {
-        const bx = x + index * (w + gap), cx = bx + w / 2;
+        const bx = x + index * (w + gap);
         const selected = vm.exhaustMode === mode;
-        const fill = selected ? '#ffffff' : t.panelTop, ink = selected ? '#11151a' : t.text;
-        cv.roundRect(bx, by, w, h, 7, fill);
-        cv.strokeRoundRect(bx, by, w, h, 7, 1.5, selected ? fill : t.tick);
-        if (mode === 'oem') cv.text('OEM', cx, cy + 9, 25, ink, { font: 'bold', align: 'center', literal: true });
-        else Icons.exhaustValve(cv, cx, cy, ink, fill, mode === 'open');
+        const button = layer(['driving-exhaust', t.name, mode, selected].join('|'), w + 4, h + 4, (back) => {
+            const fill = selected ? '#ffffff' : t.panelTop, ink = selected ? '#11151a' : t.text;
+            const cx = w / 2 + 2, middle = h / 2 + 2;
+            back.roundRect(2, 2, w, h, 7, fill);
+            back.strokeRoundRect(2, 2, w, h, 7, 1.5, selected ? fill : t.tick);
+            if (mode === 'oem') back.text('OEM', cx, middle + 9, 25, ink, { font: 'bold', align: 'center', literal: true });
+            else Icons.exhaustValve(back, cx, middle, ink, fill, mode === 'open');
+        }, cv.textScale);
+        cv.blit(button, bx - 2, by - 2);
         cv.targets.push({ key, x: bx, y: by, w, h, run: () => vm.setExhaust(mode) });
     });
 }

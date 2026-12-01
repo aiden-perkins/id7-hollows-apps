@@ -3,7 +3,7 @@
   "apps": {
     "path": "apps/*",
     "manifest": "app.json",
-    "exclude": ["sol", "live_data_viewer"],
+    "exclude": ["sol", "live_data_viewer", "m850i_telemetry"],
     "mguHmi": ["ID7"],
     "requires": {
       "idrive7-renderd": "2.1.6",
@@ -17,6 +17,24 @@
     }
   },
   "components": [
+    {
+      "id": "m850i_telemetry",
+      "kind": "app",
+      "path": "apps/m850i_telemetry",
+      "manifest": "app.json",
+      "mguHmi": ["ID7"],
+      "requires": {
+        "idrive7-renderd": "2.1.6",
+        "mgu-inputgate": "1.0.0",
+        "mgu-uplink": "0.7.20"
+      },
+      "build": {
+        "python": "cmd/mgu/tools/store_build.py",
+        "args": ["{id}"],
+        "sdk": "bmw-extracted/oap-sdk",
+        "network": true
+      }
+    },
     {
       "id": "live_data_viewer",
       "kind": "app",

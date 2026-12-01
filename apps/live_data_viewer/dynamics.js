@@ -1,5 +1,6 @@
 'use strict';
 const { PEDAL_COLORS, temperatureColor, text, get, calibrated, fmt } = require('./instruments');
+const { layer } = require('./kit/gauges');
 
 // Fixed display scales.
 const MOTOR_TORQUE_FULL_SCALE_NM = 10;
@@ -30,15 +31,19 @@ function liveRaw(vm, id) {
 }
 function gMeter(cv, t, vm, box) {
     const cx = box.x + box.w / 2, cy = box.y + box.h / 2;
-    const radius = Math.min(108, (box.w - 32) / 2, (box.h - 140) / 2);
+    const radius = Math.max(1, Math.min(108, (box.w - 32) / 2, (box.h - 140) / 2));
     const now = Date.now(), cutoff = now - G_TRAIL_MS;
-    cv.line(cx - radius - 4, cy, cx + radius + 4, cy, 1, t.track);
-    cv.line(cx, cy - radius - 4, cx, cy + radius + 4, 1, t.track);
-    [0.5, 1, 1.5].forEach((value) => {
-        const r = radius * value / 1.5;
-        cv.arc(cx, cy, r - 1, r + 1, 0, 360, t.tick);
-        text(cv, String(value), cx + r - 6, cy - 8, 40, 16, t.dim, { align: 'right', font: 'num' });
-    });
+    const size = Math.ceil(radius * 2) + 12, center = size / 2;
+    const grid = layer(['driving-g-meter', t.name, radius].join('|'), size, size, (back) => {
+        back.line(center - radius - 4, center, center + radius + 4, center, 1, t.track);
+        back.line(center, center - radius - 4, center, center + radius + 4, 1, t.track);
+        for (const value of [0.5, 1, 1.5]) {
+            const r = radius * value / 1.5;
+            back.arc(center, center, r - 1, r + 1, 0, 360, t.tick);
+            text(back, String(value), center + r - 6, center - 8, 40, 16, t.dim, { align: 'right', font: 'num' });
+        }
+    }, cv.textScale);
+    cv.blit(grid, cx - center, cy - center);
     const history = vm.model.readings.gForce.history;
     let start = history.length, previousAt = null, previousX, previousY;
     while (start > 0 && history[start - 1].at >= cutoff) start--;

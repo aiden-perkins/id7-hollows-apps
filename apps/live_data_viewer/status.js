@@ -16,7 +16,8 @@ const pressures = [
 const cylinderRows = [[5, 1], [6, 2], [7, 3], [8, 4]];
 const misfireIds = [].concat(...cylinderRows).map((cylinder) => 'misfire' + cylinder);
 const knockIds = ['knockDme2', 'knockDme1'];
-const ids = temperatures.concat(pressures).reduce((all, [, series]) => all.concat(series), misfireIds.concat(knockIds));
+const gaugeIds = temperatures.concat(pressures).reduce((all, [, series]) => all.concat(series), []);
+const ids = misfireIds.concat(knockIds, gaugeIds);
 const number = { font: 'num' };
 const right = { align: 'right', font: 'num' }, centered = { align: 'center', font: 'num' };
 const TREND_INTERVAL_MS = 250;
@@ -168,4 +169,4 @@ function draw(cv, t, vm, display) {
     }
     combustionPanel(cv, t, vm, pad + left + middle + 2 * gap, y, room - left - middle, h);
 }
-module.exports = { draw, ids, trendsDue, clearTrends };
+module.exports = { draw, ids, gaugeIds, trendsDue, clearTrends };

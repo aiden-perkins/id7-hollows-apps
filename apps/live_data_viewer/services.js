@@ -1,13 +1,21 @@
 'use strict';
 const D = require('./definitions');
-const { DiagnosticServices } = require('./diagnostic');
-const GET_QUEUE_MS = 1800, GET_TIMEOUT_MS = 1200;
+const { DiagnosticServices, FAST_POLL_MS } = require('./diagnostic');
+const GET_TIMEOUT_MS = 1200;
 const drivingFast = new Set([
-    'frontAxle', 'rearAxle', 'brakePressure', 'kickdown',
+    'frontAxle', 'rearAxle', 'brakePressure', 'kickdown', 'parkingBrake',
     'swayFrontMotorActual', 'swayRearMotorActual', 'rearTorqueShare', 'rearDiffLockTorque',
     'boostFes', 'boostAbsolute',
     'rpm', 'torque', 'gLat', 'gLong', 'horsepower', 'frontPower', 'rearPower', 'gForce',
 ]);
+function tyreField(d) {
+    return d.source === 'tpms' || d.source === 'sensors' || d.field === 'statusNewCurrentUnitsStatusExt';
+}
+function drivingPeriod(d) {
+    if (d.id === 'coolantCds' || d.id === 'oilCds' || d.id === 'transmission2') return 1000;
+    if (d.id === 'voltage' || ['tankTotal', 'tankLeft', 'tankRight'].includes(d.id) || tyreField(d)) return 5000;
+    return 0;
+}
 const statusFast = new Set([
     'statusBoostActualAbsolute', 'statusBoostTargetAbsolute', 'statusFuelHighActualAbsolute',
     'fuelHighTargetAbsolute', 'oilPressureAbsolute',
@@ -31,21 +39,14 @@ class Services {
     constructor(ctx, model) {
         this.ctx = ctx; this.model = model; this.signals = ctx.signals;
         this.connections = {}; this.closed = false; this.ids = [];
-        this.pedalWatch = null;
+        this.pedalWatch = null; this.pedalTimer = null; this.latestPedal = null;
         this.diagnostic = new DiagnosticServices(ctx, model);
-        this.timer = setInterval(() => {
-            Object.keys(this.connections).forEach((key) => {
-                const c = this.connections[key];
-                if (c.closed && Date.now() >= c.retryAt) this.open(c.def);
-                else if (c.available) this.fetch(c);
-            });
-        }, 25);
-        if (this.timer.unref) this.timer.unref();
     }
     alive(c) { return !this.closed && !c.closed && this.connections[c.key] === c; }
     dispose(c) {
+        clearTimeout(c.retryTimer);
         if (c.closed) return;
-        c.closed = true; clearTimeout(c.waitTimer);
+        c.closed = true; clearTimeout(c.waitTimer); clearTimeout(c.pollTimer);
         if (c.detach) c.detach();
         if (c.proxy && c.proxy.shutdown) Promise.resolve().then(() => c.proxy.shutdown()).catch((e) => this.ctx.log.warn(e));
     }
@@ -67,7 +68,7 @@ class Services {
             feeds.set(key, feed);
         }
         const receive = (field, raw) => {
-            if (this.alive(c) && c.def.fields[field]) this.model.receive(key, field, raw, 'notification');
+            if (this.alive(c) && c.def.fields[field]) this.notification(c, field, raw);
         };
         feed.listeners.add(receive);
         c.detach = () => feed.listeners.delete(receive);
@@ -86,9 +87,17 @@ class Services {
         const key = D.sourceKey(d);
         this.pedalWatch = this.signals.watch(D.IF[d.source], d.instance || '1', {
             [d.field]: (raw) => {
-                if (!this.closed && raw && typeof raw === 'object') this.model.receive(key, d.field, raw, 'notification');
+                if (!this.closed && raw && typeof raw === 'object') this.latestPedal = { raw, at: Date.now() };
             },
         }, this.ctx.log).catch((error) => { this.ctx.log.warn(error); });
+        // Upstream Live Data keeps the newest struct and samples it on its 100 ms Signals tick.
+        this.pedalTimer = setInterval(() => {
+            const sample = this.latestPedal;
+            if (!sample) return;
+            this.latestPedal = null;
+            this.model.receive(key, d.field, sample.raw, 'notification', sample.at);
+        }, FAST_POLL_MS);
+        if (this.pedalTimer.unref) this.pedalTimer.unref();
     }
     activate(ids, force, page, statusIds = []) {
         if (this.closed) return;
@@ -100,22 +109,26 @@ class Services {
         // Live Data keeps the pedal subscription and its latest struct after leaving the page.
         const collecting = new Set(this.ids);
         if (this.pedalWatch) collecting.add('acceleratorNative');
-        this.model.activate(collecting, statusInBackground ? foreground : this.ids);
+        this.model.activate(collecting, page === 'background' ? [] : statusInBackground ? foreground : this.ids);
         const wanted = {};
         const active = requested.map((d) => {
-            if (page === 'driving' && foreground.has(d.id) && drivingFast.has(d.id)) {
-                return Object.assign({}, d, { pollMs: 100, focusedFast: true });
+            if (page === 'driving' && foreground.has(d.id)) {
+                if (drivingFast.has(d.id)) return Object.assign({}, d, { pollMs: FAST_POLL_MS, focusedFast: true });
+                const period = drivingPeriod(d);
+                if (period) return Object.assign({}, d, { pollMs: period, sampleMs: period, statusPoll: status.has(d.id) });
             }
             if (status.has(d.id)) {
                 const background = statusInBackground && !foreground.has(d.id);
                 const batchPressure = statusFast.has(d.id);
-                const pollMs = batchPressure ? 500 : background ? Math.max(1000, d.pollMs || 0) : 1000;
+                if (page === 'status') {
+                    if (batchPressure) return Object.assign({}, d, { focusedFast: true, batchPressure, statusPoll: true, pollMs: FAST_POLL_MS });
+                    if (d.unit === 'F' || d.id === 'statusAmbientPressure') {
+                        const period = d.id === 'statusAmbientPressure' ? d.pollMs : 1000;
+                        return Object.assign({}, d, { pollMs: period, sampleMs: period, statusPoll: true });
+                    }
+                }
+                const pollMs = batchPressure ? 500 : background || d.id === 'statusAmbientPressure' ? Math.max(1000, d.pollMs || 0) : 1000;
                 return Object.assign({}, d, { pollMs, statusPoll: true, background, batchPressure });
-            }
-            if (page !== 'driving') return d;
-            if (d.id === 'parkingBrake') return Object.assign({}, d, { pollMs: 1000 });
-            if (/\.TPMS/.test(D.IF[d.source]) || d.field === 'statusNewCurrentUnitsStatusExt') {
-                return Object.assign({}, d, { pollMs: Math.max(5000, d.pollMs || 0) });
             }
             return d;
         });
@@ -124,13 +137,14 @@ class Services {
             if (d.id === 'acceleratorNative') { this.watchPedal(d); return; }
             const key = D.sourceKey(d);
             if (!wanted[key]) wanted[key] = { key, iface: D.IF[d.source], instance: d.instance || '1', fields: {} };
-            const fields = wanted[key].fields, field = fields[d.field], pollMs = d.pollMs || 100;
+            const fields = wanted[key].fields, field = fields[d.field];
+            const pollMs = tyreField(d) ? Math.max(5000, d.pollMs || 0) : d.pollMs || FAST_POLL_MS;
             if (!field) {
-                fields[d.field] = { read: !!d.read, pollMs, focusedFast: !!d.focusedFast };
+                fields[d.field] = { read: !!d.read, pollMs, sampleMs: d.sampleMs || 0 };
             } else {
                 field.read = field.read || !!d.read;
                 field.pollMs = Math.min(field.pollMs, pollMs);
-                field.focusedFast = field.focusedFast || !!d.focusedFast;
+                field.sampleMs = Math.min(field.sampleMs, d.sampleMs || 0);
             }
         });
         Object.keys(this.connections).forEach((key) => {
@@ -143,19 +157,18 @@ class Services {
                 Object.keys(c.def.fields).forEach((field) => {
                     const previous = c.def.fields[field], current = next.fields[field];
                     if (current && previous.read === current.read && previous.pollMs === current.pollMs &&
-                        previous.focusedFast === current.focusedFast) next.fields[field] = previous;
-                    else delete c.nextPoll[field];
+                        previous.sampleMs === current.sampleMs) next.fields[field] = previous;
                 });
                 c.def.fields = next.fields;
                 if (c.ready) this.subscribe(c);
+                this.fetch(c);
             }
         });
         Object.keys(wanted).forEach((key) => { if (!this.connections[key]) this.open(wanted[key]); });
     }
     async open(def) {
         const c = { key: def.key, def, proxy: null, closed: false, available: false, ready: false,
-            reads: {}, notifiedAt: {}, notificationVersions: {}, nextPoll: {}, subscribed: new Set(),
-            epoch: 0, waitTimer: null };
+            reads: {}, subscribed: new Set(), epoch: 0, pollTimer: null, wakeAt: Infinity };
         this.connections[c.key] = c;
         this.model.transport(c.key, null, 'waiting', 'Connecting to vehicle provider');
         if (!this.signals.hasNative()) {
@@ -170,7 +183,10 @@ class Services {
             if (!this.alive(c)) return;
             await deadline(this.signals.onAvailable(c.proxy, (available) => {
                 if (!this.alive(c) || available === c.available) return;
-                c.epoch++; c.notifiedAt = {}; c.notificationVersions = {}; c.nextPoll = {};
+                c.epoch++; clearTimeout(c.pollTimer); c.wakeAt = Infinity;
+                Object.values(c.def.fields).forEach((field) => {
+                    field.notifiedAt = 0; field.nextAt = 0; field.publishAt = 0; field.pending = null; field.failures = 0;
+                });
                 c.available = available;
                 this.model.transport(c.key, null, available ? 'waiting' : 'unavailable',
                     available ? 'Provider connected; waiting for field data' : 'Vehicle provider unavailable');
@@ -185,7 +201,10 @@ class Services {
         } catch (e) {
             if (!this.alive(c)) return;
             this.model.transport(c.key, null, 'error', e.message);
-            c.retryAt = Date.now() + 5000; this.dispose(c);
+            this.dispose(c);
+            c.retryTimer = setTimeout(() => {
+                if (!this.closed && this.connections[c.key] === c) this.open(c.def);
+            }, 5000);
         }
     }
     async subscribe(c) {
@@ -197,94 +216,111 @@ class Services {
             try {
                 await deadline(this.signals.on(c.proxy, field, (raw) => {
                     if (this.alive(c) && c.available && c.def.fields[field]) {
-                        c.notifiedAt[field] = Date.now();
-                        c.notificationVersions[field] = (c.notificationVersions[field] || 0) + 1;
-                        if (c.reads[field]) c.reads[field].notification = raw;
-                        this.model.receive(c.key, field, raw, 'notification');
+                        this.notification(c, field, raw);
                     }
                 }, this.ctx.log), 2000, field + ' subscription');
             } catch (e) {
                 if (this.alive(c)) this.model.transport(c.key, field, 'error', 'Subscription: ' + e.message);
             }
             c.subscribed.add(field);
+            this.fetch(c);
         }
         c.subscribing = false;
-        this.fetch(c);
     }
-    pollMs(c, field) {
-        const cadence = c.def.fields[field].pollMs;
-        return /\.TPMS/.test(c.def.iface) || field === 'statusNewCurrentUnitsStatusExt'
-            ? Math.max(5000, cadence) : cadence;
+    wakeAt(c, at) {
+        if (at >= c.wakeAt) return;
+        clearTimeout(c.pollTimer);
+        c.wakeAt = at;
+        c.pollTimer = setTimeout(() => {
+            c.wakeAt = Infinity;
+            this.fetch(c);
+        }, Math.max(0, at - Date.now()));
+        if (c.pollTimer.unref) c.pollTimer.unref();
+    }
+    publish(c, field, raw, kind, at) {
+        const options = c.def.fields[field], now = Date.now();
+        if (options.failures && kind === 'notification') options.nextAt = now + options.pollMs;
+        options.failures = 0;
+        if (options.sampleMs) {
+            options.publishAt = now + options.sampleMs;
+            options.pending = null;
+            if (kind === 'notification') options.nextAt = options.publishAt;
+        }
+        this.model.receive(c.key, field, raw, kind, at);
+    }
+    notification(c, field, raw) {
+        const options = c.def.fields[field], now = Date.now();
+        options.notifiedAt = now;
+        const op = c.reads[field];
+        if (op) { op.notified = true; op.notification = raw; }
+        if (now < options.publishAt) {
+            // One newest real delivery per slow-gauge interval, including the last
+            // change before the provider falls quiet. Keep its vehicle arrival time.
+            options.pending = { raw, at: now };
+            this.wakeAt(c, options.publishAt);
+        } else this.publish(c, field, raw, 'notification', now);
     }
     async read(c, field) {
         if (!this.alive(c) || !c.available || !c.proxy) throw new Error('Provider unavailable');
         const options = c.def.fields[field];
         if (!options || !options.read) throw new Error('Field has no supported getter');
         if (c.reads[field]) return c.reads[field].promise;
-        const epoch = c.epoch;
-        const op = { promise: null, queueUntil: Date.now() + GET_QUEUE_MS, expired: false, dispatched: false, covered: false,
-            version: c.notificationVersions[field] || 0 };
-        let startRead;
-        const started = new Promise((resolve) => { startRead = resolve; });
+        const epoch = c.epoch, op = { notified: false };
         c.reads[field] = op;
-        const now = Date.now(), period = this.pollMs(c, field), due = c.nextPoll[field] || now;
-        // Preserve the fast cadence phase instead of adding a timer-quantum delay
-        // each time a queued native call starts. Missed periods do not build a backlog.
-        c.nextPoll[field] = due + (Math.floor(Math.max(0, now - due) / period) + 1) * period;
-        // The kit may queue native calls. Recheck at dispatch, not just at enqueue,
-        // so a paused/changed connection cannot send a delayed getter.
         const current = () => this.alive(c) && c.available && c.epoch === epoch && c.def.fields[field] === options;
-        const guarded = { getValue: (name, timeout) => {
-            if (!current() || op.expired || Date.now() >= op.queueUntil) {
-                throw new Error('Connection changed or read expired before dispatch');
-            }
-            const version = c.notificationVersions[field] || 0;
-            if (version !== op.version && Date.now() - c.notifiedAt[field] < period) {
-                op.covered = true;
-                return op.notification;
-            }
-            op.version = version;
-            op.dispatched = true; startRead();
-            if (!options.focusedFast) c.nextPoll[field] = Date.now() + period;
-            return c.proxy.getValue(name, timeout);
-        } };
-        const request = Promise.resolve().then(() => this.signals.get(guarded, field, GET_TIMEOUT_MS));
-        // A local deadline does not prove the underlying native call settled.
-        // Keep this field locked until it does, without holding other fields.
-        const settled = request.then((raw) => {
-            if (c.reads[field] === op) delete c.reads[field];
-            return raw;
-        }, (error) => {
-            if (c.reads[field] === op) delete c.reads[field];
-            throw error;
-        });
-        const queued = deadline(Promise.race([started, settled]), GET_QUEUE_MS, 'Queue for ' + field);
-        op.promise = queued.then(() => deadline(settled, GET_TIMEOUT_MS, 'Read ' + field)).then((raw) => {
-            if (!current()) throw new Error('Connection changed during read');
-            if (!op.covered && (c.notificationVersions[field] || 0) === op.version) {
-                this.model.receive(c.key, field, raw, 'getter');
-            }
-            return raw;
-        }).catch((error) => {
-            if (current() && (c.notificationVersions[field] || 0) === op.version) {
-                if (!op.dispatched && Date.now() >= op.queueUntil) c.nextPoll[field] = Date.now() + Math.min(100, period);
-                else {
-                    c.nextPoll[field] = Math.max(c.nextPoll[field] || 0, Date.now() + 5000);
+        const release = () => {
+            if (c.reads[field] !== op) return;
+            delete c.reads[field];
+            this.fetch(c);
+        };
+        // The kit's watch() dispatches field getters from setImmediate. A pending
+        // asynchronous getValue must not hold the native setup / TASU method queue.
+        const fetchValue = async () => {
+            let native;
+            try {
+                if (!current()) throw new Error('Connection changed before read');
+                if (op.notified) return op.notification;
+                const now = Date.now(), period = options.pollMs;
+                const due = Math.max(options.nextAt || now, options.notifiedAt ? options.notifiedAt + period : 0);
+                options.nextAt = due > now ? due : now + period - (now - due) % period;
+                native = Promise.resolve(c.proxy.getValue(field, GET_TIMEOUT_MS));
+                const raw = await deadline(native, GET_TIMEOUT_MS, 'Read ' + field);
+                if (!current()) throw new Error('Connection changed during read');
+                if (!op.notified) this.publish(c, field, raw, 'getter', Date.now());
+                return raw;
+            } catch (error) {
+                if (current() && !op.notified) {
+                    options.failures = Math.min(7, (options.failures || 0) + 1);
+                    const retryMs = Math.min(5000, FAST_POLL_MS * Math.pow(2, options.failures - 1));
+                    options.nextAt = Date.now() + Math.max(options.pollMs, retryMs);
                     this.model.transport(c.key, field, 'error', error.message);
                 }
+                throw error;
+            } finally {
+                // Even if our deadline expired, never overlap two native reads of
+                // this field. Other fields and unsolicited notifications keep running.
+                if (native) native.then(release, release);
+                else release();
             }
-            throw error;
-        }).then((raw) => { op.expired = true; return raw; }, (error) => { op.expired = true; throw error; });
+        };
+        op.promise = new Promise((resolve, reject) => {
+            setImmediate(() => fetchValue().then(resolve, reject));
+        });
         return op.promise;
     }
     fetch(c) {
-        if (!this.alive(c) || !c.available || !c.ready) return;
+        if (!this.alive(c)) return;
         const now = Date.now();
         Object.keys(c.def.fields).forEach((field) => {
-            if (!c.subscribed.has(field) || !c.def.fields[field].read || c.reads[field] || now < (c.nextPoll[field] || 0)) return;
-            const pollMs = this.pollMs(c, field);
-            if (c.notifiedAt[field] !== undefined && now - c.notifiedAt[field] < pollMs) return;
-            this.read(c, field).catch(() => {});
+            const options = c.def.fields[field], pending = options.pending;
+            if (pending) {
+                if (now < options.publishAt) { this.wakeAt(c, options.publishAt); return; }
+                this.publish(c, field, pending.raw, 'notification', pending.at);
+            }
+            if (!c.available || !c.ready || !c.subscribed.has(field) || !options.read || c.reads[field]) return;
+            const at = Math.max(options.nextAt || 0, options.notifiedAt ? options.notifiedAt + options.pollMs : 0);
+            if (at <= now) this.read(c, field).catch(() => {});
+            else this.wakeAt(c, at);
         });
     }
     async snapshot(d) {
@@ -300,7 +336,8 @@ class Services {
         return this.diagnostic.setExhaust(mode);
     }
     close() {
-        this.closed = true; clearInterval(this.timer);
+        this.closed = true; this.latestPedal = null;
+        clearInterval(this.pedalTimer);
         if (this.pedalWatch) this.pedalWatch.then((watch) => watch && watch.shutdown && watch.shutdown())
             .catch((error) => this.ctx.log.warn(error));
         this.diagnostic.close();
@@ -308,4 +345,4 @@ class Services {
         this.connections = {};
     }
 }
-module.exports = { Services };
+module.exports = { Services, FAST_POLL_MS };
