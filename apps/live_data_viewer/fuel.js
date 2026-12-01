@@ -1,6 +1,7 @@
 'use strict';
 const { physical } = require('./dynamics');
 const { fmt, get, text } = require('./instruments');
+const { drawDivider } = require('./appearance');
 const { CAPACITY_GAL, FUEL_DECIMALS, sliders, gallons, tankPercent, planFill } = require('./fuel_math');
 
 const ids = ['tankTotal', 'tankLeft', 'tankRight', 'voltage', 'odometer', 'refuelDistance', 'refuelMpg'];
@@ -10,6 +11,16 @@ function volume(litres) {
     return fmt(gallons(litres), FUEL_DECIMALS) + ' gal / ' + fmt(litres, FUEL_DECIMALS) + ' L';
 }
 
+// Large numeric atlases contain digits, but omit the lowercase l in "gal".
+function quantity(cv, t, amount, unit, x, baseline, size, unitSize, color) {
+    const digits = cv.text(fmt(amount, FUEL_DECIMALS), x, baseline, size, color, number);
+    return digits + 5 + cv.text(unit, x + digits + 5, baseline, unitSize, Number.isFinite(amount) ? t.unit : t.dim);
+}
+function tankVolumes(cv, t, litres, x, baseline, primary, secondary, color) {
+    const width = quantity(cv, t, gallons(litres), 'gal', x, baseline, primary, Math.round(primary * 0.62), color);
+    quantity(cv, t, litres, 'L', x + width + 16, baseline, secondary, Math.round(secondary * 0.8), t.dim);
+}
+
 function tank(cv, t, vm, total, x, y, w, h) {
     const left = x + 24, end = x + w - 24;
     const percent = tankPercent(gallons(total));
@@ -17,15 +28,18 @@ function tank(cv, t, vm, total, x, y, w, h) {
     cv.roundRect(x, y, w, h, 8, t.panelBottom);
     text(cv, 'Fuel remaining', left, y + 35, w / 2, 24, t.text, bold);
     text(cv, fmt(percent, FUEL_DECIMALS) + '% of ' + CAPACITY_GAL + ' gal', end, y + 35, w / 2, 23, color, right);
-    text(cv, volume(total), left, y + h * 0.44, w - 48, 42, color, number);
+    if (vm.instrumentLayout) tankVolumes(cv, t, total, left, y + h * 0.44, 46, 26, color);
+    else text(cv, volume(total), left, y + h * 0.44, w - 48, 42, color, number);
 
     const barY = y + h * 0.53, barW = end - left;
     cv.roundRect(left, barY, barW, 8, 4, t.track);
-    if (percent > 0) cv.roundRect(left, barY, barW * percent / 100, 8, Math.min(4, barW * percent / 200), color);
+    if (percent > 0) cv.roundRect(left, barY, barW * percent / 100, 8, Math.min(4, barW * percent / 200), t.gaugeFill);
     [['Left tank', 'tankLeft'], ['Right tank', 'tankRight']].forEach(([label, id], i) => {
         const bx = left + i * (w / 2), side = physical(vm, id, 'L');
         text(cv, label, bx, y + h - 52, w / 2 - 24, 20, t.dim);
-        text(cv, volume(side.live ? side.value : null), bx, y + h - 18, w / 2 - 30, 26, side.live ? t.text : t.dim, number);
+        const litres = side.live ? side.value : null;
+        if (vm.instrumentLayout) tankVolumes(cv, t, litres, bx, y + h - 18, 27, 20, side.live ? t.text : t.dim);
+        else text(cv, volume(litres), bx, y + h - 18, w / 2 - 30, 26, side.live ? t.text : t.dim, number);
     });
 }
 
@@ -61,7 +75,7 @@ function slider(cv, t, vm, spec, x, cy, w) {
     text(cv, spec.min + '%', rail - 16, cy + 6, 49, 17, t.dim, right);
     text(cv, spec.max + '%', rail + railW + 16, cy + 6, 49, 17, t.dim);
     cv.roundRect(rail, cy - 3, railW, 6, 3, t.track);
-    if (thumb > rail) cv.roundRect(rail, cy - 3, thumb - rail, 6, Math.min(3, (thumb - rail) / 2), t.accent);
+    if (thumb > rail) cv.roundRect(rail, cy - 3, thumb - rail, 6, Math.min(3, (thumb - rail) / 2), t.gaugeFill);
     cv.circle(thumb, cy, 9, t.text);
     text(cv, value + '%', valueEnd, cy + 9, 68, 28, t.accent, { font: 'num', align: 'right' });
     cv.sliders.push({ x: rail - 10, y: cy - 24, w: railW + 20, h: 48, move(px, released) {
@@ -86,28 +100,47 @@ function blender(cv, t, vm, total, x, y, w, h) {
     text(cv, 'Blend to ' + CAPACITY_GAL + ' gal', left, y + 38, w / 2, 27, t.text, bold);
     text(cv, 'Current ethanol  ' + fmt(ethanol, FUEL_DECIMALS) + '%', end, y + 38, w / 2, 24,
         Number.isFinite(ethanol) ? t.accent : t.dim, right);
-    const resultY = y + h * 0.68;
-    const rowH = (resultY - (y + 56)) / sliders.length;
-    sliders.forEach((spec, i) => slider(cv, t, vm, spec, left, y + 56 + rowH * (i + 0.5), end - left));
+    const resultY = y + h * (vm.instrumentLayout ? 0.62 : 0.68);
+    if (vm.instrumentLayout) {
+        const pumpTop = y + 54, targetTop = pumpTop + (resultY - pumpTop) * 0.65;
+        cv.roundRect(left, pumpTop, end - left, targetTop - pumpTop - 6, 8, t.panelTop);
+        const rowH = (targetTop - pumpTop - 6) / 2, inset = 12;
+        slider(cv, t, vm, sliders[0], left + inset, pumpTop + rowH / 2, end - left - 2 * inset);
+        slider(cv, t, vm, sliders[1], left + inset, pumpTop + rowH * 1.5, end - left - 2 * inset);
+        slider(cv, t, vm, sliders[2], left + inset, (targetTop + resultY) / 2, end - left - 2 * inset);
+    } else {
+        const rowH = (resultY - (y + 56)) / sliders.length;
+        sliders.forEach((spec, i) => slider(cv, t, vm, spec, left, y + 56 + rowH * (i + 0.5), end - left));
+    }
 
     const fill = planFill(gallons(total), ethanol, vm.blend);
-    cv.line(left, resultY, end, resultY, 1, t.panelEdge);
+    drawDivider(cv, t, left, end, resultY, t.panelEdge);
     [['Add 91', fill.gal91], ['Add E85', fill.galE85]].forEach(([label, amount], i) => {
-        const bx = left + i * (w / 2);
-        text(cv, label, bx, resultY + 30, w / 2 - 48, 22, t.text, bold);
-        text(cv, fmt(amount, FUEL_DECIMALS) + ' gal', bx, resultY + 78, w / 2 - 48, 42,
-            Number.isFinite(amount) ? t.accent : t.dim, number);
+        const color = Number.isFinite(amount) ? t.accent : t.dim;
+        if (vm.instrumentLayout) {
+            const cardW = (end - left - 12) / 2, bx = left + i * (cardW + 12);
+            const by = resultY + 10, cardH = y + h - 42 - by;
+            cv.roundRect(bx, by, cardW, cardH, 8, t.panelTop);
+            text(cv, label, bx + 16, by + 29, cardW - 32, 21, t.text, bold);
+            quantity(cv, t, amount, 'gal', bx + 16, by + cardH * 0.76, 54, 24, color);
+        } else {
+            const bx = left + i * (w / 2);
+            text(cv, label, bx, resultY + 30, w / 2 - 48, 22, t.text, bold);
+            text(cv, fmt(amount, FUEL_DECIMALS) + ' gal', bx, resultY + 78, w / 2 - 48, 42, color, number);
+        }
     });
     if (fill.note) text(cv, fill.note, left, y + h - 16, w - 48, 20, fill.unreachable ? t.warn : t.dim);
 }
 
 function draw(cv, t, vm) {
-    const x = 16, y = vm.contentTop, gap = 12, h = vm.contentBottom - y;
-    const leftW = 656, tankH = Math.round(h * 0.53);
+    const x = 16 + (vm.instrumentLayout ? vm.contentLeft : 0), y = vm.contentTop, gap = 12, h = vm.contentBottom - y;
+    const room = (vm.instrumentLayout ? vm.contentRight - vm.contentLeft : cv.w) - 32 - gap;
+    const leftW = vm.instrumentLayout ? Math.round(room * 0.36) : 656;
+    const tankH = Math.round(h * (vm.instrumentLayout ? 0.55 : 0.53));
     const reading = physical(vm, 'tankTotal', 'L'), total = reading.live ? reading.value : null;
     tank(cv, t, vm, total, x, y, leftW, tankH);
     vehicle(cv, t, vm, x, y + tankH + gap, leftW, h - tankH - gap);
-    blender(cv, t, vm, total, x + leftW + gap, y, cv.w - 2 * x - leftW - gap, h);
+    blender(cv, t, vm, total, x + leftW + gap, y, room - leftW, h);
 }
 
 module.exports = { draw, ids };

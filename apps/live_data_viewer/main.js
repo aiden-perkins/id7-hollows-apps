@@ -22,6 +22,16 @@ const rateIds = ['rpm', 'torque', 'boost', 'horsepower', 'gForce', 'wheelSpeedFL
     'acceleratorNative', 'kickdown', 'parkingBrake', 'coolantCds', 'oilCds', 'transmission2', 'voltage',
     'tankTotal', 'tyreTempFLH', 'pressureFLH'];
 
+function normalizeAppearance(settings) {
+    // The Store kit otherwise applies its old theme migration after a fresh install's first save.
+    settings.values._themeV = 2;
+    if (settings.get('theme') === 'graphite') settings.values.theme = 'ice';
+    for (const key of ['theme', 'viewerLayout']) {
+        const item = settings.item(key);
+        if (!item.options.some(([id]) => id === settings.get(key))) settings.values[key] = item.default;
+    }
+}
+
 mgu.run({
     async start(ctx) {
         const ui = ctx.ui, storage = new Storage(ctx.dataDir);
@@ -45,6 +55,7 @@ mgu.run({
         };
         const model = new Model(storage, redraw, (error) => { tell(error.message); ctx.log.warn(error); }, displayed);
         Object.assign(ctx.settings.values, model.settings);
+        normalizeAppearance(ctx.settings);
         if (storage.error) ctx.log.warn(storage.error);
         // The emulator stub receives this flag even when it launches with the app open.
         const emulator = process.env.MGU_EMU_CLOSED !== undefined;
@@ -139,7 +150,8 @@ mgu.run({
         ctx.settings.onChange((key) => {
             if (closed) return;
             try {
-                if (key === 'trendSeconds' || key === 'boostSource') configure(key, ctx.settings.get(key));
+                if (key === 'theme' || key === 'viewerLayout') normalizeAppearance(ctx.settings);
+                else if (key === 'trendSeconds' || key === 'boostSource') configure(key, ctx.settings.get(key));
                 else if (key === 'bm3Engine') { configure(key, ctx.settings.get(key)); collect(); }
                 else if (canDemo && key === 'demoDriveMode' && demo) demo.driveMode = demoDriveMode();
                 else if (canDemo && key === 'demo') {

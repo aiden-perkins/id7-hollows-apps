@@ -2,7 +2,7 @@
   "id": "live_data_viewer",
   "title": "Live Data Viewer",
   "description": "Live driving dynamics, vehicle status, fuel levels and ethanol blending",
-  "version": "1.12.7",
+  "version": "1.14.2",
   "mguInternet": true,
   "vendor": "custom",
   "loggingId": "OA9E",
@@ -116,6 +116,16 @@
     {
       "key": "section", "label": "Initial page", "type": "choice", "default": "driving",
       "options": [["driving", "Driving"], ["status", "Car Status"], ["fuel", "Fuel"]]
+    },
+    {
+      "key": "theme", "label": "Color theme", "type": "choice", "default": "m_tricolour", "reset": 1,
+      "options": [["m_tricolour", "Original"], ["m_red", "M Red"], ["amber", "Night Amber"],
+        ["kit_tricolour", "M Tricolour (upstream)"], ["kit_red", "M Red (upstream)"],
+        ["ice", "Ice White (upstream)"], ["kit_amber", "Night Amber (upstream)"]]
+    },
+    {
+      "key": "viewerLayout", "label": "Screen layout", "type": "choice", "default": "original",
+      "options": [["original", "Original"], ["instrument", "Instrument panel"]]
     },
     {
       "key": "bm3Engine", "label": "Car Status engine family (confirm exact family)", "type": "choice", "default": "unset",

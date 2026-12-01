@@ -1,7 +1,8 @@
 'use strict';
 const { withAlpha } = require('./kit/canvas');
 const { makeLayer, dropLayer } = require('./kit/record');
-const { text, get, calibrated, numeric, fmt, ink } = require('./instruments');
+const { temperatureColor, text, get, calibrated, numeric, fmt, ink } = require('./instruments');
+const { drawDivider } = require('./appearance');
 
 const temperatures = [
     ['Outside air', ['outsideStatus']], ['Oil', ['oil']], ['Coolant', ['coolant']],
@@ -12,6 +13,9 @@ const pressures = [
     ['HPFP', ['statusFuelHighActual', 'fuelHighTarget']],
     ['Boost', ['statusBoostActual', 'statusBoostTarget'], 1], ['Oil', ['oilPressure'], 1],
 ];
+const readinessKeys = { oil: 'oilCds', coolant: 'coolantCds', transmission2: 'transmission2' };
+// Minimum displayed PSI span for each pressure graph. Temperatures use 10 °F.
+const pressureSpan = { statusFuelHighActual: 200, statusBoostActual: 4, oilPressure: 10 };
 // Viewed from above, with the front of the engine at the top.
 const cylinderRows = [[5, 1], [6, 2], [7, 3], [8, 4]];
 const misfireIds = [].concat(...cylinderRows).map((cylinder) => 'misfire' + cylinder);
@@ -38,42 +42,108 @@ function reading(cv, t, vm, id, x, y, width, options, accent, places = 0, size =
     const lastValid = vm.model.readings[id].lastValid;
     let value = state.state === 'live' || state.retained ? state.value : lastValid && lastValid.value;
     if (!calibrated(vm.model.definitions[id])) value = null;
-    text(cv, fmt(value, places), x, y, width, size, Number.isFinite(value) ? ink(t, state, accent) : t.dim, options);
+    let color = t.dim;
+    if (Number.isFinite(value)) {
+        color = ink(t, state, accent);
+        if (!t.originalColors && readinessKeys[id]) {
+            color = temperatureColor(t, readinessKeys[id], { value, live: state.state === 'live' && !state.retained });
+        }
+    }
+    text(cv, fmt(value, places), x, y, width, size, color, options);
 }
 function panel(cv, t, x, y, w, h, title) {
     cv.roundRect(x, y, w, h, 8, t.panelBottom);
     text(cv, title, x + 18, y + 33, w - 36, 19, t.text, { font: 'bold' });
-    cv.line(x + 18, y + 47, x + w - 18, y + 47, 1, t.panelEdge);
+    drawDivider(cv, t, x + 18, x + w - 18, y + 47, t.panelEdge);
 }
 function header(cv, t, label, x, y, width, color = t.dim) {
     text(cv, label, x, y, width, 15, color, { align: 'right', font: 'bold' });
+}
+function chartKey(cv, t, label, end, color, style) {
+    header(cv, t, label, end, 33, 65, color);
+    const x = end - cv.textWidth(label, 15, { font: 'bold' }) - 23, y = 28;
+    if (style === 'target') {
+        cv.line(x, y, x + 7, y, 2, color);
+        cv.line(x + 11, y, x + 16, y, 2, color);
+    } else {
+        cv.line(x, y, x + 12, y, style === 'bank2' ? 2 : 3, color);
+        if (style === 'bank2') cv.arc(x + 15, y, 2, 4, 0, 360, color);
+        else cv.circle(x + 15, y, 3, color);
+    }
+}
+function pressureRows(cv, t, vm, left, end, top, step, rowHeight, colors, now, readouts) {
+    const targetEnd = end - 4, actualEnd = targetEnd - 100;
+    chartKey(cv, t, 'ACTUAL', actualEnd, colors[0], 'primary');
+    chartKey(cv, t, 'TARGET', targetEnd, colors[1], 'target');
+    const timeX = left + cv.textWidth('PRESSURES · PSI', 19, { font: 'bold' }) + 14;
+    text(cv, vm.model.settings.trendSeconds / 60 + ' min', timeX, 33, 65, 15, t.dim);
+    pressures.forEach(([label, series, places], index) => {
+        const y = top + index * step, baseline = y + 25, plotTop = y + 33;
+        text(cv, label, left + 4, baseline, actualEnd - left - 90, 22, t.text, { font: 'bold' });
+        series.forEach((id, i) => readouts.push({
+            id, x: i === 0 ? actualEnd : targetEnd, y: baseline, width: 90, size: 29,
+            options: right, color: colors[i], places,
+        }));
+        sparkline(cv, t, vm, series, colors, left, plotTop, end - left, rowHeight - 33, now, true, places);
+    });
 }
 function trendPanel(cv, t, vm, x, w, h, title, rows, [firstLabel, secondLabel], colors, now, readouts) {
     panel(cv, t, x, 0, w, h, title);
     const left = x + 18, end = x + w - 18;
     const top = 54, bottom = 12, gap = 6;
     const step = (h - top - bottom + gap) / rows.length, plotHeight = step - gap;
-    const readoutX = left + 12, valueWidth = 70, labelSize = 18;
+    const instrument = vm.instrumentLayout, pressure = rows === pressures;
+    if (instrument && pressure) {
+        pressureRows(cv, t, vm, left, end, top, step, plotHeight, colors, now, readouts);
+        return;
+    }
+    const readoutX = left + (instrument ? 4 : 12), valueWidth = instrument ? 60 : 70, labelSize = 18;
     const readoutHeight = Math.min(46, plotHeight - 6), readoutBg = withAlpha(t.panelBottom, 0.75);
-    header(cv, t, firstLabel, end - 144, 33, 64, colors[0]);
-    header(cv, t, secondLabel, end - 72, 33, 64, colors[1]);
-    header(cv, t, vm.model.settings.trendSeconds + ' s', end, 33, 64);
+    if (instrument) {
+        chartKey(cv, t, firstLabel, end - 82, colors[0], 'primary');
+        chartKey(cv, t, secondLabel, end, colors[1], 'bank2');
+    } else {
+        if (t.upstream) {
+            chartKey(cv, t, firstLabel, end - 152, colors[0], 'primary');
+            chartKey(cv, t, secondLabel, end - 70, colors[1], pressure ? 'target' : 'bank2');
+        } else {
+            header(cv, t, firstLabel, end - 144, 33, 64, colors[0]);
+            header(cv, t, secondLabel, end - 72, 33, 64, colors[1]);
+        }
+        header(cv, t, vm.model.settings.trendSeconds + ' s', end, 33, 64);
+    }
     rows.forEach(([label, series, places], index) => {
         const plotY = top + index * step, mid = plotY + plotHeight / 2;
-        sparkline(cv, t, vm, series, colors, left, plotY, end - left, plotHeight, now);
+        const plotX = instrument ? readoutX + valueWidth * 2 + 5 : left;
+        sparkline(cv, t, vm, series, colors, plotX, plotY, end - plotX, plotHeight, now, pressure, places);
         const labelWidth = Math.min(cv.textWidth(label, labelSize), valueWidth * 2);
         const readoutWidth = Math.max(labelWidth, series.length * valueWidth - 4);
-        cv.roundRect(readoutX - 6, mid - readoutHeight / 2, readoutWidth + 12, readoutHeight, 5, readoutBg);
+        if (!instrument) cv.roundRect(readoutX - 6, mid - readoutHeight / 2, readoutWidth + 12, readoutHeight, 5, readoutBg);
+        else if (index > 0) cv.line(left, plotY - 3, plotX - 9, plotY - 3, 1, t.panelEdge);
         text(cv, label, readoutX, mid - 4, readoutWidth, labelSize, t.text);
         series.forEach((id, i) => {
             readouts.push({ id, x: readoutX + i * valueWidth, y: mid + 20, width: valueWidth - 4, color: colors[i], places });
         });
     });
 }
-function sparkline(cv, t, vm, ids, colors, x, y, w, h, now) {
+// Space dashes along the time axis so a steep pressure spike costs no extra segments.
+function dashedLine(cv, prior, x, y, color, left) {
+    const dx = x - prior.x, dy = y - prior.y;
+    const period = 11, dash = 7, phase = (prior.x - left) % period;
+    if (dx === 0) {
+        if (phase < dash) cv.line(prior.x, prior.y, x, y, 2, color);
+        return;
+    }
+    for (let start = -phase; start < dx; start += period) {
+        const a = Math.max(0, start), b = Math.min(dx, start + dash);
+        if (b > a) cv.line(prior.x + a, prior.y + dy * a / dx, prior.x + b, prior.y + dy * b / dx, 2, color);
+    }
+}
+function sparkline(cv, t, vm, ids, colors, x, y, w, h, now, pressure, places) {
     const windowMs = vm.model.settings.trendSeconds * 1000, start = now - windowMs;
     cv.roundRect(x, y, w, h, 5, t.panelTop);
-    const left = x + 6, top = y + 6, width = w - 12, height = h - 12;
+    const instrument = vm.instrumentLayout;
+    const left = x + 6, top = y + 6, width = w - 12 - (instrument ? 42 : 0), height = h - 12;
     cv.line(left, top + height / 2, left + width, top + height / 2, 1, t.panelEdge);
     for (let i = 1; i < 4; i++) {
         const tick = left + width * i / 4;
@@ -92,7 +162,13 @@ function sparkline(cv, t, vm, ids, colors, x, y, w, h, now) {
         return { history, first, staleMs: vm.model.definitions[id].staleMs };
     });
     if (!Number.isFinite(low)) return;
-    const span = Math.max(high - low, 1), base = (high + low - span) / 2;
+    const minSpan = instrument ? pressureSpan[ids[0]] || 10 : 1;
+    const span = Math.max(high - low, minSpan), base = (high + low - span) / 2;
+    if (instrument) {
+        const edge = x + w - 4, digits = places || 0;
+        text(cv, fmt(base + span, digits), edge, top + 11, 39, 14, t.dim, right);
+        text(cv, fmt(base, digits), edge, top + height, 39, 14, t.dim, right);
+    }
     lines.forEach(({ history, first, staleMs }, series) => {
         const primary = lines.length > 1 && series === 0;
         let prior = null;
@@ -101,15 +177,25 @@ function sparkline(cv, t, vm, ids, colors, x, y, w, h, now) {
             if (!Number.isFinite(point.value) || point.at > now) { prior = null; continue; }
             const px = left + width * (point.at - start) / windowMs;
             const py = top + height * (1 - (point.value - base) / span);
-            if (prior && point.at - prior.at <= staleMs) cv.line(prior.x, prior.y, px, py, primary ? 4 : 2, colors[series]);
-            else cv.circle(px, py, primary ? 3 : 2, colors[series]);
+            if (prior && point.at - prior.at <= staleMs) {
+                if ((instrument || t.upstream) && pressure && series === 1) dashedLine(cv, prior, px, py, colors[series], left);
+                else cv.line(prior.x, prior.y, px, py, primary ? 4 : 2, colors[series]);
+            } else cv.circle(px, py, primary ? 3 : 2, colors[series]);
             prior = { x: px, y: py, at: point.at };
+        }
+        if ((instrument || t.upstream) && prior) {
+            if (!pressure && series === 1) cv.arc(prior.x, prior.y, 3, 5, 0, 360, colors[series]);
+            else cv.circle(prior.x, prior.y, primary ? 3 : 2, colors[series]);
         }
     });
 }
 function demoCorrection(vm, cylinder) {
     const { min, max } = vm.model.readings['timingCorrection' + cylinder];
     return Number.isFinite(min) && Number.isFinite(max) ? Math.max(Math.abs(min), Math.abs(max)) : null;
+}
+function liveFlag(vm, id) {
+    const state = get(vm, id);
+    return state.state === 'live' && !state.retained && numeric(vm, id) > 0;
 }
 function combustionPanel(cv, t, vm, x, y, w, h) {
     panel(cv, t, x, y, w, h, 'COMBUSTION');
@@ -119,6 +205,10 @@ function combustionPanel(cv, t, vm, x, y, w, h) {
     const now = Date.now(), engine = vm.model.settings.bm3Engine;
     cylinderRows[0].forEach((_, bank) => {
         const start = left + bank * (cell + gap);
+        if (vm.instrumentLayout) {
+            cv.roundRect(start, top, cell, bottom - top - 4, 6, t.panelTop);
+            text(cv, 'DME ' + (2 - bank), start + 8, top - 10, 58, 15, t.dim, { font: 'bold' });
+        }
         header(cv, t, 'MISFIRES', start + misfires, top - 10, 75);
         header(cv, t, 'PEAK CORR. °', start + correction, top - 10, 99);
     });
@@ -128,10 +218,15 @@ function combustionPanel(cv, t, vm, x, y, w, h) {
             const start = left + bank * (cell + gap), id = 'misfire' + cylinder;
             const timing = vm.demo ? { peak: demoCorrection(vm, cylinder), fresh: true } :
                 vm.timing.cylinderTiming(cylinder, engine, now);
-            cv.roundRect(start, row, cell, step - 6, 5, t.panelTop);
+            const misfire = liveFlag(vm, id);
+            if (!vm.instrumentLayout) cv.roundRect(start, row, cell, step - 6, 5, t.panelTop);
+            else {
+                if (index) cv.line(start + 7, row - 2, start + cell - 7, row - 2, 1, t.panelEdge);
+                if (misfire) cv.fillRect(start, row + 3, 3, step - 12, t.warn);
+            }
             text(cv, 'C' + cylinder, start + 12, baseline, 46, 23, t.text, { font: 'bold' });
             reading(cv, t, vm, id, start + misfires, baseline, 90, right,
-                numeric(vm, id) > 0 ? t.warn : t.accent);
+                misfire ? t.warn : t.accent);
             text(cv, fmt(timing.peak, 1), start + correction, baseline, 75, 28,
                 timing.fresh && timing.peak !== null ? t.accent : t.dim, right);
         });
@@ -142,30 +237,36 @@ function combustionPanel(cv, t, vm, x, y, w, h) {
     knockIds.forEach((id, bank) => {
         const cx = left + (cell + gap) * bank + cell / 2;
         text(cv, 'DME ' + (2 - bank), cx - 10, bottom + 52, 65, 15, t.dim, { align: 'right' });
-        reading(cv, t, vm, id, cx + 15, bottom + 54, 42, centered, numeric(vm, id) > 0 ? t.warn : t.accent);
+        const flagged = liveFlag(vm, id);
+        if (vm.instrumentLayout && flagged) cv.fillRect(left + bank * (cell + gap), bottom + 34, 3, 22, t.warn);
+        reading(cv, t, vm, id, cx + 15, bottom + 54, 42, centered, flagged ? t.warn : t.accent);
     });
 }
 
 function draw(cv, t, vm, display) {
-    const pad = 16, gap = 12, y = vm.contentTop, h = vm.contentBottom - y;
-    const room = cv.w - pad * 2 - gap * 2, left = Math.round(room * 0.30), middle = Math.round(room * 0.37);
+    const gap = 12, y = vm.contentTop, h = vm.contentBottom - y, instrument = vm.instrumentLayout;
+    const pad = 16 + (instrument ? vm.contentLeft : 0);
+    const room = (instrument ? vm.contentRight - vm.contentLeft : cv.w) - 32 - gap * 2;
+    const left = Math.round(room * (instrument ? 0.32 : 0.30)), middle = Math.round(room * (instrument ? 0.35 : 0.37));
     const now = Date.now(), seconds = vm.model.settings.trendSeconds;
     if (trendsDue(now) || trendCache.model !== vm.model || trendCache.seconds !== seconds ||
-        trendCache.width !== cv.w || trendCache.height !== h || trendCache.scale !== cv.textScale || trendCache.theme !== t.name) {
+        trendCache.width !== room || trendCache.height !== h || trendCache.scale !== cv.textScale ||
+        trendCache.theme !== t.name || trendCache.instrument !== instrument) {
         const readouts = [];
         const layer = makeLayer(left + gap + middle, h, (back) => {
             trendPanel(back, t, vm, 0, left, h, 'TEMPERATURES · °F', temperatures,
-                ['BANK 1', 'BANK 2'], [t.accent, t.accent2], now, readouts);
+                ['BANK 1', 'BANK 2'], [t.trace, t.bank2], now, readouts);
             trendPanel(back, t, vm, left + gap, middle, h, 'PRESSURES · PSI', pressures,
-                ['ACTUAL', 'TARGET'], [t.accent, '#f6df00'], now, readouts);
+                ['ACTUAL', 'TARGET'], [t.trace, t.target], now, readouts);
         }, cv.textScale);
         clearTrends(display);
-        trendCache = { layer, readouts, model: vm.model, at: now, seconds, width: cv.w, height: h,
-            scale: cv.textScale, theme: t.name };
+        trendCache = { layer, readouts, model: vm.model, at: now, seconds, width: room, height: h,
+            scale: cv.textScale, theme: t.name, instrument };
     }
     cv.blit(trendCache.layer, pad, y);
     for (const row of trendCache.readouts) {
-        reading(cv, t, vm, row.id, pad + row.x, y + row.y, row.width, number, row.color, row.places, 24);
+        reading(cv, t, vm, row.id, pad + row.x, y + row.y, row.width, row.options || number,
+            row.color, row.places, row.size || 24);
     }
     combustionPanel(cv, t, vm, pad + left + middle + 2 * gap, y, room - left - middle, h);
 }

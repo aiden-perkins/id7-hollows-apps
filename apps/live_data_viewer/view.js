@@ -2,6 +2,7 @@
 const G = require('./kit/gauges');
 const { FULL } = require('./kit/display');
 const { text } = require('./instruments');
+const { viewerTheme } = require('./appearance');
 const driving = require('./driving');
 const { draw: status } = require('./status');
 const fuel = require('./fuel');
@@ -10,7 +11,7 @@ const titles = { driving: 'Driving', status: 'Car Status', fuel: 'Fuel' };
 const pages = Object.keys(titles);
 
 function draw(ctx, vm) {
-    const cv = ctx.canvas(1600, 520), t = ctx.theme();
+    const cv = ctx.canvas(1600, 520), t = viewerTheme(ctx.theme());
     cv.clear(t.bg);
     cv.sliders = [];
     cv.targets = [];
@@ -26,7 +27,8 @@ function draw(ctx, vm) {
     const contentBottom = full ? (cv.place.h - cv.place.oy) / cv.place.scale - 8 : cv.h - 8;
     const contentLeft = full ? FULL.src.x : 0;
     const contentRight = full ? FULL.src.x + FULL.src.w : cv.w;
-    const page = Object.assign({}, vm, { contentTop, contentBottom, contentLeft, contentRight });
+    const instrumentLayout = ctx.settings.get('viewerLayout') === 'instrument';
+    const page = Object.assign({}, vm, { contentTop, contentBottom, contentLeft, contentRight, instrumentLayout });
     if (vm.page === 'driving') driving(cv, t, page);
     else if (vm.page === 'status') status(cv, t, page, ctx.display);
     else if (vm.page === 'fuel') fuel.draw(cv, t, page);

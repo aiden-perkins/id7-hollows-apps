@@ -1,6 +1,7 @@
 'use strict';
 const { PEDAL_COLORS, temperatureColor, text, get, calibrated, fmt } = require('./instruments');
 const { layer } = require('./kit/gauges');
+const { drawCoupe } = require('./coupe');
 
 // Fixed display scales.
 const MOTOR_TORQUE_FULL_SCALE_NM = 10;
@@ -9,9 +10,9 @@ const WHEEL_OFFSET = 180, WHEEL_HALF_WIDTH = 30, WHEEL_HALF_HEIGHT = 52;
 const POWER_BOX_HALF_WIDTH = 52, POWER_BOX_HALF_HEIGHT = 22, POWER_BOX_RADIUS = 6;
 const G_TRAIL_MS = 10000;
 const wheelFields = [
-    { prefix: 'pressure', unit: 'psi', label: 'PSI', places: 0 },
-    { prefix: 'tyreTemp', unit: 'F', label: '°F', places: 0 },
-    { prefix: 'wheelSpeed', unit: 'mph', label: 'MPH', places: 1 },
+    { prefix: 'pressure', unit: 'psi', label: 'PSI', places: 0, size: 30 },
+    { prefix: 'tyreTemp', unit: 'F', label: '°F', places: 0, size: 23 },
+    { prefix: 'wheelSpeed', unit: 'mph', label: 'MPH', places: 1, size: 21 },
 ];
 function reading(vm, id) {
     const state = get(vm, id);
@@ -76,8 +77,10 @@ function gMeter(cv, t, vm, box) {
         return fmt(Number.isFinite(reading.min) && Number.isFinite(reading.max) ?
             Math.max(Math.abs(reading.min), Math.abs(reading.max)) : null, 1).replace(/\.0$/, '');
     });
-    text(cv, 'Lat ' + peaks[0] + 'G | Long ' + peaks[1] + 'G', cx, cy + radius + 26,
-        box.w, 18, t.text, { align: 'center', font: 'num' });
+    const caption = vm.instrumentLayout ? 'Peak lat ' + peaks[0] + 'G | Peak long ' + peaks[1] + 'G' :
+        'Lat ' + peaks[0] + 'G | Long ' + peaks[1] + 'G';
+    text(cv, caption, cx, cy + radius + 26, box.w, 18, t.text,
+        { align: 'center', font: vm.instrumentLayout ? 'label' : 'num' });
 }
 function pedalStatus(cv, t, vm, id, title, cx, y, width) {
     const current = reading(vm, id), value = current.sample ? current.sample.value : null;
@@ -85,46 +88,63 @@ function pedalStatus(cv, t, vm, id, title, cx, y, width) {
     const changing = value === 'LOCKING' || value === 'RELEASING';
     const activeColor = id === 'parkingBrake' ? PEDAL_COLORS.brake : PEDAL_COLORS.accelerator;
     const color = !current.live ? t.dim : changing ? t.warn : active ? activeColor : t.dim;
-    cv.roundRect(cx - width / 2, y, width, 32, 6, active || changing ? color + '20' : t.panelTop);
-    cv.strokeRoundRect(cx - width / 2, y, width, 32, 6, 1.5, color);
+    if (vm.instrumentLayout) {
+        cv.line(cx - width / 2 + 6, y - 3, cx + width / 2 - 6, y - 3, 2,
+            current.live && (active || changing) ? color : t.panelEdge);
+    } else {
+        cv.roundRect(cx - width / 2, y, width, 32, 6, active || changing ? color + '20' : t.panelTop);
+        cv.strokeRoundRect(cx - width / 2, y, width, 32, 6, 1.5, color);
+    }
     text(cv, title, cx, y + 13, width - 8, 12, t.text, { align: 'center', font: 'bold' });
     text(cv, value || '--', cx, y + 27, width - 8, 12, color, { align: 'center', font: 'bold' });
 }
-function wheel(cv, t, x, y, angle, cosine, sine) {
+function wheel(cv, t, x, y, cosine, sine, scale) {
     const point = (dx, dy) => [x + dx * cosine - dy * sine, y + dx * sine + dy * cosine];
     const line = (ax, ay, bx, by, width, color) => {
         const a = point(ax, ay), b = point(bx, by);
         cv.line(a[0], a[1], b[0], b[1], width, color);
     };
     const body = (inset, color) => {
-        const w = WHEEL_HALF_WIDTH - inset, h = WHEEL_HALF_HEIGHT - inset, r = 10 - inset;
+        const w = WHEEL_HALF_WIDTH * scale - inset, h = WHEEL_HALF_HEIGHT * scale - inset, r = 10 * scale - inset;
         cv.quad([point(-w, -h + r), point(w, -h + r), point(w, h - r), point(-w, h - r)], color);
         line(-w + r, -h + r, w - r, -h + r, r * 2, color);
         line(-w + r, h - r, w - r, h - r, r * 2, color);
     };
     body(-1, t.tick);
     body(1, t.panelTop);
-    const shown = fmt(angle.value, 1) + '°', options = { align: 'center', font: 'num' };
-    const size = Math.min(30, 30 * 54 / Math.max(1, cv.textWidth(shown, 30, options)));
-    text(cv, shown, x, y + 10, 54, size, angle.live ? t.accent2 : t.dim, options);
+    if (scale < 1) {
+        const w = WHEEL_HALF_WIDTH * scale * 0.62, h = WHEEL_HALF_HEIGHT * scale * 0.52;
+        for (const dy of [-h, h]) line(-w, dy, w, dy, 1.5, t.tick);
+    }
+}
+function centeredNumber(cv, shown, x, y, width, maxSize, color) {
+    const opts = { align: 'center', font: 'num' };
+    const size = Math.min(maxSize, maxSize * width / Math.max(1, cv.textWidth(shown, maxSize, opts)));
+    text(cv, shown, x, y, width, size, color, opts);
 }
 function wheelData(cv, t, vm, wheelId, x, y) {
     const options = { align: 'center', font: 'num' };
     wheelFields.forEach((field, index) => {
         const current = physical(vm, field.prefix + wheelId, field.unit);
-        const shown = fmt(current.value, field.places) + ' ' + field.label;
+        const value = fmt(current.value, field.places), baseline = y - 20 + index * 28;
         const color = field.unit === 'F' ? temperatureColor(t, field.prefix, current) : (current.live ? t.accent : t.dim);
+        if (vm.instrumentLayout) {
+            text(cv, value, x + 14, baseline, 69, field.size, color, { align: 'right', font: 'num' });
+            text(cv, field.label, x + 20, baseline, 40, 16, t.unit);
+            return;
+        }
+        const shown = value + ' ' + field.label;
         const size = Math.min(26, 26 * 108 / Math.max(1, cv.textWidth(shown, 26, options)));
-        text(cv, shown, x, y - 20 + index * 28, 108, size, color, options);
+        text(cv, shown, x, baseline, 108, size, color, options);
     });
 }
-function progress(cv, t, cx, y, end, value, color, fullScale) {
-    cv.line(cx, y, end, y, 14, t.track);
+function progress(cv, t, cx, y, end, value, color, thickness) {
+    cv.line(cx, y, end, y, thickness, t.track);
     if (value === null) return;
-    const fill = Math.min(1, value / fullScale);
-    if (fill > 0) cv.line(cx, y, cx + (end - cx) * fill, y, 10, color);
+    const fill = Math.min(1, value / MOTOR_TORQUE_FULL_SCALE_NM);
+    if (fill > 0) cv.line(cx, y, cx + (end - cx) * fill, y, thickness - 4, color);
 }
-function axle(cv, t, vm, name, cx, cy) {
+function axle(cv, t, vm, name, cx, cy, bodyLength) {
     const motorTorque = physical(vm, 'sway' + name + 'MotorActual', 'Nm');
     const front = name === 'Front';
     let roadAngle = physical(vm, front ? 'frontAxleNative' : 'rearAxle', 'deg');
@@ -139,46 +159,48 @@ function axle(cv, t, vm, name, cx, cy) {
     }
     const rotation = -visualAngle * Math.PI / 180;
     const cosine = Math.cos(rotation), sine = Math.sin(rotation);
-    const options = { align: 'center', font: 'num' }, width = 92;
     const torqueColor = motorTorque.live ? t.accent2 : t.dim;
+    const instrument = vm.instrumentLayout, scale = instrument ? bodyLength / 780 : 1;
+    const wheelOffset = instrument ? bodyLength * 0.178 : WHEEL_OFFSET;
+    const railStart = instrument ? wheelOffset + scale * Math.hypot(WHEEL_HALF_WIDTH, WHEEL_HALF_HEIGHT) + 6 : POWER_BOX_HALF_WIDTH;
+    const railEnd = instrument ? 216 : wheelOffset;
+    if (instrument) cv.line(cx - wheelOffset, cy, cx + wheelOffset, cy, 3, t.tick);
     [-1, 1].forEach((side) => {
-        const start = cx + side * POWER_BOX_HALF_WIDTH;
-        const wheelX = cx + side * WHEEL_OFFSET;
+        const start = cx + side * railStart, end = cx + side * railEnd, wheelX = cx + side * wheelOffset;
         const torque = motorTorque.value === null ? null : Math.max(0, motorTorque.value * side);
-        // The wheel masks the bar ends at every steering angle.
-        progress(cv, t, start, cy, wheelX, torque, torqueColor, MOTOR_TORQUE_FULL_SCALE_NM);
-        wheel(cv, t, wheelX, cy, roadAngle, cosine, sine);
+        progress(cv, t, start, cy, end, torque, torqueColor, instrument ? 8 : 14);
+        wheel(cv, t, wheelX, cy, cosine, sine, scale);
+        centeredNumber(cv, fmt(roadAngle.value, 1) + '°', wheelX, cy + 10 * scale,
+            54 * scale, 30 * scale, roadAngle.live ? t.accent2 : t.dim);
         const wheelId = (front ? 'F' : 'R') + (side < 0 ? 'LH' : 'RH');
         wheelData(cv, t, vm, wheelId, cx + side * 306, cy);
-        const shown = fmt(torque, 2) + ' Nm';
-        const size = Math.min(20, 20 * width / Math.max(1, cv.textWidth(shown, 20, options)));
-        text(cv, shown, start + side * (8 + width / 2), cy + 43, width, size, torqueColor, options);
+        const torqueX = instrument ? (start + end) / 2 : start + side * 54;
+        centeredNumber(cv, fmt(torque, 2) + ' Nm', torqueX, cy + (instrument ? 28 : 43), 92, 20, torqueColor);
     });
 }
-function powerBox(cv, t, vm, id, cx, cy) {
+function powerBox(cv, t, vm, id, cx, cy, halfWidth) {
     const power = physical(vm, id, 'hp');
     const shown = fmt(power.live ? power.value : null, 0) + ' HP';
-    const options = { align: 'center', font: 'num' };
-    const size = Math.min(22, 22 * 92 / Math.max(1, cv.textWidth(shown, 22, options)));
-    const x = cx - POWER_BOX_HALF_WIDTH, y = cy - POWER_BOX_HALF_HEIGHT;
-    const w = POWER_BOX_HALF_WIDTH * 2, h = POWER_BOX_HALF_HEIGHT * 2;
+    const x = cx - halfWidth, y = cy - POWER_BOX_HALF_HEIGHT;
+    const w = halfWidth * 2, h = POWER_BOX_HALF_HEIGHT * 2;
     cv.roundRect(x, y, w, h, POWER_BOX_RADIUS, t.panelTop);
     cv.strokeRoundRect(x, y, w, h, POWER_BOX_RADIUS, 2, t.tick);
-    text(cv, shown, cx, cy + 8, 92, size, power.live ? t.accent : t.dim, options);
+    centeredNumber(cv, shown, cx, cy + 8, w - 12, 22, power.live ? t.accent : t.dim);
 }
 function torqueSplit(cv, t, vm, cx, frontY, rearY) {
     const current = physical(vm, 'rearTorqueShare', '%'), rear = current.value, middle = (frontY + rearY) / 2;
     const color = current.live ? t.accent2 : t.dim;
     const front = rear === null ? null : 100 - rear, top = frontY - 16, bottom = rearY + 16;
-    cv.fillRect(cx - 14, top, 28, bottom - top, t.track);
+    const half = vm.instrumentLayout ? 8 : 14;
+    cv.fillRect(cx - half, top, half * 2, bottom - top, t.track);
     if (front !== null && front > 0) {
         const height = (middle - top) * front / 100;
-        cv.fillRect(cx - 11, middle - height, 22, height, color);
+        cv.fillRect(cx - half + 3, middle - height, (half - 3) * 2, height, color);
     }
-    if (rear !== null && rear > 0) cv.fillRect(cx - 11, middle, 22, (bottom - middle) * rear / 100, color);
-    cv.line(cx - 18, middle, cx + 18, middle, 2, t.tick);
+    if (rear !== null && rear > 0) cv.fillRect(cx - half + 3, middle, (half - 3) * 2, (bottom - middle) * rear / 100, color);
+    cv.line(cx - half - 4, middle, cx + half + 4, middle, 2, t.tick);
 }
-function rearDiffLock(cv, t, vm, cx, cy) {
+function rearDiffLock(cv, t, vm, cx, cy, halfWidth) {
     const current = physical(vm, 'rearDiffLockTorque', 'Nm');
     const shown = current.live ? fmt(current.value, 0) + ' Nm' : '--';
     const color = current.live ? t.accent2 : t.dim;
@@ -186,8 +208,8 @@ function rearDiffLock(cv, t, vm, cx, cy) {
     if (!current.live || current.value <= 0) return;
 
     const stroke = 3, inset = stroke / 2, radius = POWER_BOX_RADIUS;
-    const x = POWER_BOX_HALF_WIDTH - radius, y = POWER_BOX_HALF_HEIGHT - radius;
-    const sideX = POWER_BOX_HALF_WIDTH - inset;
+    const x = halfWidth - radius, y = POWER_BOX_HALF_HEIGHT - radius;
+    const sideX = halfWidth - inset;
     const top = cy - POWER_BOX_HALF_HEIGHT + inset, bottom = cy + POWER_BOX_HALF_HEIGHT - inset;
     const quarterArc = (radius - inset) * Math.PI / 2;
     let remaining = Math.min(1, current.value / REAR_DIFF_LOCK_FULL_SCALE_NM) * 2 * (x + y + quarterArc);
@@ -216,18 +238,29 @@ function rearDiffLock(cv, t, vm, cx, cy) {
 }
 function chassis(cv, t, vm, box) {
     const cx = box.x + box.w / 2, top = box.y + 8, bottom = box.y + box.h - 8;
-    const spacing = Math.min(222, bottom - top - (WHEEL_HALF_HEIGHT + 12) * 2), middle = (top + bottom) / 2;
-    const frontY = middle - spacing / 2, rearY = middle + spacing / 2;
-    [-1, 1].forEach((side) => {
-        const outer = cx + side * box.w / 2;
-        cv.line(outer, top, outer, bottom, 2, t.tick);
-        cv.line(outer, middle, cx + side * POWER_BOX_HALF_WIDTH, middle, 2, t.tick);
-    });
-    axle(cv, t, vm, 'Front', cx, frontY);
-    axle(cv, t, vm, 'Rear', cx, rearY);
+    const middle = (top + bottom) / 2, bodyLength = Math.min(440, bottom - top);
+    let frontY, rearY, halfWidth = POWER_BOX_HALF_WIDTH;
+    if (vm.instrumentLayout) {
+        const nose = middle - bodyLength / 2;
+        frontY = nose + bodyLength * 0.224;
+        rearY = nose + bodyLength * 0.795;
+        halfWidth = bodyLength * 0.094;
+        drawCoupe(cv, t, cx, nose, bodyLength);
+    } else {
+        const spacing = Math.min(222, bottom - top - (WHEEL_HALF_HEIGHT + 12) * 2);
+        frontY = middle - spacing / 2;
+        rearY = middle + spacing / 2;
+        [-1, 1].forEach((side) => {
+            const outer = cx + side * box.w / 2;
+            cv.line(outer, top, outer, bottom, 2, t.tick);
+            cv.line(outer, middle, cx + side * POWER_BOX_HALF_WIDTH, middle, 2, t.tick);
+        });
+    }
+    axle(cv, t, vm, 'Front', cx, frontY, bodyLength);
+    axle(cv, t, vm, 'Rear', cx, rearY, bodyLength);
     torqueSplit(cv, t, vm, cx, frontY, rearY);
-    powerBox(cv, t, vm, 'frontPower', cx, frontY);
-    powerBox(cv, t, vm, 'rearPower', cx, rearY);
-    rearDiffLock(cv, t, vm, cx, rearY);
+    powerBox(cv, t, vm, 'frontPower', cx, frontY, halfWidth);
+    powerBox(cv, t, vm, 'rearPower', cx, rearY, halfWidth);
+    rearDiffLock(cv, t, vm, cx, rearY, halfWidth);
 }
 module.exports = { chassis, gMeter, pedalStatus, physical, liveRaw };

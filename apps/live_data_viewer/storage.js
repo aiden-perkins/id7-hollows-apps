@@ -8,7 +8,6 @@ function normalizeSettings(values) {
     }
     // Both the kit and the model merge this file on upgrade.
     delete values.refreshMs;
-    delete values.theme;
     delete values.colorTheme;
     delete values.order;
     delete values.categoryOrder;

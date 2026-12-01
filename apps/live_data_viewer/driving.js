@@ -43,15 +43,20 @@ function shiftMarkers(cv, t, vm, x, width, yAt, rpm) {
     const index = gear.value - 1, ratio = M850I_GEAR_RATIOS[index];
     if (!ratio) return;
     const markers = [
-        { next: M850I_GEAR_RATIOS[index + 1], from: x - 6, to: x + width - 4, color: t.accent2 },
-        { next: M850I_GEAR_RATIOS[index - 1], from: x + 4, to: x + width + 6, color: t.text },
+        { next: M850I_GEAR_RATIOS[index + 1], from: x - 6, to: x + width - 4, color: t.shiftUp, left: true },
+        { next: M850I_GEAR_RATIOS[index - 1], from: x + 4, to: x + width + 6, color: t.shiftDown, left: false },
     ];
-    for (const { next, from, to, color } of markers) {
+    for (const { next, from, to, color, left } of markers) {
         if (!next) continue;
         // Estimate the RPM in the adjacent ratio at the same road speed.
         const predicted = rpm * next / ratio, y = yAt(predicted);
         cv.line(from, y, to, y, 5, t.bg);
-        cv.line(from, y, to, y, 2, predicted > RPM_MAX ? t.crit : color);
+        const stroke = predicted > RPM_MAX ? t.crit : color;
+        cv.line(from, y, to, y, 2, stroke);
+        if (vm.instrumentLayout) {
+            const edge = left ? from : to, tip = left ? edge + 6 : edge - 6;
+            cv.polyline([[edge, y - 4], [tip, y], [edge, y + 4]], 2, stroke);
+        }
     }
 }
 function barReading(vm, field) {
@@ -68,14 +73,17 @@ function barReading(vm, field) {
     return { value, live: current.live, text: fmt(value, field.places), unit: field.shownUnit };
 }
 function bars(cv, t, vm, box) {
-    const column = (box.w + GAUGE_GAP) / BARS.length, width = column - GAUGE_GAP;
     // Let ticks and centered labels extend past the outer tracks.
     const layerX = box.x - GAUGE_GAP / 2, layerWidth = box.w + GAUGE_GAP;
+    const pedalGap = vm.instrumentLayout ? 18 : 0;
+    const column = (layerWidth - pedalGap) / BARS.length, width = column - GAUGE_GAP;
+    const center = (index) => column * (index + 0.5) + (BARS[index].pedal ? pedalGap : 0);
     const top = box.y + 96, bottom = box.y + box.h - 8;
-    const scales = layer(['driving-bars', t.name, layerWidth, box.h].join('|'), layerWidth, box.h, (back) => {
+    const scales = layer(['driving-bars', t.name, pedalGap, layerWidth, box.h].join('|'), layerWidth, box.h, (back) => {
         BARS.forEach((field, index) => {
-            const cx = column * (index + 0.5), x = cx - width / 2, height = bottom - top;
-            text(back, field.label, cx, 22, column - 4, 16, t.dim, { align: 'center', font: 'bold' });
+            const cx = center(index), x = cx - width / 2, height = bottom - top;
+            const labelColor = !t.originalColors && field.pedal ? field.color : t.dim;
+            text(back, field.label, cx, 22, column - 4, 16, labelColor, { align: 'center', font: 'bold' });
             back.roundRect(x, 96, width, height, 6, t.track);
             back.strokeRoundRect(x, 96, width, height, 6, 2, t.tick);
             for (let tick = 0; tick <= 4; tick++) {
@@ -86,21 +94,27 @@ function bars(cv, t, vm, box) {
     }, cv.textScale);
     cv.blit(scales, layerX, box.y);
     BARS.forEach((field, index) => {
-        const cx = layerX + column * (index + 0.5), x = cx - width / 2;
+        const cx = layerX + center(index), x = cx - width / 2;
         const current = barReading(vm, field), value = current.value;
         const rpm = field.id === 'rpm';
-        const color = current.live ? field.color || t.accent : t.dim;
-        const readoutColor = rpm && current.live ? rpmColor(t, value) : color;
-        const shown = current.text, options = { align: 'center', font: 'num' };
+        const color = current.live ? field.color || (rpm ? t.rpmFill : t.gaugeFill) : t.dim;
+        const activePedal = field.pedal && (t.originalColors || value !== 0);
+        let readoutColor = current.live ? t.accent : t.dim;
+        if (current.live && rpm) readoutColor = rpmColor(t, value);
+        if (current.live && activePedal) readoutColor = field.color;
+        const shown = current.text;
+        const font = vm.instrumentLayout && value === null && shown !== '--' ? 'label' : 'num';
+        const options = { align: 'center', font };
         const size = Math.min(34, 34 * (column - 8) / Math.max(1, cv.textWidth(shown, 34, options)));
         text(cv, shown, cx, box.y + 60, column - 8, size, readoutColor, options);
-        text(cv, current.unit, cx, box.y + 83, column - 8, 17, t.dim, { align: 'center' });
+        text(cv, current.unit, cx, box.y + 83, column - 8, 17, t.unit, { align: 'center' });
         const max = current.max || field.max;
         const yAt = (v) => bottom - 3 - (bottom - top - 6) * Math.max(0, Math.min(1, v / max));
         const y = yAt(value || 0), height = bottom - 3 - y;
         if (height > 0) cv.roundRect(x + 3, y, width - 6, height, Math.min(4, height / 2), color);
         if (rpm) rpmRedline(cv, t, x, width, yAt, current);
-        if (height > 4) cv.line(x + 7, y + 2, x + width - 7, y + 2, 2, current.live ? t.text : t.dim);
+        const cap = field.pedal || rpm ? t.text : t.gaugeTip;
+        if (height > 4) cv.line(x + 7, y + 2, x + width - 7, y + 2, 2, current.live ? cap : t.dim);
         if (rpm && current.live) shiftMarkers(cv, t, vm, x, width, yAt, value);
     });
 }
@@ -123,13 +137,15 @@ function exhaustControls(cv, t, vm, barBox, cy) {
     EXHAUST_BUTTONS.forEach(({ mode, key }, index) => {
         const bx = barBox.x + index * (w + GAUGE_GAP);
         const selected = vm.exhaustMode === mode;
-        const button = layer(['driving-exhaust', t.name, mode, selected, w].join('|'), w + 4, h + 4, (back) => {
-            const fill = selected ? '#ffffff' : t.panelTop, ink = selected ? '#11151a' : t.text;
+        const button = layer(['driving-exhaust', t.name, vm.instrumentLayout, mode, selected, w].join('|'), w + 4, h + 4, (back) => {
+            const inverted = selected && !vm.instrumentLayout;
+            const fill = inverted ? t.selectedFill : t.panelTop, ink = inverted ? '#11151a' : t.text;
             const cx = w / 2 + 2, middle = h / 2 + 2;
             back.roundRect(2, 2, w, h, 7, fill);
-            back.strokeRoundRect(2, 2, w, h, 7, 1.5, selected ? fill : t.tick);
+            back.strokeRoundRect(2, 2, w, h, 7, 1.5, inverted ? fill : t.tick);
             if (mode === 'oem') back.text('OEM', cx, middle + 9, 25, ink, { font: 'bold', align: 'center', literal: true });
             else Icons.exhaustValve(back, cx, middle, ink, fill, mode === 'open');
+            if (selected && vm.instrumentLayout) back.line(cx - 20, h - 2, cx + 20, h - 2, 3, t.sel);
         }, cv.textScale);
         cv.blit(button, bx - 2, by - 2);
         cv.targets.push({ key, x: bx, y: by, w, h, run: () => vm.setExhaust(mode) });
