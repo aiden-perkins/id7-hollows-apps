@@ -143,4 +143,4 @@ function draw(cv, t, vm) {
     blender(cv, t, vm, total, x + leftW + gap, y, room - leftW, h);
 }
 
-module.exports = { draw, ids };
+module.exports = { draw, ids, quantity, tankVolumes, vehicle, slider };

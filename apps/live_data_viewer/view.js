@@ -6,6 +6,7 @@ const { viewerTheme } = require('./appearance');
 const driving = require('./driving');
 const { draw: status } = require('./status');
 const fuel = require('./fuel');
+const alternatePages = { driving: require('./drive_layouts'), status: require('./status_layouts'), fuel: require('./fuel_layouts') };
 
 const titles = { driving: 'Driving', status: 'Car Status', fuel: 'Fuel' };
 const pages = Object.keys(titles);
@@ -27,9 +28,11 @@ function draw(ctx, vm) {
     const contentBottom = full ? (cv.place.h - cv.place.oy) / cv.place.scale - 8 : cv.h - 8;
     const contentLeft = full ? FULL.src.x : 0;
     const contentRight = full ? FULL.src.x + FULL.src.w : cv.w;
-    const instrumentLayout = ctx.settings.get('viewerLayout') === 'instrument';
+    const layout = ctx.settings.get('viewerLayout'), alternate = alternatePages.driving.hasLayout(layout);
+    const instrumentLayout = layout === 'instrument' || alternate;
     const page = Object.assign({}, vm, { contentTop, contentBottom, contentLeft, contentRight, instrumentLayout });
-    if (vm.page === 'driving') driving(cv, t, page);
+    if (alternate && alternatePages[vm.page]) alternatePages[vm.page].draw(cv, t, page, layout, ctx.display);
+    else if (vm.page === 'driving') driving(cv, t, page);
     else if (vm.page === 'status') status(cv, t, page, ctx.display);
     else if (vm.page === 'fuel') fuel.draw(cv, t, page);
 

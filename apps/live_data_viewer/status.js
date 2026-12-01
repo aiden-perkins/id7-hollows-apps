@@ -270,4 +270,14 @@ function draw(cv, t, vm, display) {
     }
     combustionPanel(cv, t, vm, pad + left + middle + 2 * gap, y, room - left - middle, h);
 }
-module.exports = { draw, ids, gaugeIds, trendsDue, clearTrends };
+// Alternate compositions use the same history refresh clock and display-layer lifetime.
+function layoutTrends(key, model, now, display, build) {
+    if (!trendsDue(now) && trendCache.layoutKey === key && trendCache.model === model) return trendCache;
+    const next = build();
+    clearTrends(display);
+    trendCache = Object.assign(next, { layoutKey: key, model, at: now });
+    return trendCache;
+}
+
+module.exports = { draw, ids, gaugeIds, trendsDue, clearTrends, layoutTrends, temperatures, pressures,
+    reading, sparkline, combustionPanel, cylinderRows, knockIds, demoCorrection, liveFlag };

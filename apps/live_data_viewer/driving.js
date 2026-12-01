@@ -177,3 +177,5 @@ module.exports = function driving(cv, t, vm) {
     cv.line(divider, footerMiddle - 24, divider, footerMiddle + 24, 1, t.track);
     exhaustControls(cv, t, vm, barBox, footerMiddle);
 };
+
+Object.assign(module.exports, { BARS, M850I_GEAR_RATIOS, FOOTER_READOUTS, barReading, footerValue, readout, exhaustControls });
