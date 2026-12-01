@@ -2,7 +2,10 @@
 
 ## current problems/things to change
 
-*   RAM channels don't work in bm3 tab
+- max timing correct still doesnt work
+- xdrive still doesnt work
+- accel pedal still doesnt work great - match upstream
+- fix the exhaust icons
 
 ## tabs
 
@@ -10,33 +13,33 @@
 
 #### data
 
-| Data                                 | units                     | min | max             | graphic                           | notes                                          |
-| ------------------------------------ | ------------------------- | --- | --------------- | --------------------------------- | ---------------------------------------------- |
-| RPM                                  | #                         | 0   | 7000            | bar graph                         | done                                           |
-| Torque                               | lb/ft                     | 0   | 1000            | bar graph                         | done                                           |
-| Boost                                | psi                       | 0   | 32              | bar graph                         | done                                           |
-| Power                                | hp                        | 0   | 1000            | bar graph                         | done                                           |
-| Exhaust Valve Controller             | open/closed               | N/A | N/A             | graphic/buttons                   | done                                           |
-| Coolant Temperature                  | F                         | N/A | N/A             | # + units (#u)                    | changes color based on readiness               |
-| Oil Temperature                      | F                         | N/A | N/A             | #u                                | changes color based on readiness               |
-| Transmission Temperature             | F                         | N/A | N/A             | #u                                | changes color based on readiness               |
-| Fuel Tank                            | Gal/%                     | N/A | N/A             | #u                                | done                                           |
-| Battery                              | V                         | N/A | N/A             | #u                                | done                                           |
-| G-Force Meter                        | G                         | 0   | 1.5             | circular with dot                 | done                                           |
-| Tire Temperature                     | F                         | N/A | N/A             | next to each wheel #u             | changes color based on readiness               |
-| Tire Speed                           | raw / mph                 | N/A | N/A             | next to each wheel #u             | needs to be confirmed                          |
-| Tire Pressure                        | psi                       | N/A | N/A             | next to each wheel #u             | done                                           |
-| Front Wheel Steering Angle           | degrees                   | N/A | N/A             | wheel moves #u                    | done                                           |
-| Rear Wheel Steering Angle            | degrees                   | N/A | N/A             | wheel moves #u                    | too slow                                       |
-| Front Sway Bar Torque                | nm                        | -?  | ?               | bar on front axle #u              | need to check                                  |
-| Rear Sway Bar Torque                 | nm                        | -?  | ?               | bar on rear axle #u               | need to check                                  |
-| Transfer Case Power Distribution     | % / estimated hp          | 0%  | 100%            | vertical bar and axle HP readouts | need to check                                  |
-| Rear Differential Power Distribution | hp/lb-ft/%                | ?   | ?               | bar on rear axle #u               | need to check                                  |
-| Front Automatic Differential Brake   | ?                         | ?   | ?               | bar on front axle #u              | needs datasource                               |
-| Accelerator Pedal                    | %                         | 0   | 100             | bar graph                         | jumps around all over the place - not accurate |
-| Brake Pedal                          | raw / bar                 | 0   | 62 raw / 84 bar | bar graph                         | testing new data source                        |
-| Kickdown                             | on/off                    | N/A | N/A             | unsure                            | too slow                                       |
-| Parking Brake                        | on/releasing/engaging/off | N/A | N/A             | unsure                            | done                                           |
+| Data                                 | units                     | min | max             | need to be fast?                   | graphic                           | notes                                          |
+| ------------------------------------ | ------------------------- | --- | --------------- | ---------------------------------- | --------------------------------- | ---------------------------------------------- |
+| RPM                                  | #                         | 0   | 7000            | instant/as fast as possible (AFAP) | bar graph                         | done                                           |
+| Torque                               | lb/ft                     | 0   | 1000            | instant/AFAP                       | bar graph                         | done                                           |
+| Boost                                | psi                       | 0   | 32              | instant/AFAP                       | bar graph                         | done                                           |
+| Power                                | hp                        | 0   | 1000            | instant/AFAP                       | bar graph                         | done                                           |
+| Exhaust Valve Controller             | open/closed               | N/A | N/A             | N/A                                | graphic/buttons                   | done                                           |
+| Coolant Temperature                  | F                         | N/A | N/A             | 1s                                 | # + units (#u)                    | changes color based on readiness               |
+| Oil Temperature                      | F                         | N/A | N/A             | 1s                                 | #u                                | changes color based on readiness               |
+| Transmission Temperature             | F                         | N/A | N/A             | 1s                                 | #u                                | changes color based on readiness               |
+| Fuel Tank                            | Gal/%                     | N/A | N/A             | 5s                                 | #u                                | done                                           |
+| Battery                              | V                         | N/A | N/A             | 5s                                 | #u                                | done                                           |
+| G-Force Meter                        | G                         | 0   | 1.5             | instant/AFAP                       | circular with dot                 | done                                           |
+| Tire Temperature                     | F                         | N/A | N/A             | 5s                                 | next to each wheel #u             | changes color based on readiness               |
+| Tire Speed                           | raw / mph                 | N/A | N/A             | instant/AFAP                       | next to each wheel #u             | needs to be confirmed                          |
+| Tire Pressure                        | psi                       | N/A | N/A             | 5s                                 | next to each wheel #u             | done                                           |
+| Front Wheel Steering Angle           | degrees                   | N/A | N/A             | instant/AFAP                       | wheel moves #u                    | done                                           |
+| Rear Wheel Steering Angle            | degrees                   | N/A | N/A             | instant/AFAP                       | wheel moves #u                    | too slow                                       |
+| Front Sway Bar Torque                | nm                        | -?  | ?               | instant/AFAP                       | bar on front axle #u              | need to check                                  |
+| Rear Sway Bar Torque                 | nm                        | -?  | ?               | instant/AFAP                       | bar on rear axle #u               | need to check                                  |
+| Transfer Case Power Distribution     | % / estimated hp          | 0%  | 100%            | instant/AFAP                       | vertical bar and axle HP readouts | need to check                                  |
+| Rear Differential Power Distribution | hp/lb-ft/%                | ?   | ?               | instant/AFAP                       | bar on rear axle #u               | need to check                                  |
+| Front Automatic Differential Brake   | ?                         | ?   | ?               | instant/AFAP                       | bar on front axle #u              | needs datasource                               |
+| Accelerator Pedal                    | %                         | 0   | 100             | instant/AFAP                       | bar graph                         | jumps around all over the place - not accurate |
+| Brake Pedal                          | raw / bar                 | 0   | 62 raw / 84 bar | instant/AFAP                       | bar graph                         | testing new data source                        |
+| Kickdown                             | on/off                    | N/A | N/A             | instant/AFAP                       | unsure                            | too slow                                       |
+| Parking Brake                        | on/releasing/engaging/off | N/A | N/A             | instant/AFAP                       | unsure                            | done                                           |
 
 #### temperature readiness
 
@@ -63,23 +66,23 @@ To change these display defaults, edit the two temperature columns and rebuild L
 
 #### data
 
-| Data                          | Units   | Source     | notes                                                                                                 | upstream? |
-| ----------------------------- | ------- | ---------- | ----------------------------------------------------------------------------------------------------- | --------- |
-| Oil Temperature               | °F      |            | done                                                                                                  | yes       |
-| Coolant Temperature           | °F      |            | done                                                                                                  | yes       |
-| Transmission Temperature      | °F      |            | done                                                                                                  | yes       |
-| Rear Differential Temperature | °F      |            | confirm it is correct/doesn't disconnect                                                              | no        |
-| Charge Air Temperature        | °F      |            | done                                                                                                  | yes       |
-| Internal Air Temperature      | °F      |            | confirm it is correct/doesn't disconnect                                                              | not both  |
-| HPFP Target Pressure          | PSI     |            | confirm it is correct/doesn't disconnect                                                              | yes       |
-| HPFP Actual Pressure          | PSI     |            | confirm it is correct/doesn't disconnect                                                              | yes       |
-| Boost Target Pressure         | PSI     |            | confirm it is correct/fast                                                                            | yes       |
-| Boost Actual Pressure         | PSI     |            | confirm it is correct/fast                                                                            | yes       |
-| Oil Pressure                  | PSI     |            | done                                                                                                  | yes       |
-| Misfires                      | #       |            | done                                                                                                  | yes       |
-| Knocks Detected               | #       |            | done                                                                                                  | yes       |
-| Max Timing Correction         | Degrees |            | bm3 RAM channels currently broken                                                                     | no        |
-| Outside Temperature           | °F      |            | confirm it is correct/doesn't disconnect                                                              | yes       |
+| Data                          | Units   | need to be fast? | notes                                    | upstream? |
+| ----------------------------- | ------- | ---------------- | ---------------------------------------- | --------- |
+| Oil Temperature               | °F      | 1s               | done                                     | yes       |
+| Coolant Temperature           | °F      | 1s               | done                                     | yes       |
+| Transmission Temperature      | °F      | 1s               | done                                     | yes       |
+| Rear Differential Temperature | °F      | 1s               | confirm it is correct/doesn't disconnect | no        |
+| Charge Air Temperature        | °F      | 1s               | done                                     | yes       |
+| Internal Air Temperature      | °F      | 1s               | confirm it is correct/doesn't disconnect | not both  |
+| HPFP Target Pressure          | PSI     | instant/AFAP     | confirm it is correct/doesn't disconnect | yes       |
+| HPFP Actual Pressure          | PSI     | instant/AFAP     | confirm it is correct/doesn't disconnect | yes       |
+| Boost Target Pressure         | PSI     | instant/AFAP     | confirm it is correct/fast               | yes       |
+| Boost Actual Pressure         | PSI     | instant/AFAP     | confirm it is correct/fast               | yes       |
+| Oil Pressure                  | PSI     | instant/AFAP     | done                                     | yes       |
+| Misfires                      | #       | same as bm3      | done                                     | yes       |
+| Knocks Detected               | #       | same as bm3      | done                                     | yes       |
+| Max Timing Correction         | Degrees | same as bm3      | bm3 RAM channels currently broken        | no        |
+| Outside Temperature           | °F      | 1s               | confirm it is correct/doesn't disconnect | yes       |
 
 #### ideas
 

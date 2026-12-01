@@ -23,8 +23,9 @@ replaceOnce("const listApps = () => fs.readdirSync(path.join(ROOT, 'apps')).filt
     'const appSource = (id) => HOLLOW_APPS.find((app) => app.id === id).source;');
 replaceOnce("path.join(ROOT, 'apps', id, 'app.json')", "path.join(appSource(id), 'app.json')");
 replaceOnce("path.join(ROOT, 'apps', ic[1], 'icon.png')", "path.join(appSource(ic[1]), 'icon.png')");
-replaceOnce("spawn('python3', [path.join(ROOT, 'kit', 'tools', 'build.py'), id], { cwd: ROOT })",
-    'spawn(' + literal(config.python) + ', ' + literal(config.buildArgs) + '.concat(id), { cwd: ROOT })');
+// Upstream selects Python using a literal, a constant, or an inline platform check.
+const buildCall = /\bspawn\((?:'python3'|PYTHON|process\.platform === 'win32' \? 'python' : 'python3'), \[path\.join\(ROOT, 'kit', 'tools', 'build\.py'\), id\]/;
+replaceOnce(buildCall, 'spawn(' + literal(config.python) + ', ' + literal(config.buildArgs) + '.concat(id)');
 // Local apps may import files from these sibling apps during packaging.
 const dependencies = ['live_data_viewer', 'trip_data'].map((id) => path.join(config.root, 'apps', id));
 const watches = [path.join(config.upstream, 'kit', 'runtime'),
@@ -32,10 +33,13 @@ const watches = [path.join(config.upstream, 'kit', 'runtime'),
     path.join(config.root, 'cmd', 'mgu', 'tools')].concat(dependencies).filter((dir) => fs.existsSync(dir));
 replaceOnce("[path.join(ROOT, 'apps', appId), path.join(ROOT, 'kit', 'runtime')].map((d) => {",
     'Array.from(new Set([appSource(appId)].concat(' + literal(watches) + '))).map((d) => {');
-// Node's Windows IPC transport requires a named pipe rather than a Unix socket.
 if (process.platform === 'win32') {
-    replaceOnce("const SOCK = path.join(os.tmpdir(), 'mgu-emu-' + process.pid + '.sock');",
-        'const SOCK = ' + literal('\\\\.\\pipe\\mgu-emu-') + ' + process.pid;');
+    // Older emulators need the named pipe supplied by the adapter.
+    const pipe = String.raw`'\\\\.\\pipe\\mgu-emu-' + process.pid`;
+    if (!source.includes("const SOCK = process.platform === 'win32' ? " + pipe)) {
+        replaceOnce("const SOCK = path.join(os.tmpdir(), 'mgu-emu-' + process.pid + '.sock');",
+            'const SOCK = ' + pipe + ';');
+    }
     replaceOnce("{ cwd: data, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }",
         "{ cwd: data, env, execArgv: process.execArgv.concat(['--require', " +
         literal(path.join(__dirname, 'emu_windows.cjs')) + "]), stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }");

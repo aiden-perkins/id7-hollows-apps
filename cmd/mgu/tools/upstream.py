@@ -142,7 +142,8 @@ def build(args):
                     else:
                         target[member] = ''.join(dict.fromkeys(target.get(member, '') + access))
             (app / 'app.json').write_text(json.dumps(spec, indent=2) + '\n', encoding='utf-8')
-        if local and args.app == 'live_data_viewer':
+        # A Store-assigned alternate app ID retains the viewer's logging ID.
+        if local and spec.get('loggingId') == 'OA9E':
             shutil.copy2(args.upstream / 'apps' / 'car_vitals' / 'demo.js', app / 'vitals_demo.js')
             write_temperature_readiness(app)
         if local and args.app == 'sol':
@@ -156,7 +157,13 @@ def build(args):
         module.APPS = str(apps)
         original_fetch = module.fetch_assets
 
-        def fetch_assets(directory, assets):
+        def stage_assets(directory, assets):
+            # Upstream has written the package manifest here, before building either archive.
+            if spec.get('mguInternet') is True:
+                manifest = Path(module.DIST) / args.app / 'source' / 'package.json'
+                package = json.loads(manifest.read_text(encoding='utf-8'))
+                package['mguInternet'] = True
+                manifest.write_text(json.dumps(package, indent=2) + '\n', encoding='utf-8')
             original_fetch(directory, assets)
             cache = args.root / 'apps' / args.app
             for asset in assets:
@@ -172,7 +179,7 @@ def build(args):
                 subprocess.run([args.node, str(args.upstream / 'kit' / 'tools' / 'make_icon.js'),
                                 icon_spec.get('iconGlyph', icon_spec['title'][:2]), output], check=True)
 
-        module.fetch_assets = fetch_assets
+        module.fetch_assets = stage_assets
         module.make_icon = make_icon
         module.build(args.app)
 

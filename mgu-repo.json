@@ -3,7 +3,7 @@
   "apps": {
     "path": "apps/*",
     "manifest": "app.json",
-    "exclude": ["sol"],
+    "exclude": ["sol", "live_data_viewer"],
     "mguHmi": ["ID7"],
     "requires": {
       "idrive7-renderd": "2.1.6",
@@ -17,6 +17,24 @@
     }
   },
   "components": [
+    {
+      "id": "live_data_viewer",
+      "kind": "app",
+      "path": "apps/live_data_viewer",
+      "manifest": "app.json",
+      "mguHmi": ["ID7"],
+      "requires": {
+        "idrive7-renderd": "2.1.6",
+        "mgu-inputgate": "1.0.0",
+        "mgu-uplink": "0.7.20"
+      },
+      "build": {
+        "python": "cmd/mgu/tools/store_build.py",
+        "args": ["{id}"],
+        "sdk": "bmw-extracted/oap-sdk",
+        "network": true
+      }
+    },
     {
       "id": "sol",
       "kind": "app",

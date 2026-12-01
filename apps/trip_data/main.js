@@ -27,7 +27,8 @@ function background(ctx) {
             model.projection = new V.Projection();
         } else if (event && event.type === 'sample' && model.projection) {
             try {
-                model.projection.add(graphGap ? Object.assign({}, event.row, { gapBefore: true }) : event.row);
+                // A missed disk write can mark this row for replay while the live graph saw every sample.
+                model.projection.add(event.row, graphGap);
                 graphGap = false;
             } catch (error) {
                 if (!graphGap) ctx.log.warn(error);
@@ -171,7 +172,8 @@ mgu.run({
                 markHistoryDirty();
                 if (DATA_PAGES.includes(state.page) && !state.saved && !state.modal)
                     openSaved(event.trip, null, event.projection, state.page);
-                tell(recorder.pending.has(event.trip.id) ? 'Trip ended. Save pending.' : 'Trip saved');
+                tell(recorder.pending.has(event.trip.id) ? recorder.notice() :
+                    event.trip.samplesOmitted ? 'Trip totals saved with gaps in the recorded samples.' : 'Trip saved');
             } else if (event.type === 'stored') {
                 markHistoryDirty();
             }

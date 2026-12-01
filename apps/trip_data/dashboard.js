@@ -1,7 +1,7 @@
 'use strict';
 const G = require('./kit/gauges');
 const { FULL } = require('./kit/display');
-const { validRpm } = require('./calculations');
+const { validRpm, SAMPLE_MS } = require('./calculations');
 const V = require('./view');
 
 const W = 1600, H = 520, RIGHT = 1576;
@@ -79,7 +79,7 @@ function chart(cv, t, vm, box, metric, axis, controls) {
     panel(cv, t, box.x, box.y, box.w, box.h);
     const xkey = config.axis === 'distance' ? 'distance' : 'elapsedMs', key = config.metric;
     const points = V.windowPoints(vm.projection, config);
-    const valid = points.filter((p) => numeric(p[key]) && numeric(p[xkey]) && !p.gaps[key] && !(xkey === 'distance' && p.gaps.distance));
+    const valid = points.filter((p) => numeric(p[key]) && numeric(p[xkey]));
     const left = box.x + 86, top = box.y + (box.compact ? 39 : 36);
     const width = box.w - (box.compact ? 106 : 112), height = box.h - (box.compact ? 84 : 81);
     const caption = box.compact && key === 'mpg' ? 'US MPG / 60 s' :
@@ -100,21 +100,29 @@ function chart(cv, t, vm, box, metric, axis, controls) {
                 key === 'mpg' ? fuelMessage : 'Speed calibration is unavailable';
         label(cv, why, left + width / 2, top + height / 2, width - 30, box.compact ? 19 : 25, t.dim, { align: 'center' });
     } else {
-        let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
-        valid.forEach((p) => { xmin = Math.min(xmin, p[xkey]); xmax = Math.max(xmax, p[xkey]); ymin = Math.min(ymin, p[key]); ymax = Math.max(ymax, p[key]); });
+        // All metrics use the trip's full extent, including periods without readings.
+        const xmin = 0, stats = vm.trip.stats;
+        const end = xkey === 'distance' ? stats.distanceMiles :
+            Math.max(vm.trip.timelineMs || 0, stats.durationMs + (vm.trip.missingWallMs || 0));
+        let xmax = Math.max(points[points.length - 1][xkey], numeric(end) ? end : 0);
+        let ymin = Infinity, ymax = -Infinity;
+        valid.forEach((p) => { ymin = Math.min(ymin, p[key]); ymax = Math.max(ymax, p[key]); });
         if (xmin === xmax) xmax = xmin + (xkey === 'distance' ? 1 : 60000);
         if (ymin === ymax) { ymin -= 0.5; ymax += 0.5; }
         const xy = (p, value) => [left + (p[xkey] - xmin) / (xmax - xmin) * width, top + height - (value - ymin) / (ymax - ymin) * height];
-        let previous = null, smooth = null;
+        const sampleMs = vm.trip.policy.sampleMs > 0 ? vm.trip.policy.sampleMs : SAMPLE_MS;
+        let previous = null;
         points.forEach((p) => {
-            if (!numeric(p[key]) || !numeric(p[xkey]) || p.gaps[key] || xkey === 'distance' && p.gaps.distance) { previous = null; smooth = null; return; }
-            if (previous && p.segment !== previous.segment) { previous = null; smooth = null; }
-            if (xkey === 'distance' && p.breaks && (p.breaks.distance || p.breaks[key])) { previous = null; smooth = null; }
-            smooth = vm.smoothing && smooth !== null ? (smooth + p[key]) / 2 : p[key];
-            const pos = xy(p, smooth);
-            if (previous) cv.line(previous.x, previous.y, pos[0], pos[1], 2.5, key === 'mpg' ? green : blue);
+            if (!numeric(p[key]) || !numeric(p[xkey])) { previous = null; return; }
+            const joined = previous && previous.point.runs[key] === p.runs[key] &&
+                (xkey !== 'distance' || previous.point.runs.distance === p.runs.distance);
+            // Half-weight at one recorded sample interval. Points minutes apart should keep their own values.
+            const weight = joined && vm.smoothing ? Math.pow(0.5, (p.elapsedMs - previous.point.elapsedMs) / sampleMs) : 0;
+            const value = weight ? weight * previous.value + (1 - weight) * p[key] : p[key];
+            const pos = xy(p, value);
+            if (joined) cv.line(previous.x, previous.y, pos[0], pos[1], 2.5, key === 'mpg' ? green : blue);
             else cv.circle(pos[0], pos[1], 2.2, blue);
-            previous = { x: pos[0], y: pos[1], segment: p.segment };
+            previous = { x: pos[0], y: pos[1], point: p, value };
         });
         [0, 0.5, 1].forEach((fraction) => {
             const value = ymax - (ymax - ymin) * fraction;
@@ -129,7 +137,7 @@ function chart(cv, t, vm, box, metric, axis, controls) {
                 const pos = xy(p, numeric(p[key]) ? p[key] : ymin);
                 if (pos[0] >= left && pos[0] <= left + width) {
                     cv.line(pos[0], top, pos[0], top + height, 1.5, red);
-                    if (numeric(p[key]) && !p.gaps[key]) cv.circle(pos[0], pos[1], 4, t.text);
+                    if (numeric(p[key])) cv.circle(pos[0], pos[1], 4, t.text);
                 }
             }
         }

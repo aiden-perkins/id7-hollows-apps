@@ -8,7 +8,9 @@ const V = require('./view');
 const Demo = require('./demo');
 const { StatusTiming } = require('./bm3_feed');
 const Status = require('./status');
+const { SensorClient } = require('./sensor-client');
 
+const NANO_AP_ADDRESS = '192.168.4.1';
 const statusIds = ['driveMode'].concat(Status.ids);
 const drivingIds = D.definitions.filter((d) => d.page === 'driving' || d.pages && d.pages.includes('driving'))
     .map((d) => d.id);
@@ -39,6 +41,8 @@ mgu.run({
         // The emulator stub receives this flag even when it launches with the app open.
         const emulator = process.env.MGU_EMU_CLOSED !== undefined;
         const canDemo = emulator || ctx.preview;
+        const ethanol = new SensorClient();
+        ethanol.on('update', redraw);
         const demoDriveMode = () => ctx.settings.get('demoDriveMode') || 'SPORT EXPERT';
         let demo = canDemo && ctx.settings.get('demo') === 'on' ? new Demo(model.settings, demoDriveMode()) : null;
         const services = new Services(ctx, model);
@@ -59,6 +63,8 @@ mgu.run({
             const engine = model.settings.bm3Engine;
             if (next === collection && engine === collectionEngine) return;
             collection = next; collectionEngine = engine; collectionGeneration++;
+            const readEthanol = next === 'driving' && !canDemo;
+            if (ethanol.running !== readEthanol) ethanol.configure(NANO_AP_ADDRESS, readEthanol);
             services.activate(next === 'driving' ? drivingIds : [], false, next, demo ? [] : statusIds);
 
             // Keep the same timing session across tabs so its cylinder peaks include the drive.
@@ -135,6 +141,7 @@ mgu.run({
         const close = async () => {
             if (closed) return;
             closed = true;
+            ethanol.stop();
             if (loop) loop.stop();
             clearInterval(demoTimer); clearInterval(pedalTimer);
             Status.clearTrends(ctx.display);
@@ -160,7 +167,8 @@ mgu.run({
             displayed.clear();
             try {
                 await ui.image('MAIN_GFX', V.draw(ctx, Object.assign({}, state, { model: demo || model, demo: !!demo,
-                    displayed, timing, setExhaust, notice: state.noticeUntil > now ? state.notice : '' })));
+                    displayed, timing, setExhaust, ethanolPct: ethanol.running ? ethanol.snapshot().ethanol_pct : null,
+                    notice: state.noticeUntil > now ? state.notice : '' })));
             } finally {
                 // The kit ignores kick() while a frame is being presented.
                 if (dirty) setImmediate(() => { if (dirty) kick(); });

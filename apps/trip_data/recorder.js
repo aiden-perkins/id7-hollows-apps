@@ -1,7 +1,7 @@
 'use strict';
 const C = require('./calculations');
 const { mono } = require('./sources');
-const { bulkDeletable, ended, CHUNK_LIMIT } = require('./storage');
+const { bulkDeletable, ended, CHUNK_LIMIT, storageFull } = require('./storage');
 
 const CHECKPOINT_MS = 5000;
 const MAX_BUFFERED_ROWS = 600, MAX_BUFFERED_BYTES = 4 * CHUNK_LIMIT, MAX_PENDING_BYTES = 8 * CHUNK_LIMIT;
@@ -21,6 +21,7 @@ function trimBuffer(session, maxRows, maxBytes) {
     session.bufferBytes = bytes;
     session.summary.samplesOmitted = (session.summary.samplesOmitted || 0) + count;
     if (session.buffer.length) session.buffer[0].row.gapBefore = true;
+    else session.gapBefore = true;
     return dropped;
 }
 
@@ -168,7 +169,7 @@ class Recorder {
         if (this.settings.automatic) summary.engineSessionPolicy = Object.assign({}, ENGINE_SESSION);
         const session = {
             summary, startedMono: now, lastFlush: now, previous: null, buffer: [], bufferBytes: 0,
-            segment: 0, gapBefore: false, initialized: false, saveError: '', sampleError: '',
+            segment: 0, gapBefore: false, initialized: false, sampleStorageFull: false, saveError: '', sampleError: '',
             sawReady: this.driveState === 'ready', sawEngineRunning: reason === 'engine running',
         };
         this.session = session;
@@ -227,6 +228,29 @@ class Recorder {
         }
         if (flush && (session.buffer.length >= 64 && !session.saveError || now - session.lastFlush >= CHECKPOINT_MS)) this.checkpoint(session);
     }
+    flushSamples(session) {
+        const s = session.summary;
+        while (session.buffer.length) {
+            const batch = [];
+            let bytes = 0;
+            for (const sample of session.buffer) {
+                if (batch.length === 64 || bytes + sample.size > CHUNK_LIMIT) break;
+                batch.push(sample.row);
+                bytes += sample.size;
+            }
+            const sequence = s.sequence + 1;
+            if (this.storage.chunk(s.id, sequence, batch) === false) {
+                if (!session.sampleStorageFull) this.log.warn('Trip sample storage full. Saving totals for ' + s.id);
+                session.sampleStorageFull = true;
+                trimBuffer(session, 0, 0);
+                break;
+            }
+            session.sampleStorageFull = false;
+            s.sequence = sequence;
+            session.buffer.splice(0, batch.length);
+            session.bufferBytes -= bytes;
+        }
+    }
     checkpoint(session) {
         const s = session.summary;
         session.lastFlush = mono();
@@ -243,26 +267,20 @@ class Recorder {
                     return true;
                 }
             }
-            while (session.buffer.length) {
-                const batch = [];
-                let bytes = 0;
-                for (const sample of session.buffer) {
-                    if (batch.length === 64 || bytes + sample.size > CHUNK_LIMIT) break;
-                    batch.push(sample.row);
-                    bytes += sample.size;
-                }
-                const sequence = s.sequence + 1;
-                this.storage.chunk(s.id, sequence, batch);
-                s.sequence = sequence;
-                session.buffer.splice(0, batch.length);
-                session.bufferBytes -= bytes;
+            try { this.flushSamples(session); }
+            catch (error) {
+                // Keep the trip in History across shutdown even if a detail write needs retrying.
+                // Only the on-disk snapshot counts buffered rows as missing until they are saved.
+                this.storage.save(Object.assign({}, s, { samplesOmitted: (s.samplesOmitted || 0) + session.buffer.length }));
+                throw error;
             }
             this.storage.save(s);
             session.saveError = '';
             return true;
         } catch (error) {
-            if (session.saveError !== error.message) this.log.warn(error);
-            session.saveError = error.message;
+            const reason = storageFull(error) ? 'storage full' : error.code || error.message;
+            if (session.saveError !== reason) this.log.warn(error);
+            session.saveError = reason;
             return false;
         }
     }
@@ -278,6 +296,7 @@ class Recorder {
         s.endedAt = s.lastWallAt || s.startedAt;
         s.finishReason = reason;
         s.stats.economyWindow = [];
+        session.previous = null;
         this.session = null;
         this.engineCandidate = null;
         if (reason === 'manual' && this.settings.automatic) this.automaticHold = true;
@@ -298,9 +317,11 @@ class Recorder {
         return s;
     }
     notice() {
-        if (this.session && this.session.saveError) return 'Save delayed. Recording in memory.';
+        const waiting = this.session && this.session.saveError ? this.session : this.pending.values().next().value;
+        if (waiting) return 'Trip save pending (' + waiting.saveError + '). Retrying.';
+        if (this.session && this.session.sampleStorageFull) return 'Sample storage full. Saving trip totals.';
         if (this.session && this.session.sampleError) return 'Some samples unavailable. Still recording.';
-        return this.pending.size ? 'Trip save pending. Retrying.' : '';
+        return '';
     }
 
     history() {

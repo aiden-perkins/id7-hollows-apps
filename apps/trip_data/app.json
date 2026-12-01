@@ -2,11 +2,12 @@
   "id": "trip_data",
   "title": "Trip Data",
   "description": "Vehicle trip recording with a driving dashboard and trip history",
-  "version": "1.9.0",
+  "version": "1.9.2",
   "vendor": "custom",
   "loggingId": "OA9F",
   "iconGlyph": "TRIP",
   "autostart": true,
+  "maxDiskUsage": 134217728,
   "signals": {
     "de.bmw.infotainment.navigation.positioning.Positioning": {
       "_instances": "Main_Instance",

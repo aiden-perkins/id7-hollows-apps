@@ -2,12 +2,18 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const C = require('./calculations');
 
 const validId = (id) => typeof id === 'string' && /^trip-[a-z0-9]+-[a-f0-9]{12}$/.test(id);
 const bulkDeletable = (s) => !s.demo && s.status !== 'recording' && s.favorite !== true;
 const deletedDirectory = /^\.deleted-trip-[a-z0-9]+-[a-f0-9]{12}-[a-f0-9]{12}$/;
+const sampleFile = /^samples-[0-9]{9}\.jsonl(?:\.gz)?$/;
 const CHUNK_LIMIT = 1024 * 1024;
+const SUMMARY_RESERVE_BYTES = 2 * 1024 * 1024;
+// Some Node/libuv versions expose Linux EDQUOT (-122) as an unknown system error.
+const storageFull = (error) => error.code === 'ENOSPC' || error.code === 'EDQUOT' ||
+    error.errno === -122 || error.code === 'Unknown system error -122';
 const STALE_FINISH = 'recording interrupted';
 function token() { return crypto.randomBytes(6).toString('hex'); }
 function atomic(file, content) {
@@ -27,6 +33,24 @@ function atomic(file, content) {
 const writeJson = (file, value) => atomic(file, JSON.stringify(value, null, 2) + '\n');
 const chunkSequence = (name) => Number(name.slice(8, 17));
 
+function gunzipChunk(data) {
+    // The head unit's Node 8 needs a streaming limit on decompressed output.
+    return new Promise((resolve, reject) => {
+        const unzip = zlib.createGunzip(), parts = [];
+        let bytes = 0;
+        unzip.on('error', reject);
+        unzip.on('data', (part) => {
+            bytes += part.length;
+            if (bytes > CHUNK_LIMIT) {
+                unzip.destroy();
+                reject(new Error('Expanded sample batch exceeds 1 MiB'));
+            } else parts.push(part);
+        });
+        unzip.on('end', () => resolve(Buffer.concat(parts).toString('utf8')));
+        unzip.end(data);
+    });
+}
+
 function ended(summary) {
     if (summary.status === 'finished') return summary;
     return Object.assign({}, summary, {
@@ -41,6 +65,8 @@ class Storage {
     constructor(dir) {
         this.dir = dir;
         this.trips = path.join(dir, 'trips');
+        this.reserveFile = path.join(dir, '.trip-summary-reserve');
+        this.canStoreSamples = null;
         this.errors = [];
         this.historyErrors = [];
         this.settingsBlocked = false;
@@ -53,12 +79,35 @@ class Storage {
         if (!fs.lstatSync(this.trips).isDirectory()) throw new Error('Trip storage is not a regular directory');
         return this.trips;
     }
+    hasSummaryReserve() {
+        try {
+            const info = fs.lstatSync(this.reserveFile);
+            if (!info.isFile() || info.size !== SUMMARY_RESERVE_BYTES) throw new Error('Unexpected trip summary reserve');
+            return true;
+        } catch (error) {
+            if (error.code === 'ENOENT') return false;
+            throw error;
+        }
+    }
+    writeMetadata(write) {
+        try { write(); }
+        catch (error) {
+            if (!storageFull(error) || !this.hasSummaryReserve()) throw error;
+            // Free real allocated blocks for this checkpoint and subsequent trips.
+            fs.unlinkSync(this.reserveFile);
+            this.canStoreSamples = false;
+            write();
+        }
+    }
     prepare(id) {
         if (!validId(id)) throw new Error('Invalid trip ID');
-        for (const dir of [this.trips, path.join(this.trips, id)]) {
-            try { fs.mkdirSync(dir); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-            if (!fs.lstatSync(dir).isDirectory()) throw new Error('Trip storage is not a regular directory');
-        }
+        this.canStoreSamples = null;
+        this.writeMetadata(() => {
+            for (const dir of [this.trips, path.join(this.trips, id)]) {
+                try { fs.mkdirSync(dir); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+                if (!fs.lstatSync(dir).isDirectory()) throw new Error('Trip storage is not a regular directory');
+            }
+        });
     }
     settings() {
         const defaults = { schemaVersion: 1, units: 'US', precision: 3, dateFormat: 'US12',
@@ -172,19 +221,37 @@ class Storage {
     }
     save(summary) {
         const updatedAt = Date.now();
-        writeJson(path.join(this.directory(summary.id), 'summary.json'), Object.assign({}, summary, { updatedAt }));
+        const file = path.join(this.directory(summary.id), 'summary.json');
+        const saved = Object.assign({}, summary, { updatedAt });
+        // The rolling MPG window is scratch space for the active calculation.
+        if (saved.stats.economyWindow) saved.stats = Object.assign({}, saved.stats, { economyWindow: [] });
+        this.writeMetadata(() => atomic(file, JSON.stringify(saved) + '\n'));
         summary.updatedAt = updatedAt;
     }
     chunk(id, sequence, rows) {
+        if (this.canStoreSamples === false) return false;
         const dir = this.directory(id), name = 'samples-' + String(sequence).padStart(9, '0') + '.jsonl';
         const file = path.join(dir, name);
-        if (fs.existsSync(file)) throw new Error('Sample chunk already exists; original preserved');
-        const content = rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
-        if (Buffer.byteLength(content) > CHUNK_LIMIT) throw new Error('Sample batch exceeds 1 MiB');
-        atomic(file, content);
+        if (fs.existsSync(file) || fs.existsSync(file + '.gz')) throw new Error('Sample chunk already exists; original preserved');
+        try {
+            if (this.canStoreSamples === null && !this.hasSummaryReserve()) {
+                atomic(this.reserveFile, Buffer.alloc(SUMMARY_RESERVE_BYTES));
+            }
+            const content = Buffer.from(rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+            if (content.length > CHUNK_LIMIT) throw new Error('Sample batch exceeds 1 MiB');
+            const packed = zlib.gzipSync(content, { level: 1 });
+            if (packed.length < content.length) atomic(file + '.gz', packed);
+            else atomic(file, content);
+            this.canStoreSamples = true;
+            return true;
+        } catch (error) {
+            if (!storageFull(error)) throw error;
+            this.canStoreSamples = false;
+            return false;
+        }
     }
     chunkNames(id) {
-        return fs.readdirSync(this.directory(id)).filter((n) => /^samples-[0-9]{9}\.jsonl$/.test(n)).sort();
+        return fs.readdirSync(this.directory(id)).filter((n) => sampleFile.test(n)).sort();
     }
     async samples(id, visit, names = this.chunkNames(id), cancelled = () => false) {
         const dir = this.directory(id);
@@ -193,6 +260,7 @@ class Storage {
             await new Promise((resolve) => setImmediate(resolve));
             if (cancelled()) break;
             const file = path.join(dir, name), next = chunkSequence(name);
+            if (last && next === sequence && !gap) continue;
             if (next > sequence + 1) {
                 skipped += next - sequence - 1;
                 gap = true;
@@ -202,7 +270,10 @@ class Storage {
             try {
                 const info = fs.lstatSync(file);
                 if (!info.isFile() || info.size > CHUNK_LIMIT) throw new Error('Unsupported sample chunk');
-                rows = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+                const data = fs.readFileSync(file);
+                const content = name.endsWith('.gz') ? await gunzipChunk(data) : data.toString('utf8');
+                if (cancelled()) break;
+                rows = content.split('\n').filter(Boolean).map((line) => JSON.parse(line));
                 if (!rows.length) throw new Error('Empty sample chunk');
                 let previous = last;
                 for (const row of rows) {
@@ -231,7 +302,8 @@ class Storage {
         if (protectFavorites && !bulkDeletable(summary)) throw new Error('Trip is protected from bulk deletion');
         const dir = this.directory(id), names = fs.readdirSync(dir);
         names.forEach((name) => {
-            if (!/^(summary\.json|samples-[0-9]{9}\.jsonl)(\.[a-f0-9]{12}\.tmp)?$/.test(name)) throw new Error('Unknown file in trip directory; nothing deleted');
+            const base = name.replace(/\.[a-f0-9]{12}\.tmp$/, '');
+            if (base !== 'summary.json' && !sampleFile.test(base)) throw new Error('Unknown file in trip directory; nothing deleted');
             const info = fs.lstatSync(path.join(dir, name));
             if (!info.isFile() || info.isSymbolicLink()) throw new Error('Unexpected trip entry; nothing deleted');
         });
@@ -244,6 +316,7 @@ class Storage {
         } catch (e) {
             this.warn('Trip removed from History. File cleanup incomplete: ' + e.message);
         }
+        this.canStoreSamples = null;
     }
     usage() {
         let bytes = 0; this.usageIncomplete = false;
@@ -261,4 +334,4 @@ class Storage {
         return bytes;
     }
 }
-module.exports = { Storage, validId, bulkDeletable, ended, STALE_FINISH, chunkSequence, CHUNK_LIMIT };
+module.exports = { Storage, validId, bulkDeletable, ended, STALE_FINISH, chunkSequence, CHUNK_LIMIT, storageFull };

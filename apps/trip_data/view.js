@@ -1,5 +1,5 @@
 'use strict';
-const { accept, create, rpmPeak, verticalSpeed } = require('./calculations');
+const { accept, create, rpmPeak, verticalSpeed, SAMPLE_MS } = require('./calculations');
 const { STALE_FINISH, chunkSequence } = require('./storage');
 const finite = (v) => Number.isFinite(v);
 function number(v, unit) { return finite(v) ? v.toFixed(3) + (unit ? ' ' + unit : '') : 'Unavailable'; }
@@ -15,6 +15,7 @@ function tripTitle(trip) {
 function tripStatus(trip, pending) {
     if (pending) return 'Save pending';
     if (trip.finishReason === STALE_FINISH || trip.finishReason === 'Closed after interruption') return 'Ended at last saved sample';
+    if (trip.samplesOmitted && trip.sequence === 0) return 'Trip totals only';
     if (trip.samplesOmitted || trip.missingWallMs || trip.gaps && trip.gaps.length) return 'Some samples missing';
     return '';
 }
@@ -87,69 +88,107 @@ function project(row) {
         distance: finite(row.distanceMiles) ? row.distanceMiles : null,
         speed: row.values.speed.state === 'live' && finite(row.values.speed.value) ? row.values.speed.value : null,
         altitude: row.values.gps.state === 'live' && finite(row.values.gps.altitudeFt) ? row.values.gps.altitudeFt : null,
-        mpg: finite(row.mpg) ? row.mpg : null, gaps: {} };
+        mpg: finite(row.mpg) ? row.mpg : null, runs: {} };
 }
+
+const GRAPH_METRICS = ['speed', 'altitude', 'mpg'];
+const MAX_BUCKETS = 256;
+// Each time bucket contributes its endpoints and at most two extrema per metric.
+const MAX_POINTS = MAX_BUCKETS * (2 + 2 * GRAPH_METRICS.length);
+
+function bucketPoints(bucket) {
+    const kept = new Set([bucket.first, bucket.last]);
+    for (const key of GRAPH_METRICS) {
+        if (bucket.min[key]) {
+            kept.add(bucket.min[key]);
+            kept.add(bucket.max[key]);
+        }
+    }
+    return Array.from(kept).sort((a, b) => a.elapsedMs - b.elapsedMs);
+}
+
+class GraphSeries {
+    constructor() {
+        this.completed = [];
+        this.bucketMs = 0;
+        this.bucket = null;
+        this.cached = null;
+    }
+    points() {
+        if (!this.bucket) return this.completed;
+        if (!this.cached) this.cached = this.completed.concat(bucketPoints(this.bucket));
+        return this.cached;
+    }
+    add(point) {
+        if (!this.bucketMs && this.completed.length < MAX_POINTS) {
+            this.completed.push(point);
+            return;
+        }
+        // Anchor buckets at trip start. Doubling merges whole adjacent buckets,
+        // so their endpoints and extrema suffice to rebuild at the new scale.
+        let width = this.bucketMs || SAMPLE_MS;
+        while (point.elapsedMs >= width * MAX_BUCKETS) width *= 2;
+        if (width !== this.bucketMs) {
+            const previous = this.points();
+            this.bucketMs = width;
+            this.completed = [];
+            this.bucket = null;
+            for (const p of previous) this.collect(p);
+        }
+        this.collect(point);
+    }
+    collect(point) {
+        const index = Math.floor(point.elapsedMs / this.bucketMs);
+        if (!this.bucket || this.bucket.index !== index) {
+            if (this.bucket) this.completed.push(...bucketPoints(this.bucket));
+            this.bucket = { index, first: point, min: {}, max: {} };
+        }
+        const bucket = this.bucket;
+        bucket.last = point;
+        for (const key of GRAPH_METRICS) {
+            if (point[key] === null) continue;
+            if (!bucket.min[key] || point[key] < bucket.min[key][key]) bucket.min[key] = point;
+            if (!bucket.max[key] || point[key] >= bucket.max[key][key]) bucket.max[key] = point;
+        }
+        this.cached = null;
+    }
+}
+
 class Projection {
     constructor() {
-        this.points = []; this.distancePoints = []; this.lastElapsed = -1; this.lastRow = null;
-        this.lastDistance = null; this.distanceGap = true; this.distanceMetricGaps = {};
+        this.byTime = new GraphSeries();
+        this.byDistance = new GraphSeries();
+        this.lastPoint = null; this.lastDistance = null;
         this.rpmMax = null; this.heightFixes = []; this.verticalFpm = null;
     }
-    add(row) {
-        if (row.elapsedMs <= this.lastElapsed) return;
-        this.lastElapsed = row.elapsedMs;
+    get points() { return this.byTime.points(); }
+    get distancePoints() { return this.byDistance.points(); }
+    add(row, gapBefore = row.gapBefore) {
+        const previous = this.lastPoint;
+        if (!finite(row.elapsedMs) || row.elapsedMs < 0 || previous && row.elapsedMs <= previous.elapsedMs) return;
         const point = project(row);
         const peak = rpmPeak(row.values.rpm);
         if (peak !== null) this.rpmMax = this.rpmMax === null ? peak : Math.max(this.rpmMax, peak);
-        const elapsed = this.lastRow && row.recordedMs - this.lastRow.recordedMs;
-        const continuous = this.lastRow && !row.gapBefore && this.lastRow.segment === row.segment && elapsed > 0 && elapsed <= 5000;
+        const elapsed = previous && row.recordedMs - previous.recordedMs;
+        const continuous = previous && !gapBefore && previous.segment === row.segment && elapsed > 0 && elapsed <= 5000;
         this.verticalFpm = verticalSpeed(this.heightFixes, row, continuous);
-        if (row.gapBefore || this.lastRow && (this.lastRow.segment !== row.segment || elapsed > 5000)) {
-            ['speed', 'altitude', 'mpg', 'distance'].forEach((key) => { point.gaps[key] = true; });
+        // Retained points from different runs must never be joined, even when
+        // compaction drops the intervening missing sample.
+        for (const key of GRAPH_METRICS) {
+            point.runs[key] = continuous && previous[key] !== null && point[key] !== null ?
+                previous.runs[key] : point.elapsedMs;
         }
-        this.lastRow = { segment: row.segment, recordedMs: row.recordedMs };
-        ['speed', 'altitude', 'mpg'].forEach((key) => {
-            if (point[key] === null || point.gaps[key]) this.distanceMetricGaps[key] = true;
-        });
         if (point.distance !== null) {
             const spans = row.distanceIntervals && row.distanceIntervals.length ? row.distanceIntervals : null;
-            const p = Object.assign({}, point, { gaps: Object.assign({}, point.gaps), breaks: Object.assign({}, this.distanceMetricGaps) });
-            p.gaps.distance = false;
-            p.breaks.distance = !this.lastDistance || this.lastDistance.segment !== row.segment ||
-                (spans ? this.lastDistance.endMs !== spans[0].startMs ||
-                    spans.some((span, i) => i && spans[i - 1].endMs !== span.startMs) : this.distanceGap);
-            this.distancePoints.push(p);
-            this.lastDistance = { segment: row.segment, endMs: spans ? spans[spans.length - 1].endMs : null };
-            this.distanceGap = false; this.distanceMetricGaps = {};
-            if (this.distancePoints.length > 2048) {
-                const next = [];
-                for (let i = 0; i < this.distancePoints.length; i += 2) {
-                    const a = this.distancePoints[i], b = this.distancePoints[i + 1];
-                    if (!b) { next.push(a); continue; }
-                    const combined = Object.assign({}, b, { breaks: Object.assign({}, b.breaks) });
-                    ['speed', 'altitude', 'mpg', 'distance'].forEach((key) => {
-                        if (a[key] === null || b[key] === null || a.gaps[key] || b.gaps[key] ||
-                            a.breaks[key] || b.breaks[key] || a.segment !== b.segment) combined.breaks[key] = true;
-                    });
-                    next.push(combined);
-                }
-                this.distancePoints = next;
-            }
-        } else this.distanceGap = true;
-        this.points.push(point);
-        if (this.points.length > 2048) {
-            const next = [];
-            for (let i = 0; i < this.points.length; i += 2) {
-                const a = this.points[i], b = this.points[i + 1];
-                if (!b) { next.push(a); continue; }
-                const p = Object.assign({}, b, { gaps: Object.assign({}, b.gaps) });
-                ['speed', 'altitude', 'mpg', 'distance'].forEach((key) => {
-                    if (a[key] === null || b[key] === null || a.gaps[key] || b.gaps[key] || a.segment !== b.segment) p.gaps[key] = true;
-                });
-                next.push(p);
-            }
-            this.points = next;
+            const joined = continuous && this.lastDistance && this.lastDistance.segment === row.segment &&
+                (spans ? this.lastDistance.endMs === spans[0].startMs &&
+                    spans.every((span, i) => !i || spans[i - 1].endMs === span.startMs) : previous.distance !== null);
+            point.runs.distance = joined ? this.lastDistance.run : point.elapsedMs;
+            this.lastDistance = { segment: row.segment, endMs: spans ? spans[spans.length - 1].endMs : null, run: point.runs.distance };
+            this.byDistance.add(point);
         }
+        this.byTime.add(point);
+        this.lastPoint = point;
     }
 }
 async function load(storage, trip, pending, cancelled) {
@@ -178,9 +217,12 @@ async function load(storage, trip, pending, cancelled) {
 }
 const unit = (metric) => metric === 'speed' ? 'mph' : metric === 'altitude' ? 'ft' : 'US MPG';
 function windowPoints(projection, config) {
-    const points = projection ? config.axis === 'distance' ? projection.distancePoints : projection.points : [];
-    const last = projection && projection.points[projection.points.length - 1];
-    const end = last ? last.elapsedMs : 0, start = config.zoomSeconds ? Math.max(0, end - config.zoomSeconds * 1000) : 0;
+    if (!projection) return [];
+    const points = config.axis === 'distance' ? projection.distancePoints : projection.points;
+    if (!config.zoomSeconds) return points.slice();
+    const timeline = config.axis === 'distance' ? projection.points : points;
+    const end = timeline.length ? timeline[timeline.length - 1].elapsedMs : 0;
+    const start = Math.max(0, end - config.zoomSeconds * 1000);
     return points.filter((p) => p.elapsedMs >= start);
 }
 

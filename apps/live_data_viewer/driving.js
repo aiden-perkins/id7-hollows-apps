@@ -1,11 +1,17 @@
 'use strict';
 const { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, temperatureColor, text, get, fmt } = require('./instruments');
 const { chassis, gMeter, pedalStatus, physical, liveRaw } = require('./dynamics');
+const Icons = require('./footer_icons');
 
 const LITRES_PER_US_GALLON = 3.785411784;
 // Display reference requested for this car; not an ECU-reported capacity.
 const FUEL_CAPACITY_G = 18;
 const M850I_GEAR_RATIOS = [5.500, 3.520, 2.200, 1.720, 1.317, 1.000, 0.823, 0.640];
+const EXHAUST_BUTTONS = [
+    { mode: 'open', key: 'exhaustOpen' },
+    { mode: 'closed', key: 'exhaustClosed' },
+    { mode: 'oem', key: 'exhaustOEM' },
+];
 // Fixed display references, not measured mechanical limits.
 const BARS = [
     { id: 'rpm', label: 'RPM', unit: 'rpm', shownUnit: '', max: RPM_MAX, places: 0 },
@@ -84,45 +90,35 @@ function bars(cv, t, vm, box) {
         if (rpm && current.live) shiftMarkers(cv, t, vm, x, width, yAt, value);
     });
 }
-function readout(cv, t, vm, id, label, unit, x, y, width, places) {
+function footerValue(cv, icon, shown, color, x, cy, width, maxSize = 36) {
+    const valueX = x + 44, available = width - 44, options = { font: 'num' };
+    const size = Math.min(maxSize, maxSize * (available - 2) / Math.max(1, cv.textWidth(shown, maxSize, options)));
+    icon(cv, x + 18, cy, color);
+    cv.text(shown, valueX, cy + size * 0.36, size, color, options);
+}
+function readout(cv, t, vm, id, icon, unit, x, cy, width, places) {
     const current = physical(vm, id, unit), shown = fmt(current.value, places) + ' ' + (unit === 'F' ? '°F' : unit);
     const color = unit === 'F' ? temperatureColor(t, id, current) : (current.live ? t.accent : t.dim);
-    const options = { align: 'center', font: 'num' }, cx = x + width / 2;
-    const size = Math.min(36, 36 * width / Math.max(1, cv.textWidth(shown, 36, options)));
-    text(cv, label, cx, y + 22, width, 17, t.dim, { align: 'center', font: 'bold' });
-    text(cv, shown, cx, y + 65, width, size, color, options);
+    footerValue(cv, icon, shown, color, x, cy, width);
 }
-function fuel(cv, t, vm, x, y, width) {
+function fuel(cv, t, vm, x, cy, width) {
     const current = physical(vm, 'tankTotal', 'L');
     const gallons = current.value === null ? null : current.value / LITRES_PER_US_GALLON;
     const percent = gallons === null ? null : Math.max(0, Math.min(100, gallons / FUEL_CAPACITY_G * 100));
-    const cx = x + width / 2, shown = fmt(gallons, 2) + ' G  ' + fmt(percent, 0) + '%';
-    const options = { align: 'center', font: 'num' };
-    const size = Math.min(32, 32 * width / Math.max(1, cv.textWidth(shown, 32, options)));
-    text(cv, 'FUEL', cx, y + 22, width, 17, t.dim, { align: 'center', font: 'bold' });
-    text(cv, shown, cx, y + 65, width, size, current.live ? t.accent : t.dim, options);
+    const shown = fmt(gallons, 2) + ' G  ' + fmt(percent, 0) + '%';
+    footerValue(cv, Icons.fuel, shown, current.live ? t.accent : t.dim, x, cy, width, 32);
 }
-function exhaust(cv, t, vm, x, y) {
-    const cx = x + 64;
-    text(cv, 'EXHAUST', cx, y + 22, 120, 16, t.dim, { align: 'center', font: 'bold' });
-    cv.roundRect(cx - 22, y + 32, 44, 18, 5, t.panelTop);
-    cv.strokeRoundRect(cx - 22, y + 32, 44, 18, 5, 1.5, t.tick);
-    cv.line(cx, y + 26, cx, y + 32, 5, t.tick);
-    ['Left', 'Right'].forEach((side, index) => {
-        const px = cx + (index ? 42 : -42), state = get(vm, 'exhaust' + side);
-        const value = state.state === 'live' && !state.retained ? state.value : null;
-        const color = value === 'OPEN' || value === 'CLOSED' ? t.accent : t.dim;
-        cv.polyline([[cx + (index ? 22 : -22), y + 41], [px, y + 41], [px, y + 52]], 5, t.tick);
-        if (value === 'CLOSED') cv.circle(px, y + 64, 9, color);
-        else cv.arc(px, y + 64, 6, 9, 0, 360, color);
-    });
-    [['open', 'Open'], ['closed', 'Closed'], ['oem', 'OEM']].forEach(([mode, label], index) => {
-        const bx = x + 144 + index * 168, by = y + 22, selected = vm.exhaustMode === mode;
-        cv.roundRect(bx, by, 160, 56, 7, selected ? t.accent2 + '28' : t.panelTop);
-        cv.strokeRoundRect(bx, by, 160, 56, 7, 1.5, selected ? t.accent2 : t.tick);
-        text(cv, label, bx + 80, by + 36, 148, 25, selected ? t.accent2 : t.text, { align: 'center', font: 'bold' });
-        cv.targets.push({ key: 'exhaust' + label, x: bx, y: by, w: 160, h: 56,
-            run: () => vm.setExhaust(mode) });
+function exhaustControls(cv, t, vm, x, cy) {
+    const w = 140, h = 56, gap = 14, by = cy - h / 2;
+    EXHAUST_BUTTONS.forEach(({ mode, key }, index) => {
+        const bx = x + index * (w + gap), cx = bx + w / 2;
+        const selected = vm.exhaustMode === mode;
+        const fill = selected ? '#ffffff' : t.panelTop, ink = selected ? '#11151a' : t.text;
+        cv.roundRect(bx, by, w, h, 7, fill);
+        cv.strokeRoundRect(bx, by, w, h, 7, 1.5, selected ? fill : t.tick);
+        if (mode === 'oem') cv.text('OEM', cx, cy + 9, 25, ink, { font: 'bold', align: 'center', literal: true });
+        else Icons.exhaustValve(cv, cx, cy, ink, fill, mode === 'open');
+        cv.targets.push({ key, x: bx, y: by, w, h, run: () => vm.setExhaust(mode) });
     });
 }
 module.exports = function driving(cv, t, vm) {
@@ -135,10 +131,15 @@ module.exports = function driving(cv, t, vm) {
     chassis(cv, t, vm, { x: 288, y: top, w: 740, h: height });
     bars(cv, t, vm, { x: 1056, y: top, w: 528, h: height });
     cv.line(16, footerTop, 1584, footerTop, 1, t.track);
-    readout(cv, t, vm, 'oilCds', 'OIL', 'F', 16, footerTop, 148, 0);
-    readout(cv, t, vm, 'coolantCds', 'COOLANT', 'F', 180, footerTop, 148, 0);
-    readout(cv, t, vm, 'transmission2', 'TRANS', 'F', 344, footerTop, 148, 0);
-    readout(cv, t, vm, 'voltage', 'BATTERY', 'V', 508, footerTop, 148, 2);
-    fuel(cv, t, vm, 672, footerTop, 244);
-    exhaust(cv, t, vm, 940, footerTop);
+    const footerMiddle = footerTop + 44;
+    readout(cv, t, vm, 'oilCds', Icons.oil, 'F', 16, footerMiddle, 152, 0);
+    readout(cv, t, vm, 'coolantCds', Icons.coolant, 'F', 184, footerMiddle, 152, 0);
+    readout(cv, t, vm, 'transmission2', Icons.transmission, 'F', 352, footerMiddle, 152, 0);
+    readout(cv, t, vm, 'voltage', Icons.battery, 'V', 520, footerMiddle, 168, 2);
+    fuel(cv, t, vm, 704, footerMiddle, 236);
+    const liveEthanol = Number.isFinite(vm.ethanolPct);
+    footerValue(cv, Icons.ethanol, liveEthanol ? fmt(vm.ethanolPct, 1) + '%' : '--',
+        liveEthanol ? t.accent : t.dim, 956, footerMiddle, 156);
+    cv.line(1124, footerMiddle - 24, 1124, footerMiddle + 24, 1, t.track);
+    exhaustControls(cv, t, vm, 1136, footerMiddle);
 };

@@ -5,6 +5,7 @@ oap-sdk
 # build output - every .mgu contains BMW's SDK, so don't publish these either
 dist/
 # keys / local stuff
+/arduino/EthanolWiFi/arduino_secrets.h
 *.pem
 *.key
 node_modules/
