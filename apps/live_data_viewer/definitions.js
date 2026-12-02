@@ -117,7 +117,7 @@ add('converter', 'Torque converter temperature', 'temperatures', 'Transmission',
     diagnostic('iatBank' + bank, 'BM3 IAT / DME ' + bank, 'status', 'Air', target, first.did, 0, first.bytes, {
         unit: 'F', pollMs: 2000, staleMs: 10000, diag: first,
         diagCandidates: Array.from(candidates.values()), selectDiagCandidates,
-        notes: 'Ordinary BM3 IAT identifiers and calibration for the selected engine family, read directly from this DME. Uses the N63T3 IAT definition when no matching profile is selected.' });
+        notes: 'Intake-air temperature from this DME uses the BM3 identifiers and calibration for the detected engine family. An unknown family uses the existing N63T3 IAT definition.' });
 });
 temperature('iatUds', 'Intake air (UDS F40F)', 'sources', 'Air', 0x12, 0xF40F, 1, 1, -40, {
     physicalMin: -40, physicalMax: 150, notes: 'Upstream Car Vitals config.dme.iat first candidate F40F: byte - 40 Celsius; generic intake-air identity, not bank-specific.' });
@@ -226,7 +226,7 @@ add('boostDme', 'Diagnostic boost', 'sources', 'Drivetrain', { kind: 'derived', 
     notes: 'M Vitals gauge-pressure conversion: charge / manifold absolute kPa minus last good ambient kPa (initial fallback 101.3), converted to psi. Accepted range -1 to 4 bar.' });
 add('boost', 'Boost pressure (gauge)', 'driving', 'Drivetrain', { kind: 'derived', numeric: true, unit: 'psi',
     dependsOn: ['boostFes', 'boostDme'], preferred: true, staleMs: 3000,
-    notes: 'M Vitals Auto selection: prefer a working sport-display source, otherwise diagnostic boost. Auto requires a source to vary by at least 0.03 bar once, remembered across sessions. Manual source choices bypass that check. Stale inputs are not displayed as live.' });
+    notes: 'M Vitals prefers fresh sport-display boost and falls back to fresh diagnostic boost. Each source is confirmed once its reading varies by at least 0.03 bar. Confirmation persists across sessions.' });
 candidate('torque', 'Actual crankshaft torque', 'driving', 'Drivetrain', 'mode', 'statusActualValueTorque2', 'actualValueTorqueCrankshaft', 4095,
     'BMW M Laptimer crankshaft torque: raw * 0.5 - 1023.5 Nm, converted to lb-ft. Negative engine-braking torque is retained.', { decoder: 'torque' });
 add('horsepower', 'Horsepower', 'driving', 'Drivetrain', { kind: 'derived', numeric: true, unit: 'hp', staleMs: 2000,

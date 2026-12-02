@@ -90,9 +90,3 @@ Edit the thresholds and rebuild Live Data Viewer to apply them. `≥` includes t
 ### settings
 
 #### changes
-
-*   remove the engine family setting - just get this from the car?
-*   getter refresh should always be 100ms, no need for this setting
-*   boost source shouldnt be selectable - keep it the same as it is
-*   add 5 minutes to graph window
-*   what is category order, remove this, not sure why its here

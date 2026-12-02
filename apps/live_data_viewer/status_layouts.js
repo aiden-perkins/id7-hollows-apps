@@ -82,7 +82,7 @@ function trendGroup(cv, t, vm, box, isPressure, groups, now, values) {
 }
 
 function cylinderStrip(cv, t, vm, box) {
-    const now = Date.now(), engine = vm.model.settings.bm3Engine;
+    const now = Date.now();
     columns(box, [1, 1]).forEach((bank, i) => {
         cv.roundRect(bank.x, bank.y, bank.w, bank.h, 7, t.panelBottom);
         const b = inset(bank, 14, 4), labelW = 133;
@@ -100,7 +100,7 @@ function cylinderStrip(cv, t, vm, box) {
             text(cv, 'C' + cylinder, cx, head, c.w, 18, t.text, center);
             reading(cv, t, vm, id, cx, first, c.w - 4, { font: 'num', align: 'center' },
                 liveFlag(vm, id) ? t.warn : t.accent, 0, 24);
-            const timing = vm.demo ? { peak: demoCorrection(vm, cylinder), fresh: true } : vm.timing.cylinderTiming(cylinder, engine, now);
+            const timing = vm.demo ? { peak: demoCorrection(vm, cylinder), fresh: true } : vm.timing.cylinderTiming(cylinder, now);
             text(cv, fmt(timing.peak, 1), cx, last, c.w - 4, 23,
                 timing.fresh && timing.peak !== null ? t.accent : t.dim, { font: 'num', align: 'center' });
         });

@@ -1,6 +1,20 @@
 'use strict';
 const { NRC, hex } = require('./kit/diag');
 const catalog = require('./bm3_catalog');
+const { M850I_CALIBRATION, matchesSoftware, calibrationIds } = require('./dme_identity');
+
+// Exact ROM IDs from the M850i logs and upstream's G05 B58 and G87 S58 captures.
+const calibrationFamilies = new Map([
+    [M850I_CALIBRATION, 'N63T3'], ['R4C9F4P03', 'B58'], ['F4C9L8R02', 'S58'],
+]);
+function calibrationFamily(reply) {
+    const families = new Set(calibrationIds(reply).map((id) => calibrationFamilies.get(id)).filter(Boolean));
+    return families.size === 1 ? families.values().next().value : null;
+}
+const engineIdReads = [
+    { name: 'DME software ID', sid: 0x22, data: [0xF1, 0x01], family: (uds) => matchesSoftware(uds.slice(3)) ? 'N63T3' : null },
+    { name: 'DME calibration ID', sid: 0x09, data: [0x04], family: calibrationFamily },
+];
 
 // Recovered from Mobile_amd64.dll, SHA-256 recorded in bm3_catalog.js:
 // 18103d2e0: address/size; 181049c20..18104a700: 2C/22; 18103e5a0: RAM endianness.
@@ -85,8 +99,9 @@ function correctionEntries(definitions, allowSixSlots) {
 }
 
 class StatusTiming {
-    constructor(ctx, diagnostic, changed, onValidSample) {
+    constructor(ctx, diagnostic, changed, onValidSample, onEngineFamily) {
         this.ctx = ctx; this.diagnostic = diagnostic; this.changed = changed; this.onValidSample = onValidSample;
+        this.onEngineFamily = onEngineFamily;
         this.run = null; this.task = null; this.timingEngine = null;
         this.identities = new Map(); this.uncertainSlots = new Map();
         this.banks = [0x12, 0x13].map((target) => ({ target, timingPeaks: {}, timingRom: null }));
@@ -97,16 +112,11 @@ class StatusTiming {
             rom: null, samples: {}, reasons: {}, issues: new Map(),
         }));
     }
-    start(engine) {
+    start() {
         if (this.task) throw new Error('Previous Car Status timing session has not drained');
-        const run = { engine, active: true, connection: null, waiters: new Set() };
-        if (this.timingEngine !== engine) {
-            this.timingEngine = engine;
-            this.banks.forEach((bank) => { bank.timingPeaks = {}; bank.timingRom = null; });
-        }
+        const run = { active: true, connection: null, waiters: new Set() };
         this.run = run;
         this._resetBanks();
-        this.ctx.log.info('Car Status timing / ' + engine);
         this.task = this._run(run).catch((error) => {
             if (run.active) {
                 this._resetBanks();
@@ -125,13 +135,14 @@ class StatusTiming {
             this._wake(this.run);
         }
         this._resetBanks();
+        this.onEngineFamily(null);
         if (this.task) await this.task;
         this.changed();
     }
-    cylinderTiming(cylinder, engine, now) {
-        if (engine !== this.timingEngine) return { peak: null, fresh: false };
+    cylinderTiming(cylinder, now) {
         // Cylinders 1–4 and 5–8 use slots 1–4 on their respective DMEs.
         const bank = this.banks[cylinder <= 4 ? 0 : 1], id = LOCAL_CYLINDERS[(cylinder - 1) % 4];
+        if (!bank.rom || bank.rom !== bank.timingRom) return { peak: null, fresh: false };
         const peak = bank.timingPeaks[id], sample = bank.samples[id];
         const fresh = this.run && this.run.active && timingFresh(sample, now);
         return { peak: Number.isFinite(peak) ? peak : null, fresh: !!fresh };
@@ -184,7 +195,7 @@ class StatusTiming {
         try {
             const reply = await this.diagnostic.requestTiming(session.connection, bank.target, sid, data, timeoutMs,
                 () => cleanup ? session.run.connection === session.connection : this._active(session),
-                cleanup ? () => !session.run.active : null);
+                cleanup ? () => !session.run.active : null, options.engineIdentification);
             const uds = reply.uds;
             if (uds[0] === 0x7F) {
                 const nrc = uds[2];
@@ -306,7 +317,7 @@ class StatusTiming {
     }
     async _identifyRom(session, bank) {
         const cached = this.identities.get(bank.target);
-        if (cached && cached.connection === session.connection && cached.engine === session.run.engine) return cached.rom;
+        if (cached && cached.connection === session.connection && cached.engine === session.engine) return cached.rom;
         let rom = customRom(await this._readRomMarker(session, bank, true));
         if (!rom) {
             const stock = await this._readRomMarker(session, bank, false);
@@ -314,7 +325,7 @@ class StatusTiming {
             if (keys.length !== 1) throw fault('No unique supported stock ROM', 'catalog', 'Parse ROM');
             rom = keys[0];
         }
-        if (this._active(session)) this.identities.set(bank.target, { connection: session.connection, engine: session.run.engine, rom });
+        if (this._active(session)) this.identities.set(bank.target, { connection: session.connection, engine: session.engine, rom });
         return rom;
     }
     async _setup(session, bank, key, prepare) {
@@ -367,7 +378,7 @@ class StatusTiming {
                 bank.timingRom = bank.rom; bank.timingPeaks = {};
             }
             const definitions = catalog.roms[rom].map((id) => catalog.definitions[id]);
-            const entries = correctionEntries(definitions, session.run.engine === 'N63T3');
+            const entries = correctionEntries(definitions, session.engine === 'N63T3');
             if (!entries.length) throw fault('No verified correction slot layout for this ROM and engine', 'catalog', 'Select timing corrections');
             const group = await this._selectRamGroup(session, bank, [entries], 'RAM seed');
             if (!group) throw fault('DME refused the available RAM entries', 'catalog', 'Verify RAM seed');
@@ -400,7 +411,7 @@ class StatusTiming {
             if (!this._active(session)) throw fault('Acquisition stopped', 'cancelled', 'Verify ' + name);
             this._publish(bank, group, reply.uds, reply.receivedAt);
             this._issue(bank, name, null);
-            this.ctx.log.info('Car Status DME 0x' + hex(bank.target) + ' / ' + (bank.rom || session.run.engine) +
+            this.ctx.log.info('Car Status DME 0x' + hex(bank.target) + ' / ' + (bank.rom || session.engine) +
                 ' / verified ' + name + ' ' + hex(did, 4) + ' (' + entries.length + ' channels, ' + group.bytes + ' bytes)');
             return group;
         } catch (error) {
@@ -476,16 +487,43 @@ class StatusTiming {
             this.changed();
         }
     }
-    async _run(run) {
-        if (!/^[NS]63/.test(run.engine) || !Object.prototype.hasOwnProperty.call(catalog.engines, run.engine)) {
-            throw new Error('Car Status timing requires an N63 or S63 engine profile');
+    async _detectEngine(session) {
+        const master = this.banks[0];
+        let reads = engineIdReads, delay = 5000;
+        while (this._active(session)) {
+            const retry = [];
+            for (const read of reads) {
+                if (!this._active(session)) return null;
+                try {
+                    const { uds } = await this._request(session, master, read.name, read.sid, read.data,
+                        { timeoutMs: POLL_DEADLINE_MS, engineIdentification: true });
+                    if (!this._active(session)) return null;
+                    this._issue(master, read.name, null);
+                    const family = read.family(uds);
+                    if (family) return family;
+                } catch (error) {
+                    if (!this._active(session)) return null;
+                    const transient = retryable(error) || ['send', 'transport'].includes(error.kind);
+                    this._issue(master, read.name, error, transient);
+                    if (transient) retry.push(read);
+                }
+            }
+            if (!retry.length) return null;
+            // The DME can still be waking up. Only retry reads that failed transiently.
+            reads = retry;
+            await this._wait(session.run, delay);
+            delay = Math.min(delay * 2, 60000);
         }
+        return null;
+    }
+    async _run(run) {
         if (this.ctx.preview || !this.ctx.signals.hasNative()) throw new Error('Vehicle diagnostic transport unavailable');
         const unwatch = this.diagnostic.watchTiming((connection, status) => {
             run.connection = connection;
             if (!connection && run.active) {
                 this.identities.clear();
                 this._resetBanks();
+                this.onEngineFamily(null);
                 this.ctx.log.info('Car Status timing provider: ' + status);
             }
             this._wake(run);
@@ -496,6 +534,18 @@ class StatusTiming {
                 if (!run.connection) { await this._wait(run, Infinity); continue; }
                 const session = { run, connection: run.connection, owned: new Map() };
                 this._resetBanks();
+                session.engine = await this._detectEngine(session);
+                if (!this._active(session)) continue;
+                this.ctx.log.info('Car Status engine family: ' + (session.engine || 'unrecognized'));
+                if (this.timingEngine !== session.engine) {
+                    this.timingEngine = session.engine;
+                    this.banks.forEach((bank) => { bank.timingPeaks = {}; bank.timingRom = null; });
+                }
+                this.onEngineFamily(session.engine);
+                if (!/^[NS]63/.test(session.engine) || !Object.prototype.hasOwnProperty.call(catalog.engines, session.engine)) {
+                    if (this._active(session)) await this._wait(run, Infinity);
+                    continue;
+                }
                 const work = this.banks.map((bank) =>
                     this._ram(session, bank).catch((error) => this._issue(bank, 'ram', error, false)));
                 try {

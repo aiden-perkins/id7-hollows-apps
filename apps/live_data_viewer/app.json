@@ -2,7 +2,7 @@
   "id": "live_data_viewer",
   "title": "Live Data Viewer",
   "description": "Live driving dynamics, vehicle status, fuel levels and ethanol blending",
-  "version": "1.17.0",
+  "version": "1.18.1",
   "mguInternet": true,
   "maxDiskUsage": 134217728,
   "vendor": "custom",
@@ -130,27 +130,13 @@
         ["race", "Race dash"], ["dials", "Sport dials"], ["pit", "Pit wall"], ["corner", "Corner balance"]]
     },
     {
-      "key": "bm3Engine", "label": "Car Status engine family (confirm exact family)", "type": "choice", "default": "unset",
-      "options": [
-        ["unset", "Not selected"],
-        ["N63", "N63"], ["N63T2", "N63T2"], ["N63T3", "N63T3"],
-        ["S63", "S63"], ["S63T4", "S63T4"], ["S63T4-1", "S63T4-1"], ["S63T4-2", "S63T4-2"],
-        ["B36-MEVD1723", "B36-MEVD1723"], ["B38-MEVD1723", "B38-MEVD1723"], ["B38-T0", "B38-T0"],
-        ["B42", "B42"], ["B46", "B46"], ["B48", "B48"], ["B48-MEVD1723", "B48-MEVD1723"], ["B58", "B58"],
-        ["N13", "N13"], ["N20", "N20"], ["N26", "N26"], ["N47", "N47"], ["N55", "N55"], ["N57", "N57"],
-        ["N74T2", "N74T2"], ["S55", "S55"], ["S58", "S58"], ["S58-1", "S58-1"], ["S58-2", "S58-2"]
-      ]
-    },
-    {
-      "key": "boostSource", "label": "Boost source", "type": "choice", "default": "auto",
-      "options": [["auto", "Auto (sport display, then DME)"], ["fes", "Sport display"], ["dme", "Engine unit (DME)"]]
-    },
-    {
       "key": "recordChannels", "label": "Record channel data", "type": "bool", "default": false
     },
     {
       "key": "trendSeconds", "label": "Recent graph window", "type": "number", "unit": "s", "default": 180,
-      "steps": [180, 600]
+      "steps": [180, 240, 300, 360, 420, 480, 540, 600],
+      "labels": { "180": "3 min", "240": "4 min", "300": "5 min", "360": "6 min",
+        "420": "7 min", "480": "8 min", "540": "9 min", "600": "10 min" }
     }
   ]
 }

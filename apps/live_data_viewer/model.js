@@ -20,6 +20,7 @@ function axleEstimate(value, sampleInputs, quality) {
 class Model {
     constructor(storage, changed, saveFailed, displayed, onValidSample) {
         this.storage = storage; this.changed = changed; this.saveFailed = saveFailed; this.settings = storage.loadSettings();
+        this.engineFamily = null;
         this.displayed = displayed; this.onValidSample = onValidSample; this.onReading = null; this.delivery = 0;
         this.definitions = definitionsById;
         this.startedAt = Date.now(); this.readings = {}; this.active = new Set();
@@ -33,11 +34,6 @@ class Model {
     configure(key, value) {
         const s = Object.assign({}, this.settings, { [key]: value });
         this.storage.settings(s); this.settings = s;
-        if (key === 'boostSource') {
-            const r = this.readings.boost;
-            r.min = null; r.max = null; r.history = []; r.breakNext = true;
-            this.updateDerived(Date.now());
-        }
         this.changed();
     }
     activate(ids, visibleIds = ids) {
@@ -156,8 +152,7 @@ class Model {
         if (redraw || visible && derived.some(differs)) this.changed();
     }
     boostFromDme() {
-        if (!this.readings.boostAbsolute.collecting || this.settings.boostSource === 'fes') return false;
-        if (this.settings.boostSource === 'dme') return true;
+        if (!this.readings.boostAbsolute.collecting) return false;
         return this.state(definitionsById.boostFes).state !== 'live' || !this.settings.boostSeen.includes('boostFes');
     }
     retain(d, r, now) {
@@ -287,10 +282,9 @@ class Model {
                     'estimated ambient 101.3 kPa (no measured ambient available)') };
         }
         if (d.preferred) {
-            const boost = d.id === 'boost', choice = this.settings.boostSource;
-            const ids = boost && choice !== 'auto' ? [choice === 'fes' ? 'boostFes' : 'boostDme'] : d.dependsOn;
-            for (const id of ids) {
-                if (boost && choice === 'auto' && !this.settings.boostSeen.includes(id)) continue;
+            const boost = d.id === 'boost';
+            for (const id of d.dependsOn) {
+                if (boost && !this.settings.boostSeen.includes(id)) continue;
                 const source = definitionsById[id], value = this.state(source);
                 if (value.state === 'live' && Number.isFinite(value.value) && value.unit === d.unit) {
                     return Object.assign({}, value, { sourceId: id,
@@ -298,9 +292,9 @@ class Model {
                 }
             }
             return { state: 'unavailable', note: boost ?
-                'No fresh selected boost source' + (choice === 'auto' ? '; Auto waits for 0.03 bar variation to confirm a source' : '') :
+                'Boost needs a fresh reading from a source that has varied by at least 0.03 bar' :
                 'No fresh supported ' + (d.page === 'fuel' ? 'trip computer' : 'temperature') + ' source: ' +
-                    ids.map((id) => definitionsById[id].name + ' (' + this.state(definitionsById[id]).state + ')').join(', ') };
+                    d.dependsOn.map((id) => definitionsById[id].name + ' (' + this.state(definitionsById[id]).state + ')').join(', ') };
         }
         if (d.id === 'frontPower' || d.id === 'rearPower') return this.axlePower(d);
         if (d.id === 'exhaust' || d.id === 'gForce') {

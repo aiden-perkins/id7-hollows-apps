@@ -23,7 +23,7 @@ function batchPeer(first, other, mixedRates) {
         (mixedRates || other.pollMs === first.pollMs && other.focusedFast === first.focusedFast && other.background === first.background);
 }
 function instrument(group) { return group.focusedFast || group.timed; }
-function exclusive(group) { return group.control || ![0x01, 0x22, 0x23].includes(group.sid); }
+function exclusive(group) { return group.control || ![0x01, 0x09, 0x22, 0x23].includes(group.sid); }
 function dueOrder(a, b) {
     return a.nextAt - b.nextAt || (a.lastStartAt || 0) - (b.lastStartAt || 0) || (a.servedOrder || 0) - (b.servedOrder || 0);
 }
@@ -73,9 +73,8 @@ class DiagnosticServices {
         }
         this.statusPage = statusPage; this.liveGauges = liveGauges;
         const active = definitions.filter((d) => d.diag);
-        const engine = this.model.settings.bm3Engine;
-        const sourceFor = (d) => [d.id, D.sourceKey(d), d.field, d.diag, d.diagCandidates, d.fallbackFor, d.fallbackMaxAgeMs,
-            d.selectDiagCandidates ? engine : null];
+        const candidatesFor = (d) => d.selectDiagCandidates ? d.selectDiagCandidates(this.model.engineFamily) : d.diagCandidates;
+        const sourceFor = (d) => [d.id, D.sourceKey(d), d.field, d.diag, candidatesFor(d), d.fallbackFor, d.fallbackMaxAgeMs];
         const signature = JSON.stringify([page, active.map((d) => [sourceFor(d), d.focusedFast, d.statusPoll,
             d.pollMs, d.sampleMs, d.refreshPriority, d.batchPressure, d.background])]);
         if (signature === this.signature) return;
@@ -85,11 +84,11 @@ class DiagnosticServices {
         const groups = new Map();
         active.forEach((d) => {
             try {
-                const selected = d.selectDiagCandidates ? d.selectDiagCandidates(engine) : d.diagCandidates;
+                const selected = candidatesFor(d);
                 const candidates = selected && selected.map((c) => configuration(d, c));
                 const pick = candidates && !d.selectDiagCandidates ? this.picks[d.id] || 0 : 0;
                 const c = candidates ? candidates[pick] : configuration(d);
-                if (!c) throw new Error('No diagnostic candidate for the selected engine family');
+                if (!c) throw new Error('No diagnostic candidate for this engine family');
                 const key = candidates ? d.id : [c.target, c.sid, c.did].join(':');
                 if (!groups.has(key)) groups.set(key, { key, target: c.target, sid: c.sid,
                     params: c.sid === 0x01 ? [c.did] : [c.did >> 8, c.did & 255], entries: [], nextAt: now,
@@ -207,12 +206,12 @@ class DiagnosticServices {
         });
         if (this.timingListener) this.timingListener(connection, status);
     }
-    requestTiming(connection, target, sid, params, timeoutMs, canDispatch, draining) {
+    requestTiming(connection, target, sid, params, timeoutMs, canDispatch, draining, engineIdentification = false) {
         if (this.closed || !connection || connection !== this.timingConnection) {
             return Promise.reject(Object.assign(new Error('Diagnostic provider disconnected'), { kind: 'connection' }));
         }
         return new Promise((resolve, reject) => {
-            this.timingQueue.push({ timing: true, connection, target, sid, params, timeoutMs,
+            this.timingQueue.push({ timing: true, engineIdentification, connection, target, sid, params, timeoutMs,
                 canDispatch, draining, queuedAt: Date.now(), resolve, reject });
             this._wake();
         });
@@ -765,7 +764,8 @@ class DiagnosticServices {
                 // A silent ECU may have many due status DIDs. After two misses
                 // probe one at a time with backoff instead of paying every timeout.
                 target.misses++;
-                const recentlyAnswered = this.liveGauges && !op.group.timing && !op.group.control &&
+                // An unanswered identity read can coexist with healthy gauge replies from the same DME.
+                const recentlyAnswered = this.liveGauges && (!op.group.timing || op.group.engineIdentification) && !op.group.control &&
                     target.lastReplyAt !== undefined && now - target.lastReplyAt <= STATUS_REQUEST_MS * 2;
                 target.retryAt = now + (target.misses === 1 ? (recentlyAnswered ? 0 : op.requestMs) :
                     Math.min(30000, 5000 * Math.pow(2, Math.min(3, target.misses - 2))));

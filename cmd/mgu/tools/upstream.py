@@ -156,6 +156,7 @@ def build(args):
             (app / 'app.json').write_text(json.dumps(spec, indent=2) + '\n', encoding='utf-8')
         # A Store-assigned alternate app ID retains the viewer's logging ID.
         if local and spec.get('loggingId') == 'OA9E':
+            shutil.copy2(args.root / 'apps' / 'm850i_telemetry' / 'dme_identity.js', app)
             shutil.copy2(args.upstream / 'apps' / 'car_vitals' / 'demo.js', app / 'vitals_demo.js')
             write_readiness_table(app)
         if local and args.app == 'sol':

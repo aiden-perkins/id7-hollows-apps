@@ -7,28 +7,26 @@ function normalizeSettings(values) {
         values.section = ['status', 'temperatures', 'health'].includes(values.section) ? 'status' : 'driving';
     }
     // Both the kit and the model merge this file on upgrade.
+    delete values.boostSource;
     delete values.refreshMs;
     delete values.colorTheme;
     delete values.order;
     delete values.categoryOrder;
-    Object.keys(values).filter((key) => key !== 'bm3Engine' && key.startsWith('bm3')).forEach((key) => { delete values[key]; });
+    Object.keys(values).filter((key) => key.startsWith('bm3')).forEach((key) => { delete values[key]; });
 }
 class Storage {
     constructor(dir) { this.dir = dir; this.error = ''; this.blocked = false; this.serial = 0; }
     loadSettings() {
         const defaults = { schemaVersion: 1, units: 'US', precision: 3, dateFormat: 'US12',
-            trendSeconds: 180,
-            boostSource: 'auto', boostSeen: [], bm3Engine: 'unset' };
+            trendSeconds: 180, boostSeen: [] };
         try {
             const seen = boostSources.filter((id) => fs.existsSync(path.join(this.dir, id + '.seen')));
             defaults.boostSeen = seen;
             const s = JSON.parse(fs.readFileSync(path.join(this.dir, 'settings.json'), 'utf8'));
             if (!s || s.schemaVersion !== 1 || s.units !== 'US' || s.precision !== 3 || s.dateFormat !== 'US12' ||
-                ![60, 180, 600].includes(s.trendSeconds))
+                ![60, 180, 240, 300, 360, 420, 480, 540, 600].includes(s.trendSeconds))
                 throw new Error('Unsupported schema or invalid preferences');
             return Object.assign(defaults, { trendSeconds: Math.max(180, s.trendSeconds),
-                boostSource: ['auto', 'fes', 'dme'].includes(s.boostSource) ? s.boostSource : 'auto',
-                bm3Engine: typeof s.bm3Engine === 'string' && /^[A-Za-z0-9-]{1,24}$/.test(s.bm3Engine) ? s.bm3Engine : 'unset',
                 boostSeen: boostSources.filter((id) => seen.includes(id) || Array.isArray(s.boostSeen) && s.boostSeen.includes(id)) });
         } catch (e) {
             if (e.code !== 'ENOENT') { this.error = 'Settings preserved: ' + e.message; this.blocked = true; }

@@ -85,8 +85,12 @@ mgu.run({
                 const source = 'DME 0x' + bank.target.toString(16) + '/' + bank.rom + '/RAM 0x' + pid;
                 channelLog.sample(at, id, source, 'diagnostic', null, value, 'deg');
             }
+        }, (engine) => {
+            if (model.engineFamily === engine) return;
+            model.engineFamily = engine;
+            collect();
         });
-        let collection = null, collectionEngine = null, timingEngine = null;
+        let collection = null, collectionEngine = null, timingEnabled = false;
         let collectionGeneration = 0, timingGeneration = 0, timingTransition = Promise.resolve();
         const shown = () => ui.isVisible('MAIN') && !ui.isVisible('SETTINGS') &&
             !(ctx.display && ctx.display.sheet) && (!ui.hasFocus || ui.hasFocus('MAIN'));
@@ -125,25 +129,26 @@ mgu.run({
         function collect(visible = shown()) {
             if (closed) return;
             const next = demo ? 'demo' : visible ? state.page : 'background';
-            const engine = model.settings.bm3Engine;
+            const engine = model.engineFamily;
             if (next === collection && engine === collectionEngine) return;
             if (collection !== next) {
+                collectionGeneration++;
                 finishVisit(true);
                 if (ratesByPage[next]) visit = new SampleVisit(next, ratesByPage[next], Date.now());
             }
-            collection = next; collectionEngine = engine; collectionGeneration++;
+            collection = next; collectionEngine = engine;
             const readEthanol = (next === 'driving' || next === 'fuel') && !canDemo;
             if (ethanol.running !== readEthanol) ethanol.configure(NANO_AP_ADDRESS, readEthanol);
             const foreground = next === 'driving' ? drivingIds : next === 'fuel' ? Fuel.ids : [];
             services.activate(foreground, false, next, demo ? [] : statusIds);
 
             // Keep the same timing session across tabs so its cylinder peaks include the drive.
-            const nextEngine = !demo && /^[NS]63/.test(engine) && !ctx.preview && ctx.signals.hasNative() ? engine : null;
-            if (nextEngine === timingEngine) return;
-            timingEngine = nextEngine;
+            const live = !demo && !ctx.preview && ctx.signals.hasNative();
+            if (live === timingEnabled) return;
+            timingEnabled = live;
             const revision = ++timingGeneration;
             timingTransition = timing.stop().then(() => {
-                if (!closed && revision === timingGeneration && nextEngine) timing.start(nextEngine);
+                if (!closed && revision === timingGeneration && live) timing.start();
             }).catch((e) => { if (!closed) { tell(e.message); ctx.log.warn(e); } });
         }
         async function setExhaust(mode) {
@@ -179,8 +184,7 @@ mgu.run({
             try {
                 if (key === 'theme' || key === 'viewerLayout') normalizeAppearance(ctx.settings);
                 else if (key === 'recordChannels') updateLogging();
-                else if (key === 'trendSeconds' || key === 'boostSource') configure(key, ctx.settings.get(key));
-                else if (key === 'bm3Engine') { configure(key, ctx.settings.get(key)); collect(); }
+                else if (key === 'trendSeconds') configure(key, ctx.settings.get(key));
                 else if (canDemo && key === 'demoDriveMode' && demo) demo.driveMode = demoDriveMode();
                 else if (canDemo && key === 'demo') {
                     const enabled = ctx.settings.get('demo') === 'on';

@@ -1,4 +1,5 @@
 'use strict';
+const { M850I_CALIBRATION, matchesSoftware, calibrationIds } = require('./dme_identity');
 
 // N63T3 / V4C9J7N6B, the saved map named in both BM3 3.21.012 CSV trailers.
 // Installed BM3 3.28.002 Mobile_amd64.dll SHA-256
@@ -96,27 +97,8 @@ const ram = [
     measurement('(RAM) Vanos Exhaust (Target)', 'wsprnwsa_w_msg', 0x6001111E, 'i16', 1 / 10, 'Grad KW'),
 ];
 
-// BMW SVK_STANDARD (F101): status, count, programming date / optional fields,
-// then exactly count eight-byte process-class/ID/version records.
-function matchesSoftware(bytes) {
-    if (bytes.length < 7) return false;
-    const count = bytes[2] * 256 + bytes[3], start = bytes.length - 8 * count;
-    if (!count || start < 7) return false;
-    const records = new Set();
-    for (let pos = start; pos < bytes.length; pos += 8) {
-        records.add(Buffer.from(bytes.slice(pos, pos + 8)).toString('hex'));
-    }
-    return records.has('0800004963465006') && records.has('0d00007945465098');
-}
-
 function matchesCalibration(reply) {
-    const count = reply[2];
-    if (!count || reply.length !== 3 + count * 16) return false;
-    for (let pos = 3; pos < reply.length; pos += 16) {
-        const id = Buffer.from(reply.slice(pos, pos + 16)).toString('latin1').replace(/[\x00 ]+$/, '');
-        if (id === 'V4C9J7N6B') return true;
-    }
-    return false;
+    return calibrationIds(reply).includes(M850I_CALIBRATION);
 }
 
 module.exports = { ordinary, ram, matchesSoftware, matchesCalibration };

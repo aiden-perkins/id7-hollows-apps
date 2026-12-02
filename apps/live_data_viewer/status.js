@@ -248,7 +248,7 @@ function combustionPanel(cv, t, vm, x, y, w, h) {
     const left = x + 18, end = x + w - 18, gap = 14, cell = (end - left - gap) / 2;
     const top = y + 82, bottom = y + h - 70, step = (bottom - top) / cylinderRows.length;
     const misfires = cell * 0.57, correction = cell - 12;
-    const now = Date.now(), engine = vm.model.settings.bm3Engine;
+    const now = Date.now();
     cylinderRows[0].forEach((_, bank) => {
         const start = left + bank * (cell + gap);
         if (vm.instrumentLayout) {
@@ -263,7 +263,7 @@ function combustionPanel(cv, t, vm, x, y, w, h) {
         cylinders.forEach((cylinder, bank) => {
             const start = left + bank * (cell + gap), id = 'misfire' + cylinder;
             const timing = vm.demo ? { peak: demoCorrection(vm, cylinder), fresh: true } :
-                vm.timing.cylinderTiming(cylinder, engine, now);
+                vm.timing.cylinderTiming(cylinder, now);
             const misfire = liveFlag(vm, id);
             if (!vm.instrumentLayout) cv.roundRect(start, row, cell, step - 6, 5, t.panelTop);
             else {
