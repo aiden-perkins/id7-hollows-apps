@@ -131,6 +131,16 @@ function readout(cv, t, vm, id, icon, unit, x, cy, width, places) {
     const color = unit === 'F' ? temperatureColor(t, id, current) : (current.live ? t.accent : t.dim);
     footerValue(cv, icon, shown, color, x, cy, width);
 }
+function ethanolReadout(cv, t, percent, x, cy, width) {
+    if (!Number.isFinite(percent)) {
+        footerValue(cv, Icons.ethanol, '--', t.dim, x, cy, width);
+        return;
+    }
+    const shown = fmt(percent, 1);
+    const displayed = Number(shown);
+    const color = displayed < 45 ? t.cold : displayed > 55 ? t.crit : t.accent;
+    footerValue(cv, Icons.ethanol, shown + '%', color, x, cy, width);
+}
 function exhaustControls(cv, t, vm, barBox, cy) {
     const h = 56, by = cy - h / 2;
     const w = (barBox.w - GAUGE_GAP * (EXHAUST_BUTTONS.length - 1)) / EXHAUST_BUTTONS.length;
@@ -171,11 +181,9 @@ module.exports = function driving(cv, t, vm) {
     FOOTER_READOUTS.forEach(([id, icon, unit, places], index) => {
         readout(cv, t, vm, id, icon, unit, left + index * column, footerMiddle, column - PAGE_GUTTER, places);
     });
-    const liveEthanol = Number.isFinite(vm.ethanolPct);
-    footerValue(cv, Icons.ethanol, liveEthanol ? fmt(vm.ethanolPct, 1) + '%' : '--',
-        liveEthanol ? t.accent : t.dim, divider - column, footerMiddle, column - PAGE_GUTTER);
+    ethanolReadout(cv, t, vm.ethanolPct, divider - column, footerMiddle, column - PAGE_GUTTER);
     cv.line(divider, footerMiddle - 24, divider, footerMiddle + 24, 1, t.track);
     exhaustControls(cv, t, vm, barBox, footerMiddle);
 };
 
-Object.assign(module.exports, { BARS, M850I_GEAR_RATIOS, FOOTER_READOUTS, barReading, footerValue, readout, exhaustControls });
+Object.assign(module.exports, { BARS, M850I_GEAR_RATIOS, FOOTER_READOUTS, barReading, readout, ethanolReadout, exhaustControls });

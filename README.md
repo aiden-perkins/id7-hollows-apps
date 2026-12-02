@@ -1,12 +1,30 @@
 # ID7 Hollows Apps
 
-A Go CLI for building, previewing, installing and downloading BMW iDrive 7 apps.
-It wraps the sibling `../idrive7-apps` checkout and adds local custom apps,
-without keeping a separate copy of upstream's source or changing its files.
+This repository provides four BMW iDrive 7 apps and a Go CLI for building,
+previewing, installing and downloading apps.
+
+## Custom apps
+
+| App | What it does |
+| --- | --- |
+| [Live Data Viewer](apps/live_data_viewer/) | Displays driving dynamics, vehicle status, tank levels and an ethanol blend calculator. |
+| [M850i Telemetry](apps/m850i_telemetry/) | Shows boost, ignition correction and other readings from both M850i engine control units. |
+| [Sol](apps/sol/) | Controls cabin colors, driving-mode presets, and interior and exterior lighting effects. |
+| [Trip Data](apps/trip_data/) | Records trips manually or automatically, calculates distance from vehicle speed, and saves trip history and records. |
+
+## Install from the MGU Store
+
+Open **Add source** in the MGU Store, enter `aiden-perkins/id7-hollows-apps`,
+and select the `main` branch. Choose an app to install. The Store builds it
+using the head unit's SDK. [Repository catalog](mgu-repo.json)
+
+For the arcade games, add the separate source `aiden-perkins/hollows-games-id7`
+and select its `main` branch. [Arcade games repository](https://github.com/aiden-perkins/hollows-games-id7)
 
 ## Setup
 
-Keep the folders next to each other:
+For builds on a computer, keep the wrapper and its upstream checkout next to
+each other.
 
 ```text
 parent/
@@ -49,10 +67,9 @@ mgu --auto --key path/to/id_rsa car install
 mgu --auto --key path/to/id_rsa car status
 ```
 
-- `kit` builds **all upstream apps plus local MGU Lab, Lighting Lab, Ambient Lighting, Live Data Viewer and Trip Data**, then creates the car kit.
-- Select apps with `mgu kit mgu_lab edrive`.
-- `mgu build mgu_lab` packages an app without assembling a kit.
-- `kit` already builds its apps; a separate `build` first is unnecessary.
+- `mgu kit` discovers apps in the upstream and local `apps/` directories, builds them, and assembles the car kit.
+- Select apps with `mgu kit trip_data live_data_viewer`.
+- `mgu build trip_data` packages Trip Data on its own.
 - Recompile after Go changes. App changes only need another build or kit.
 
 `car install` uploads the kit automatically. For a preflight check, run
@@ -73,7 +90,7 @@ Connection options, before the command:
 ## Download files
 
 ```sh
-mgu --auto --key path/to/id_rsa download mgu_lab
+mgu --auto --key path/to/id_rsa download trip_data
 mgu --auto --key path/to/id_rsa download head-unit --max-bytes 250MiB
 ```
 
@@ -132,9 +149,8 @@ menus support software PNG/GIF capture; GPU capture and recordings require a
 canvas screen. Without an explicit fixture there is no live vehicle feed.
 
 ```sh
-mgu preview ambient_lighting --out out/preview.png
-mgu preview ambient_lighting --out out/presets.png --click HOME_PRESETS --focus PRESET_LIST:1
-mgu preview ambient_lighting --out out/preset.png --click HOME_PRESETS --click PRESET_LIST:1
+mgu preview trip_data --build --out out/trip.png
+mgu preview trip_data --click BTN_SETTINGS --out out/trip-menu.png
 ```
 
 `COMPONENT:ROW` selects a zero-based row; a plain component name uses row zero.
@@ -152,17 +168,6 @@ can be reused when only the preview host changes.
 it. SVG icons need Chrome/Chromium, font baking needs Pillow, and Doom rebuilds
 need Zig and Binaryen. GPU replay needs a compatible renderer for your host.
 
-## Custom apps
-
-- [MGU Lab](apps/mgu_lab/) — the current local test app.
-- [Trip Data](apps/trip_data/) - GPS-distance recording, automatic engine sessions, history records and coverage-aware trip summaries.
-- [Live Data Viewer](apps/live_data_viewer/) - categorized read-only readings, quality and trends, with compact Previous/Next/Settings navigation.
-- [Ambient Lighting](apps/ambient_lighting/) — saved color-menu presets and driving-mode mappings.
-- [Lighting Lab](apps/lighting_lab/) — lighting-only observations, guarded stationary experiments, baseline capture and evidence exports; see its [research and operating guide](apps/lighting_lab/README.md).
-
-App-specific features, settings and examples belong in each app's own README
-inside its folder. Keep this list updated as more custom apps are added.
-
 ## Files and output
 
 | Location | Contents |
@@ -173,6 +178,6 @@ inside its folder. Keep this list updated as more custom apps are added.
 | `dist/` | Packaged apps and installation kits. |
 | `out/` | Previews, downloads and generated tool output. |
 
-Upstream supplies the builder, runtime and installers. MGU Lab receives only its
-local runtime patches during packaging. If an upstream change breaks a patch or
-tool interface, the wrapper may need an update.
+Upstream supplies the builder, runtime and installers. The wrapper applies local
+runtime patches during packaging for Live Data Viewer, M850i Telemetry and Trip
+Data. Sol uses the stock upstream runtime.

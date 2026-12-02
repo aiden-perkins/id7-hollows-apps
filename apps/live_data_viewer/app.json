@@ -2,7 +2,7 @@
   "id": "live_data_viewer",
   "title": "Live Data Viewer",
   "description": "Live driving dynamics, vehicle status, fuel levels and ethanol blending",
-  "version": "1.16.0",
+  "version": "1.16.1",
   "mguInternet": true,
   "vendor": "custom",
   "loggingId": "OA9E",

@@ -2,9 +2,8 @@
 const { layer } = require('./kit/gauges');
 const { text, get, fmt, calibrated, temperatureColor, rpmColor, RPM_MAX, RPM_REDLINE } = require('./instruments');
 const { physical, chassis, gMeter, pedalStatus, centeredNumber, drawDamperCurrent } = require('./dynamics');
-const { BARS, M850I_GEAR_RATIOS, FOOTER_READOUTS, barReading, footerValue, readout, exhaustControls } = require('./driving');
+const { BARS, M850I_GEAR_RATIOS, FOOTER_READOUTS, barReading, readout, ethanolReadout, exhaustControls } = require('./driving');
 const { dial } = require('./meters');
-const { ethanol } = require('./footer_icons');
 const { pageBox, columns, rows, inset } = require('./layout_geometry');
 
 const center = { align: 'center' }, right = { align: 'right' }, bold = { font: 'bold' };
@@ -248,8 +247,7 @@ function draw(cv, t, vm, layout) {
     cv.line(page.x, y, page.x + page.w, y, 1, t.panelEdge);
     const cells = columns(vitals, [1, 1, 1, 1, 1], 4);
     FOOTER_READOUTS.forEach(([id, icon, unit, places], i) => readout(cv, t, vm, id, icon, unit, cells[i].x, cy, cells[i].w, places));
-    const live = Number.isFinite(vm.ethanolPct);
-    footerValue(cv, ethanol, live ? fmt(vm.ethanolPct, 1) + '%' : '--', live ? t.accent : t.dim, cells[4].x, cy, cells[4].w);
+    ethanolReadout(cv, t, vm.ethanolPct, cells[4].x, cy, cells[4].w);
     columns(switches, [1, 1], 6).forEach((cell, i) => pedalStatus(cv, t, vm, i ? 'kickdown' : 'parkingBrake',
         i ? 'KICKDOWN' : 'PARKING BRAKE', cell.x + cell.w / 2, cy - 16, cell.w));
     exhaustControls(cv, t, vm, exhaust, cy);

@@ -1,9 +1,5 @@
 # live data viewer
 
-## current problems/things to change
-
-- test
-
 ## tabs
 
 ### driving / dynamics
@@ -57,7 +53,6 @@ To change these display defaults, edit the two temperature columns and rebuild L
 *   maybe a way to record the current drive to a file, so the ui can be remade later and added to a video
 *   parking brake engage from touchscreen
 *   change traction from touch screen
-*   look into adaptive dampers data
 *   possible to write to the dynamics? sway bars, rear steering, and dampers
 
 ### car status
@@ -89,6 +84,7 @@ To change these display defaults, edit the two temperature columns and rebuild L
     *   front diff oil temp
     *   transfer case oil temp
     *   charger cooler coolant temp
+*   fix timing correction - wait for bm3 perfected
 
 ### settings
 
@@ -99,5 +95,3 @@ To change these display defaults, edit the two temperature columns and rebuild L
 *   boost source shouldnt be selectable - keep it the same as it is
 *   add 5 minutes to graph window
 *   what is category order, remove this, not sure why its here
-
-
