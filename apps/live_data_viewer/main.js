@@ -5,6 +5,7 @@ const { Storage, normalizeSettings } = require('./storage');
 const { Model } = require('./model');
 const { Services, FAST_POLL_MS, expand } = require('./services');
 const { SampleVisit } = require('./sample_visit');
+const { ChannelLog } = require('./channel_log');
 const V = require('./view');
 const Demo = require('./demo');
 const { StatusTiming } = require('./bm3_feed');
@@ -54,7 +55,7 @@ mgu.run({
             dirty = true;
             kick();
         };
-        let visit = null;
+        let visit = null, channelLog = null;
         const sample = (id, at) => { if (visit) visit.sample(id, at); };
         const model = new Model(storage, redraw, (error) => { tell(error.message); ctx.log.warn(error); }, displayed, sample);
         Object.assign(ctx.settings.values, model.settings);
@@ -65,13 +66,26 @@ mgu.run({
         const canDemo = emulator || ctx.preview;
         const ethanol = new SensorClient();
         ethanol.on('update', redraw);
-        ethanol.on('sample', (at) => sample('ethanolPct', at));
+        ethanol.on('sample', (at, payload) => {
+            sample('ethanolPct', at);
+            if (channelLog) {
+                const source = 'Nano /api/ethanol';
+                channelLog.sample(at, 'ethanolPct', source, 'sensor', payload.ethanol_pct, payload.ethanol_pct, '%');
+                channelLog.sample(at, 'frequency_hz', source, 'sensor', payload.frequency_hz, payload.frequency_hz, 'Hz');
+            }
+        });
         const demoDriveMode = () => ctx.settings.get('demoDriveMode') || 'SPORT EXPERT';
         let demo = canDemo && ctx.settings.get('demo') === 'on' ? new Demo(model.settings, demoDriveMode()) : null;
         const services = new Services(ctx, model);
         const timing = new StatusTiming(ctx, services.diagnostic, () => {
             if (state.page === 'status') redraw();
-        }, sample);
+        }, (id, at, value, bank, pid) => {
+            sample(id, at);
+            if (channelLog) {
+                const source = 'DME 0x' + bank.target.toString(16) + '/' + bank.rom + '/RAM 0x' + pid;
+                channelLog.sample(at, id, source, 'diagnostic', null, value, 'deg');
+            }
+        });
         let collection = null, collectionEngine = null, timingEngine = null;
         let collectionGeneration = 0, timingGeneration = 0, timingTransition = Promise.resolve();
         const shown = () => ui.isVisible('MAIN') && !ui.isVisible('SETTINGS') &&
@@ -80,6 +94,27 @@ mgu.run({
             state.notice = message; state.noticeUntil = Date.now() + 5000;
             redraw();
         };
+        function stopLogging() {
+            model.onReading = null;
+            const log = channelLog;
+            channelLog = null;
+            if (log) log.close();
+        }
+        function loggingFailed(error) {
+            const message = 'Channel recording stopped: ' + error.message;
+            try { stopLogging(); } catch (e) { ctx.log.warn(e); }
+            if (!closed && ctx.settings.get('recordChannels') === true) ctx.settings.set('recordChannels', false);
+            tell(message); ctx.log.warn(message);
+        }
+        function updateLogging() {
+            try {
+                if (ctx.settings.get('recordChannels') !== true || demo) stopLogging();
+                else if (!channelLog) {
+                    channelLog = new ChannelLog(ctx.dataDir, loggingFailed);
+                    model.onReading = (d, r, at) => channelLog.reading(d, r, at, model);
+                }
+            } catch (e) { loggingFailed(e); }
+        }
         function finishVisit(defer = false) {
             if (!visit) return;
             const completed = visit, end = Date.now();
@@ -143,6 +178,7 @@ mgu.run({
             if (closed) return;
             try {
                 if (key === 'theme' || key === 'viewerLayout') normalizeAppearance(ctx.settings);
+                else if (key === 'recordChannels') updateLogging();
                 else if (key === 'trendSeconds' || key === 'boostSource') configure(key, ctx.settings.get(key));
                 else if (key === 'bm3Engine') { configure(key, ctx.settings.get(key)); collect(); }
                 else if (canDemo && key === 'demoDriveMode' && demo) demo.driveMode = demoDriveMode();
@@ -151,6 +187,7 @@ mgu.run({
                     if (enabled === !!demo) return;
                     demo = enabled ? new Demo(model.settings, demoDriveMode()) : null;
                     state.exhaustMode = null;
+                    updateLogging();
                     collect();
                 }
             } catch (e) {
@@ -182,6 +219,7 @@ mgu.run({
         const close = async () => {
             if (closed) return;
             closed = true;
+            try { stopLogging(); } catch (e) { ctx.log.warn(e); }
             finishVisit();
             ethanol.stop();
             if (loop) loop.stop();
@@ -223,6 +261,6 @@ mgu.run({
                 if (dirty) setImmediate(() => { if (dirty) kick(); });
             }
         });
-        collect(); kick();
+        updateLogging(); collect(); kick();
     },
 });

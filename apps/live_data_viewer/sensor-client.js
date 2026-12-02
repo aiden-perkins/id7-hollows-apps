@@ -155,7 +155,7 @@ class SensorClient extends EventEmitter {
         const previous = this.lastReported;
         if (progressed && (!previous || previous.address !== this.address ||
             previous.sequence !== p.sequence || p.uptime_ms < previous.uptime)) {
-            this.emit('sample', Date.now() - Math.round(now - this.sampleAt));
+            this.emit('sample', Date.now() - Math.round(now - this.sampleAt), p);
         }
         this.lastReported = { address: this.address, sequence: p.sequence, uptime: p.uptime_ms };
         this.publish({ status: 'ok', valid: true, frequency_hz: p.frequency_hz,

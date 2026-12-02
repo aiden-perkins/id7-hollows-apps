@@ -435,7 +435,8 @@ class StatusTiming {
             delete bank.reasons[id];
             if (Math.abs(value) <= 90) {
                 bank.timingPeaks[id] = Math.max(bank.timingPeaks[id] || 0, Math.abs(value));
-                if (this.onValidSample) this.onValidSample('timingCorrection' + (bank.target === 0x12 ? id : id + 4), now);
+                if (this.onValidSample) this.onValidSample('timingCorrection' + (bank.target === 0x12 ? id : id + 4),
+                    now, value, bank, d.pid);
             }
             if (priorPeak !== bank.timingPeaks[id] || wasFresh !== timingFresh(bank.samples[id], now)) redraw = true;
         }

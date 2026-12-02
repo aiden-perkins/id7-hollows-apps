@@ -20,7 +20,7 @@ function axleEstimate(value, sampleInputs, quality) {
 class Model {
     constructor(storage, changed, saveFailed, displayed, onValidSample) {
         this.storage = storage; this.changed = changed; this.saveFailed = saveFailed; this.settings = storage.loadSettings();
-        this.displayed = displayed; this.onValidSample = onValidSample; this.delivery = 0;
+        this.displayed = displayed; this.onValidSample = onValidSample; this.onReading = null; this.delivery = 0;
         this.definitions = definitionsById;
         this.startedAt = Date.now(); this.readings = {}; this.active = new Set();
         this.routes = new Map(); this.derived = [];
@@ -167,6 +167,7 @@ class Model {
         }
     }
     record(d, r, now) {
+        if (this.onReading) this.onReading(d, r, now);
         if (r.decoded.state !== 'live') { this.gap(r); return; }
         r.validSamples++; r.delivery = this.delivery;
         this.retain(d, r, now);
