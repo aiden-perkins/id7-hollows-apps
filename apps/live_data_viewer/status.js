@@ -1,7 +1,9 @@
 'use strict';
 const { withAlpha } = require('./kit/canvas');
+const { layer } = require('./kit/gauges');
+const { getLanguage } = require('./kit/i18n');
 const { makeLayer, dropLayer } = require('./kit/record');
-const { temperatureColor, text, get, calibrated, numeric, fmt, ink } = require('./instruments');
+const { temperatureColor, text, get, calibrated, fmt, ink } = require('./instruments');
 const { drawDivider } = require('./appearance');
 
 const temperatures = [
@@ -241,51 +243,57 @@ function demoCorrection(vm, cylinder) {
 }
 function liveFlag(vm, id) {
     const state = get(vm, id);
-    return state.state === 'live' && !state.retained && numeric(vm, id) > 0;
+    return state.state === 'live' && !state.retained && Number.isFinite(state.value) && state.value > 0 &&
+        calibrated(vm.model.definitions[id]);
 }
 function combustionPanel(cv, t, vm, x, y, w, h) {
-    panel(cv, t, x, y, w, h, 'COMBUSTION');
-    const left = x + 18, end = x + w - 18, gap = 14, cell = (end - left - gap) / 2;
-    const top = y + 82, bottom = y + h - 70, step = (bottom - top) / cylinderRows.length;
+    const left = 18, end = w - 18, gap = 14, cell = (end - left - gap) / 2;
+    const top = 82, bottom = h - 70, step = (bottom - top) / cylinderRows.length;
     const misfires = cell * 0.57, correction = cell - 12;
+    const instrument = vm.instrumentLayout;
+    const background = layer(['combustion-panel', t.name, w, h, instrument].join('|'), w, h, (back) => {
+        panel(back, t, 0, 0, w, h, 'COMBUSTION');
+        knockIds.forEach((_, bank) => {
+            const start = left + bank * (cell + gap);
+            if (instrument) {
+                back.roundRect(start, top, cell, bottom - top - 4, 6, t.panelTop);
+                text(back, 'DME ' + (2 - bank), start + 8, top - 10, 58, 15, t.dim, { font: 'bold' });
+            }
+            header(back, t, 'MISFIRES', start + misfires, top - 10, 75);
+            header(back, t, 'PEAK CORR. °', start + correction, top - 10, 99);
+            cylinderRows.forEach((cylinders, index) => {
+                const row = top + index * step, baseline = row + (step - 6) / 2 + 10;
+                if (!instrument) back.roundRect(start, row, cell, step - 6, 5, t.panelTop);
+                else if (index) back.line(start + 7, row - 2, start + cell - 7, row - 2, 1, t.panelEdge);
+                text(back, 'C' + cylinders[bank], start + 12, baseline, 46, 23, t.text, { font: 'bold' });
+            });
+            text(back, 'DME ' + (2 - bank), start + cell / 2 - 10, bottom + 52, 65, 15, t.dim, { align: 'right' });
+        });
+        back.line(left, bottom + 3, end, bottom + 3, 1, t.panelEdge);
+        text(back, 'KNOCK FLAGS', (left + end) / 2, bottom + 23, end - left, 15, t.dim,
+            { align: 'center', font: 'bold' });
+    }, cv.textScale);
+    cv.blit(background, x, y);
     const now = Date.now();
-    cylinderRows[0].forEach((_, bank) => {
-        const start = left + bank * (cell + gap);
-        if (vm.instrumentLayout) {
-            cv.roundRect(start, top, cell, bottom - top - 4, 6, t.panelTop);
-            text(cv, 'DME ' + (2 - bank), start + 8, top - 10, 58, 15, t.dim, { font: 'bold' });
-        }
-        header(cv, t, 'MISFIRES', start + misfires, top - 10, 75);
-        header(cv, t, 'PEAK CORR. °', start + correction, top - 10, 99);
-    });
     cylinderRows.forEach((cylinders, index) => {
-        const row = top + index * step, baseline = row + (step - 6) / 2 + 10;
+        const row = y + top + index * step, baseline = row + (step - 6) / 2 + 10;
         cylinders.forEach((cylinder, bank) => {
-            const start = left + bank * (cell + gap), id = 'misfire' + cylinder;
+            const start = x + left + bank * (cell + gap), id = 'misfire' + cylinder;
             const timing = vm.demo ? { peak: demoCorrection(vm, cylinder), fresh: true } :
                 vm.timing.cylinderTiming(cylinder, now);
             const misfire = liveFlag(vm, id);
-            if (!vm.instrumentLayout) cv.roundRect(start, row, cell, step - 6, 5, t.panelTop);
-            else {
-                if (index) cv.line(start + 7, row - 2, start + cell - 7, row - 2, 1, t.panelEdge);
-                if (misfire) cv.fillRect(start, row + 3, 3, step - 12, t.warn);
-            }
-            text(cv, 'C' + cylinder, start + 12, baseline, 46, 23, t.text, { font: 'bold' });
+            if (instrument && misfire) cv.fillRect(start, row + 3, 3, step - 12, t.warn);
             reading(cv, t, vm, id, start + misfires, baseline, 90, right,
                 misfire ? t.warn : t.accent);
             text(cv, fmt(timing.peak, 1), start + correction, baseline, 75, 28,
                 timing.fresh && timing.peak !== null ? t.accent : t.dim, right);
         });
     });
-    cv.line(left, bottom + 3, end, bottom + 3, 1, t.panelEdge);
-    text(cv, 'KNOCK FLAGS', (left + end) / 2, bottom + 23, end - left, 15, t.dim,
-        { align: 'center', font: 'bold' });
     knockIds.forEach((id, bank) => {
-        const cx = left + (cell + gap) * bank + cell / 2;
-        text(cv, 'DME ' + (2 - bank), cx - 10, bottom + 52, 65, 15, t.dim, { align: 'right' });
+        const start = x + left + (cell + gap) * bank;
         const flagged = liveFlag(vm, id);
-        if (vm.instrumentLayout && flagged) cv.fillRect(left + bank * (cell + gap), bottom + 34, 3, 22, t.warn);
-        reading(cv, t, vm, id, cx + 15, bottom + 54, 42, centered, flagged ? t.warn : t.accent);
+        if (instrument && flagged) cv.fillRect(start, y + bottom + 34, 3, 22, t.warn);
+        reading(cv, t, vm, id, start + cell / 2 + 15, y + bottom + 54, 42, centered, flagged ? t.warn : t.accent);
     });
 }
 
@@ -295,9 +303,8 @@ function draw(cv, t, vm, display) {
     const room = (instrument ? vm.contentRight - vm.contentLeft : cv.w) - 32 - gap * 2;
     const left = Math.round(room * (instrument ? 0.32 : 0.30)), middle = Math.round(room * (instrument ? 0.35 : 0.37));
     const now = Date.now(), seconds = vm.model.settings.trendSeconds;
-    if (trendsDue(now) || trendCache.model !== vm.model || trendCache.seconds !== seconds ||
-        trendCache.width !== room || trendCache.height !== h || trendCache.scale !== cv.textScale ||
-        trendCache.theme !== t.name || trendCache.instrument !== instrument) {
+    const key = ['status', instrument, room, h, cv.textScale, t.name, seconds].join('|');
+    const cache = layoutTrends(key, vm.model, now, display, () => {
         const readouts = [];
         const layer = makeLayer(left + gap + middle, h, (back) => {
             trendPanel(back, t, vm, 0, left, h, 'TEMPERATURES · °F', temperatures,
@@ -305,12 +312,10 @@ function draw(cv, t, vm, display) {
             trendPanel(back, t, vm, left + gap, middle, h, 'PRESSURES · PSI', pressures,
                 ['ACTUAL', 'TARGET'], [t.trace, t.target], now, readouts);
         }, cv.textScale);
-        clearTrends(display);
-        trendCache = { layer, readouts, model: vm.model, at: now, seconds, width: room, height: h,
-            scale: cv.textScale, theme: t.name, instrument };
-    }
-    cv.blit(trendCache.layer, pad, y);
-    for (const row of trendCache.readouts) {
+        return { layer, readouts };
+    });
+    cv.blit(cache.layer, pad, y);
+    for (const row of cache.readouts) {
         reading(cv, t, vm, row.id, pad + row.x, y + row.y, row.width, row.options || number,
             row.color, row.places, row.size || 24);
     }
@@ -318,10 +323,22 @@ function draw(cv, t, vm, display) {
 }
 // Alternate compositions use the same history refresh clock and display-layer lifetime.
 function layoutTrends(key, model, now, display, build) {
-    if (!trendsDue(now) && trendCache.layoutKey === key && trendCache.model === model) return trendCache;
+    const language = getLanguage();
+    const sameLayout = trendCache && trendCache.layoutKey === key && trendCache.model === model && trendCache.language === language;
+    if (sameLayout && !trendsDue(now)) return trendCache;
+    // A cold or silent source has only its initial gap marker. Its grid cannot scroll
+    // until at least one real point exists. Keep the normal refresh clock for live text.
+    const empty = gaugeIds.every((id) => {
+        const history = model.readings[id].history;
+        return !history.length || history.length === 1 && history[0].value === null;
+    });
+    if (sameLayout && empty && trendCache.empty) {
+        trendCache.at = now;
+        return trendCache;
+    }
     const next = build();
     clearTrends(display);
-    trendCache = Object.assign(next, { layoutKey: key, model, at: now });
+    trendCache = Object.assign(next, { layoutKey: key, model, language, at: now, empty });
     return trendCache;
 }
 

@@ -81,35 +81,45 @@ class Model {
         const cutoff = Date.now() - 600000;
         while (r.history.length && (r.history[0].at < cutoff || r.history.length > 1201)) r.history.shift();
     }
+    compareDisplay(route) {
+        return route.visible && (!this.displayed || this.displayed.size > 0);
+    }
     differsFromDisplay(d, next) {
         if (!this.displayed) return true;
         const prior = this.displayed.get(d.id);
-        return !!prior && (prior.state !== next.state || next.state === 'live' &&
+        if (!prior) return false;
+        const r = this.readings[d.id];
+        next = next || r.transport || r.decoded;
+        return prior.state !== next.state || next.state === 'live' &&
             (prior.value !== next.value || prior.unit !== next.unit || prior.sourceId !== next.sourceId ||
-                prior.lateral !== next.lateral || prior.longitudinal !== next.longitudinal));
+                prior.lateral !== next.lateral || prior.longitudinal !== next.longitudinal);
+    }
+    transportDirect(route, status) {
+        route.direct.forEach((d) => {
+            const r = this.readings[d.id];
+            r.transport = status;
+            this.gap(r);
+        });
     }
     transport(key, field, state, note) {
         const route = this.routes.get(field ? key + '/' + field : key);
         if (!route) return;
         const now = Date.now();
-        let redraw = false;
-        route.direct.forEach((d) => {
-            const r = this.readings[d.id];
-            r.transport = { state, note }; this.gap(r);
-            if (route.visible && this.differsFromDisplay(d, r.transport)) redraw = true;
-        });
+        this.transportDirect(route, { state, note });
+        const compare = this.compareDisplay(route);
+        let redraw = compare && route.direct.some((d) => this.differsFromDisplay(d));
         route.derived.forEach((d) => {
             const next = this.derivedValue(d, now);
             if (next.state !== 'live') this.gap(this.readings[d.id]);
-            if (route.visible && this.differsFromDisplay(d, next)) redraw = true;
+            if (compare && !redraw && this.differsFromDisplay(d, next)) redraw = true;
         });
         if (redraw) this.changed();
     }
-    receiveDirect(route, raw, arrivalKind, at, now) {
+    receiveDirect(route, raw, arrivalKind, at, now, validated) {
         route.direct.forEach((d) => {
             const r = this.readings[d.id];
             if (r.at && at - r.at > d.staleMs) this.gap(r);
-            const decoded = D.decode(d, raw);
+            const decoded = validated && validated.definition.id === d.id ? validated.decoded : D.decode(d, raw);
             if (d.tripCountId && (r.transport || now - r.at > d.staleMs ||
                 r.decoded.state !== decoded.state || r.decoded.value !== decoded.value)) {
                 // A cached count from the previous scope or unit cannot describe the new one.
@@ -120,36 +130,40 @@ class Model {
             this.record(d, r, at);
         });
     }
-    receive(key, field, raw, arrivalKind, at = Date.now()) {
+    receive(key, field, raw, arrivalKind, at = Date.now(), validated) {
         const route = this.routes.get(key + '/' + field);
         if (!route) return;
         const now = Date.now(), delivery = ++this.delivery;
-        this.receiveDirect(route, raw, arrivalKind, at, now);
+        this.receiveDirect(route, raw, arrivalKind, at, now, validated);
         this.updateDerived(now, route.derived, delivery);
-        if (route.visible) {
-            const differs = (d) => this.differsFromDisplay(d, this.readings[d.id].decoded);
+        if (this.compareDisplay(route)) {
+            const differs = (d) => this.differsFromDisplay(d);
             if (route.direct.some(differs) || route.derived.some(differs)) this.changed(field);
         }
     }
     receiveBatch(deliveries, at) {
-        // Publish a physical reply atomically. An ambient DID and five pressure DIDs
-        // in one frame must use the same reference, regardless of their wire order.
+        // Publish one reply or provider transition atomically. Pressure fields
+        // in the same frame must see the same reference and its final validity.
         const affected = new Set(), now = Date.now(), delivery = ++this.delivery;
         let redraw = false, visible = false;
-        const differs = (d) => this.differsFromDisplay(d, this.readings[d.id].decoded);
-        for (const { key, field, raw } of deliveries) {
+        const differs = (d) => this.differsFromDisplay(d);
+        for (const { key, field, raw, validated, transport } of deliveries) {
             const route = this.routes.get(key + '/' + field);
             if (!route) continue;
-            this.receiveDirect(route, raw, 'diagnostic', at, now);
+            if (transport) this.transportDirect(route, transport);
+            else this.receiveDirect(route, raw, 'diagnostic', at, now, validated);
             route.derived.forEach((d) => affected.add(d));
-            if (route.visible) {
+            if (!redraw && this.compareDisplay(route)) {
                 visible = true;
-                if (route.direct.some(differs)) redraw = true;
+                redraw = route.direct.some(differs);
             }
         }
-        const derived = this.derived.filter((d) => affected.has(d));
-        this.updateDerived(now, derived, delivery);
-        if (redraw || visible && derived.some(differs)) this.changed();
+        if (affected.size) {
+            const derived = this.derived.filter((d) => affected.has(d));
+            this.updateDerived(now, derived, delivery);
+            if (!redraw && visible) redraw = derived.some(differs);
+        }
+        if (redraw) this.changed();
     }
     boostFromDme() {
         if (!this.readings.boostAbsolute.collecting) return false;
@@ -187,11 +201,11 @@ class Model {
         if (d.id === 'gForce') { point.lateral = r.decoded.lateral; point.longitudinal = r.decoded.longitudinal; }
         r.breakNext = false;
     }
-    axlePower(d) {
+    axlePower(d, delivery) {
         const rear = d.id === 'rearPower';
         const split = this.state(definitionsById.rearTorqueShare, d.maxSkewMs);
         if (split.state === 'live') {
-            const engine = this.state(definitionsById.horsepower);
+            const engine = this.state(definitionsById.horsepower, Infinity, delivery);
             if (engine.state !== 'live') return { state: engine.state, note: 'Factory split requires fresh engine HP' };
             if (!withinSkew(this.readings, factoryPowerInputs, d.maxSkewMs)) {
                 return { state: 'stale', note: 'Engine HP and factory split arrived too far apart' };
@@ -217,7 +231,7 @@ class Model {
         const actual = this.state(definitionsById.gear);
         const gear = actual.state === 'live' ? actual : this.state(definitionsById.gearSelection);
         if (gear.state !== 'live' || gear.value < 1) return { state: 'unavailable', note: 'Rear estimate needs a reported forward gear' };
-        const engine = this.state(definitionsById.horsepower);
+        const engine = this.state(definitionsById.horsepower, Infinity, delivery);
         if (engine.state !== 'live') return { state: engine.state, note: 'Rear estimate needs fresh crankshaft power' };
         if (!withinSkew(this.readings, ['rpm', 'torque', 'lmvFrontTorque', 'gearboxOutputRpm'], d.maxSkewMs)) {
             return { state: 'stale', note: 'Engine and transfer-case inputs arrived too far apart' };
@@ -232,7 +246,7 @@ class Model {
         return axleEstimate(engine.value - frontHp, rearShaftInputs,
             'Crankshaft HP less estimated front HP, assuming low converter slip and negligible drivetrain losses');
     }
-    derivedValue(d, now) {
+    derivedValue(d, now, delivery) {
         const r = this.readings[d.id];
         if (!r.collecting) return { state: r.at ? 'stale' : 'waiting', note: 'Collection paused outside this page' };
         if (d.historyDistance) return tripComputer.historyDistance(this, d.dependsOn);
@@ -285,7 +299,7 @@ class Model {
             const boost = d.id === 'boost';
             for (const id of d.dependsOn) {
                 if (boost && !this.settings.boostSeen.includes(id)) continue;
-                const source = definitionsById[id], value = this.state(source);
+                const source = definitionsById[id], value = this.state(source, Infinity, delivery);
                 if (value.state === 'live' && Number.isFinite(value.value) && value.unit === d.unit) {
                     return Object.assign({}, value, { sourceId: id,
                         quality: source.name + ': ' + (value.quality || source.notes) });
@@ -296,7 +310,7 @@ class Model {
                 'No fresh supported ' + (d.page === 'fuel' ? 'trip computer' : 'temperature') + ' source: ' +
                     d.dependsOn.map((id) => definitionsById[id].name + ' (' + this.state(definitionsById[id]).state + ')').join(', ') };
         }
-        if (d.id === 'frontPower' || d.id === 'rearPower') return this.axlePower(d);
+        if (d.id === 'frontPower' || d.id === 'rearPower') return this.axlePower(d, delivery);
         if (d.id === 'exhaust' || d.id === 'gForce') {
             const ids = d.dependsOn, a = this.readings[ids[0]], b = this.readings[ids[1]];
             const first = this.state(definitionsById[ids[0]]), second = this.state(definitionsById[ids[1]]);
@@ -347,7 +361,7 @@ class Model {
                 const input = this.readings[id];
                 r.raw[id] = { value: input.raw, receivedAt: input.at || null };
             }
-            r.decoded = this.derivedValue(d, now);
+            r.decoded = this.derivedValue(d, now, delivery);
             if (r.sourceId !== r.decoded.sourceId) { this.gap(r); r.sourceId = r.decoded.sourceId; }
             if (r.decoded.state !== 'live') { this.gap(r); return; }
             let measures = r.decoded.sampleInputs || d.dependsOn;
@@ -358,13 +372,14 @@ class Model {
             let at = 0, freshAt = null;
             for (const id of measures) {
                 const input = this.readings[id];
-                at = Math.max(at, input.at);
+                // A selected derived input may itself have been recomputed from
+                // a retained measurement, without advancing its sample clock.
+                at = Math.max(at, input.lastValid ? input.lastValid.at : input.at);
                 if (delivery && input.delivery === delivery) freshAt = input.at;
             }
             // References, unit reports and source selection can change the
             // displayed value of an existing measurement without delivering one.
             if (freshAt === null) {
-                r.at = at;
                 if (!r.lastValid || r.lastValid.at !== at || r.lastValid.value !== r.decoded.value) this.retain(d, r, at);
                 return;
             }
@@ -374,10 +389,13 @@ class Model {
             this.record(d, r, freshAt);
         });
     }
-    state(d, maxAgeMs = Infinity) {
+    state(d, maxAgeMs = Infinity, delivery) {
         const r = this.readings[d.id], now = Date.now();
         if (r.transport) return Object.assign({}, r.transport, { value: r.lastValid && r.lastValid.value, retained: !!r.lastValid });
         if (d.dependsOn) {
+            // A dependent in this same physical delivery can use the value just recorded
+            // upstream. Independent reads (including draws) still check age and fallback.
+            if (delivery && r.delivery === delivery) return r.decoded;
             const derived = this.derivedValue(d, now);
             return derived.state === 'live' ? derived : Object.assign({}, derived,
                 { value: r.lastValid && r.lastValid.value, retained: !!r.lastValid });

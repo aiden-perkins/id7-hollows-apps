@@ -2,7 +2,7 @@
 
 class SampleVisit {
     constructor(page, ids, start) {
-        this.page = page; this.start = start; this.nextFrameAt = start; this.draws = 0;
+        this.page = page; this.start = start; this.draws = 0;
         this.gauges = new Map();
         for (const id of ids) {
             this.gauges.set(id, { count: 0, first: null, last: null, max: 0, late: 0, gaps: new Map() });

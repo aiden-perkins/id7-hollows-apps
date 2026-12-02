@@ -43,19 +43,35 @@ class Services {
         this.ctx = ctx; this.model = model; this.signals = ctx.signals;
         this.connections = {}; this.closed = false; this.ids = [];
         this.keepPedal = false;
+        this.activeDefinitions = [];
+        this.setupQueue = [];
         this.setupTail = Promise.resolve();
         this.diagnostic = new DiagnosticServices(ctx, model);
     }
     alive(c) { return !this.closed && !c.closed && this.connections[c.key] === c; }
-    setup(c, operation) {
-        // proxy/on/onAvailable share the kit's urgent lane with TASU sends.
-        // Submit one ordinary setup at a time so a cold tab cannot fill that lane.
-        const job = this.setupTail.then(() => {
-            if (!this.alive(c)) throw new Error('Connection closed before native setup');
-            return operation();
+    setup(c, operation, field) {
+        // Submit one setup at a time to the kit's shared native lane. Choose at
+        // dispatch so a tab change also reprioritizes work that is already queued.
+        const queue = this.setupQueue;
+        // Availability unlocks getters. A notification-only field needs its
+        // first subscription before it can deliver any readings.
+        const firstAttempt = field ? c.subscriptions.get(field).attempts === 1 : !c.retry;
+        const startsReadings = c.proxy && (!field || !c.def.fields[field].read);
+        const result = new Promise((resolve, reject) => queue.push({ c, field, firstAttempt, startsReadings, operation, resolve, reject }));
+        this.setupTail = this.setupTail.then(async () => {
+            const visible = (job) => {
+                const options = job.field ? job.c.def.fields[job.field] : job.c.def;
+                return job.firstAttempt && options && options.visible;
+            };
+            let index = queue.findIndex((job) => job.startsReadings && visible(job));
+            if (index < 0) index = queue.findIndex(visible);
+            const [job] = queue.splice(Math.max(0, index), 1);
+            try {
+                if (!this.alive(job.c)) throw new Error('Connection closed before native setup');
+                job.resolve(await job.operation());
+            } catch (error) { job.reject(error); }
         });
-        this.setupTail = job.catch(() => {});
-        return job;
+        return result;
     }
     dispose(c) {
         clearTimeout(c.retryTimer);
@@ -101,8 +117,11 @@ class Services {
     reconnect(c) {
         this.dispose(c);
         c.retryTimer = setTimeout(() => {
-            if (!this.closed && this.connections[c.key] === c && Object.keys(c.def.fields).length) this.open(c.def);
+            if (!this.closed && this.connections[c.key] === c && Object.keys(c.def.fields).length) this.open(c.def, true);
         }, 5000);
+    }
+    refreshDiagnostics(page) {
+        this.diagnostic.activate(this.activeDefinitions, page);
     }
     activate(ids, force, page, statusIds = []) {
         if (this.closed) return;
@@ -114,10 +133,10 @@ class Services {
         const requested = D.definitions.filter((d) => foreground.has(d.id) || status.has(d.id) ||
             this.keepPedal && d.id === 'acceleratorNative');
         this.ids = requested.map((d) => d.id);
-        const visible = statusInBackground ? foreground : new Set([...foreground, ...status]);
-        this.model.activate(this.ids, page === 'background' ? [] : visible);
+        const visible = page === 'background' ? new Set() : statusInBackground ? foreground : new Set([...foreground, ...status]);
+        this.model.activate(this.ids, visible);
         const wanted = {};
-        const active = requested.map((d) => {
+        this.activeDefinitions = requested.map((d) => {
             if (page === 'driving' && foreground.has(d.id)) {
                 if (drivingFast.has(d.id)) return Object.assign({}, d, { pollMs: FAST_POLL_MS, focusedFast: true });
                 const period = drivingPeriod(d);
@@ -138,15 +157,19 @@ class Services {
             }
             return d;
         });
-        this.diagnostic.activate(active.filter((d) => d.diag), page);
-        active.filter((d) => d.source && !d.diag).forEach((d) => {
+        this.refreshDiagnostics(page);
+        this.activeDefinitions.filter((d) => d.source && !d.diag).forEach((d) => {
             const key = D.sourceKey(d);
             if (!wanted[key]) wanted[key] = { key, iface: D.IF[d.source], instance: d.instance || '1', fields: {} };
             const fields = wanted[key].fields, field = fields[d.field];
+            const fieldVisible = visible.has(d.id);
+            if (fieldVisible) wanted[key].visible = true;
             const pollMs = tyreField(d) ? Math.max(5000, d.pollMs || 0) : d.pollMs || FAST_POLL_MS;
             if (!field) {
-                fields[d.field] = { read: !!d.read, pollMs, sampleMs: d.sampleMs || 0, pedal: d.id === 'acceleratorNative' };
+                fields[d.field] = { read: !!d.read, pollMs, sampleMs: d.sampleMs || 0,
+                    visible: fieldVisible, pedal: d.id === 'acceleratorNative' };
             } else {
+                field.visible = field.visible || fieldVisible;
                 field.read = field.read || !!d.read;
                 field.pollMs = Math.min(field.pollMs, pollMs);
                 field.sampleMs = Math.min(field.sampleMs, d.sampleMs || 0);
@@ -167,6 +190,7 @@ class Services {
                     if (current.sampleMs < previous.sampleMs) previous.publishAt = 0;
                     fields[field] = Object.assign(previous, current);
                 });
+                c.def.visible = !!(next && next.visible);
                 c.def.fields = fields;
                 clearTimeout(c.pollTimer); c.wakeAt = Infinity;
                 if (c.ready && c.proxy) this.subscribe(c);
@@ -175,8 +199,8 @@ class Services {
         });
         Object.keys(wanted).forEach((key) => { if (!this.connections[key]) this.open(wanted[key]); });
     }
-    async open(def) {
-        const c = { key: def.key, def, proxy: null, closed: false, available: false, ready: false,
+    async open(def, retry = false) {
+        const c = { key: def.key, def, retry, proxy: null, closed: false, available: false, ready: false,
             reads: {}, subscriptions: new Map(), epoch: 0, pollTimer: null, wakeAt: Infinity };
         this.connections[c.key] = c;
         this.model.transport(c.key, null, 'waiting', 'Connecting to vehicle provider');
@@ -210,7 +234,6 @@ class Services {
                 if (this.alive(c) && !c.available) this.model.transport(c.key, null, 'unavailable', 'No provider announcement received');
             }, 5000);
             c.ready = true;
-            this.fetch(c);
             await this.subscribe(c);
         } catch (e) {
             if (!this.alive(c)) return;
@@ -225,14 +248,21 @@ class Services {
         while (this.alive(c)) {
             const now = Date.now();
             const fields = Object.keys(c.def.fields);
-            const field = fields.find((name) => {
-                const attempt = c.subscriptions.get(name);
-                return !attempt || attempt.retryAt <= now;
-            });
+            const untried = fields.filter((name) => !c.subscriptions.has(name));
+            let field = untried.find((name) => c.def.fields[name].visible && !c.def.fields[name].read) ||
+                untried.find((name) => c.def.fields[name].visible) || untried[0];
             if (!field) {
-                const next = fields.reduce((at, name) => Math.min(at, c.subscriptions.get(name).retryAt), Infinity);
-                if (Number.isFinite(next)) c.subscriptionTimer = setTimeout(() => this.subscribe(c), Math.max(0, next - now));
-                break;
+                // Oldest retry first. Several silent fields must not repeatedly
+                // take the place of a later field on the same proxy.
+                let next = Infinity;
+                for (const name of fields) {
+                    const at = c.subscriptions.get(name).retryAt;
+                    if (at < next) { next = at; field = name; }
+                }
+                if (next > now) {
+                    if (Number.isFinite(next)) c.subscriptionTimer = setTimeout(() => this.subscribe(c), next - now);
+                    break;
+                }
             }
             const subscription = c.subscriptions.get(field) || { attempts: 0, active: 0 };
             c.subscriptions.set(field, subscription);
@@ -255,7 +285,7 @@ class Services {
                         if (subscription.active === attempt && options && (c.available || options.pedal)) this.notification(c, field, raw);
                     }, this.ctx.log);
                     return deadline(Promise.resolve(subscribing).then(installed), 2000, field + ' subscription');
-                });
+                }, field);
             } catch (e) {
                 if (subscription.active) continue;
                 subscription.retryAt = Date.now() + 5000;
@@ -278,8 +308,8 @@ class Services {
         }, Math.max(0, at - Date.now()));
         if (c.pollTimer.unref) c.pollTimer.unref();
     }
-    publish(c, field, raw, kind, at) {
-        const options = c.def.fields[field], now = Date.now();
+    publish(c, field, raw, kind, at, now = at) {
+        const options = c.def.fields[field];
         if (options.sampleMs) {
             const slot = options.publishAt || now;
             if (slot <= now) options.publishAt = now + options.sampleMs - (now - slot) % options.sampleMs;
@@ -296,13 +326,13 @@ class Services {
             if (!raw || typeof raw !== 'object') return;
             if (c.waitTimer) { clearTimeout(c.waitTimer); c.waitTimer = null; }
         }
-        options.notifiedAt = now;
         if (options.read) {
+            const op = c.reads[field];
+            options.notifiedAt = now;
             options.nextAt = now + options.pollMs;
-            if (c.proxy) this.wakeAt(c, options.nextAt);
+            if (op) { op.notified = true; op.notification = raw; }
+            else if (c.proxy) this.wakeAt(c, options.nextAt);
         }
-        const op = c.reads[field];
-        if (op) { op.notified = true; op.notification = raw; }
         if (now < options.publishAt) {
             // One newest real delivery per slow-gauge interval, including the last
             // change before the provider falls quiet. Keep its vehicle arrival time.
@@ -321,7 +351,7 @@ class Services {
         const release = () => {
             if (c.reads[field] !== op) return;
             delete c.reads[field];
-            this.fetch(c);
+            if (this.alive(c) && c.def.fields[field]) this.fetchField(c, field, Date.now());
         };
         // The kit's watch() dispatches field getters from setImmediate. A pending
         // asynchronous getValue must not hold the native setup / TASU method queue.
@@ -361,17 +391,18 @@ class Services {
     fetch(c) {
         if (!this.alive(c)) return;
         const now = Date.now();
-        Object.keys(c.def.fields).forEach((field) => {
-            const options = c.def.fields[field], pending = options.pending;
-            if (pending) {
-                if (now < options.publishAt) this.wakeAt(c, options.publishAt);
-                else this.publish(c, field, pending.raw, 'notification', pending.at);
-            }
-            if (!c.available || !c.ready || !options.read || c.reads[field]) return;
-            const at = Math.max(options.nextAt || 0, options.notifiedAt ? options.notifiedAt + options.pollMs : 0);
-            if (at <= now) this.read(c, field).catch(() => {});
-            else this.wakeAt(c, at);
-        });
+        Object.keys(c.def.fields).forEach((field) => this.fetchField(c, field, now));
+    }
+    fetchField(c, field, now) {
+        const options = c.def.fields[field], pending = options.pending;
+        if (pending) {
+            if (now < options.publishAt) this.wakeAt(c, options.publishAt);
+            else this.publish(c, field, pending.raw, 'notification', pending.at, now);
+        }
+        if (!c.available || !options.read || c.reads[field]) return;
+        const at = Math.max(options.nextAt || 0, options.notifiedAt ? options.notifiedAt + options.pollMs : 0);
+        if (at <= now) this.read(c, field).catch(() => {});
+        else this.wakeAt(c, at);
     }
     async snapshot(d) {
         const c = this.connections[D.sourceKey(d)];

@@ -1,5 +1,5 @@
 'use strict';
-const { PEDAL_COLORS, temperatureColor, text, get, calibrated, fmt } = require('./instruments');
+const { PEDAL_COLORS, temperatureColor, text, fittedText, get, calibrated, fmt } = require('./instruments');
 const { layer } = require('./kit/gauges');
 const { drawCoupe } = require('./coupe');
 
@@ -51,8 +51,19 @@ function gMeter(cv, t, vm, box) {
         }
     }, cv.textScale);
     cv.blit(grid, cx - center, cy - center);
+    const force = physical(vm, 'gForce', 'g');
+    const lateral = physical(vm, 'gLat', 'g'), longitudinal = physical(vm, 'gLong', 'g');
+    const live = force.live && lateral.live && longitudinal.live;
+    // A held marker uses one combined sample rather than mixing old and fresh axes.
+    const point = live ? { value: force.value, lateral: lateral.value, longitudinal: longitudinal.value } :
+        vm.model.readings.gForce.lastValid;
+    let marker = null;
+    if (point && Number.isFinite(point.value) && Number.isFinite(point.lateral) && Number.isFinite(point.longitudinal)) {
+        const scale = radius / Math.max(1.5, point.value);
+        marker = { x: cx - point.lateral * scale, y: cy - point.longitudinal * scale };
+    }
     const history = vm.model.readings.gForce.history;
-    let start = history.length, previousAt = null, previousX, previousY;
+    let start = history.length, previousAt = null, previousX, previousY, previousUnderMarker;
     while (start > 0 && history[start - 1].at >= cutoff) start--;
     for (let i = start; i < history.length; i++) {
         const point = history[i];
@@ -62,22 +73,15 @@ function gMeter(cv, t, vm, box) {
         }
         const scale = radius / Math.max(1.5, point.value);
         const x = cx - point.lateral * scale, y = cy - point.longitudinal * scale;
-        if (previousAt !== null && point.at - previousAt <= vm.model.definitions.gForce.staleMs) {
+        // Repeated stationary points are entirely covered by the opaque marker.
+        const underMarker = marker && x === marker.x && y === marker.y;
+        if (previousAt !== null && !(previousUnderMarker && underMarker) && point.at - previousAt <= vm.model.definitions.gForce.staleMs) {
             const alpha = Math.round(220 * (1 - (now - previousAt) / G_TRAIL_MS));
             cv.line(previousX, previousY, x, y, 3, t.accent2 + alpha.toString(16).padStart(2, '0'));
         }
-        previousAt = point.at; previousX = x; previousY = y;
+        previousAt = point.at; previousX = x; previousY = y; previousUnderMarker = underMarker;
     }
-    const force = physical(vm, 'gForce', 'g');
-    const lateral = physical(vm, 'gLat', 'g'), longitudinal = physical(vm, 'gLong', 'g');
-    const live = force.live && lateral.live && longitudinal.live;
-    // A held marker uses one combined sample rather than mixing old and fresh axes.
-    const point = live ? { value: force.value, lateral: lateral.value, longitudinal: longitudinal.value } :
-        vm.model.readings.gForce.lastValid;
-    if (point && Number.isFinite(point.value) && Number.isFinite(point.lateral) && Number.isFinite(point.longitudinal)) {
-        const scale = radius / Math.max(1.5, point.value);
-        cv.circle(cx - point.lateral * scale, cy - point.longitudinal * scale, 7, live ? t.accent2 : t.dim);
-    }
+    if (marker) cv.circle(marker.x, marker.y, 7, live ? t.accent2 : t.dim);
     const peaks = ['gLat', 'gLong'].map((id) => {
         const reading = vm.model.readings[id];
         return fmt(Number.isFinite(reading.min) && Number.isFinite(reading.max) ?
@@ -125,8 +129,7 @@ function wheel(cv, t, x, y, cosine, sine, scale) {
 }
 function centeredNumber(cv, shown, x, y, width, maxSize, color) {
     const opts = { align: 'center', font: 'num' };
-    const size = Math.min(maxSize, maxSize * width / Math.max(1, cv.textWidth(shown, maxSize, opts)));
-    text(cv, shown, x, y, width, size, color, opts);
+    fittedText(cv, shown, x, y, width, maxSize, color, opts);
 }
 function drawDamperPair(cv, t, vm, wheelId, cx, top, width, height, headingY) {
     const barWidth = Math.min(14, Math.round(height / 3)), barOffset = (barWidth + 6) / 2;
@@ -172,8 +175,7 @@ function wheelData(cv, t, vm, wheelId, x, y) {
             return;
         }
         const shown = value + ' ' + field.label;
-        const size = Math.min(26, 26 * 108 / Math.max(1, cv.textWidth(shown, 26, options)));
-        text(cv, shown, x, baseline, 108, size, color, options);
+        fittedText(cv, shown, x, baseline, 108, 26, color, options);
     });
 }
 function progress(cv, t, cx, y, end, value, color, thickness) {

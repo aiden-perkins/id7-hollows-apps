@@ -1,5 +1,6 @@
 'use strict';
 const { makeLayer } = require('./kit/record');
+const { layer } = require('./kit/gauges');
 const { fmt, text } = require('./instruments');
 const { pageBox, rows, columns, inset } = require('./layout_geometry');
 const { temperatures, pressures, sparkline, layoutTrends, reading, combustionPanel,
@@ -84,36 +85,40 @@ function trendGroup(cv, t, vm, box, isPressure, groups, now, values) {
 function cylinderStrip(cv, t, vm, box) {
     const now = Date.now();
     columns(box, [1, 1]).forEach((bank, i) => {
-        cv.roundRect(bank.x, bank.y, bank.w, bank.h, 7, t.panelBottom);
-        const b = inset(bank, 14, 4), labelW = 133;
+        const b = inset({ x: 0, y: 0, w: bank.w, h: bank.h }, 14, 4), labelW = 133;
         const cells = columns({ x: b.x + labelW, y: b.y, w: b.w - labelW, h: b.h }, [1, 1, 1, 1], 5);
         const head = b.y + 22, first = b.y + b.h * 0.57, last = b.y + b.h - 6;
-        text(cv, 'DME ' + (2 - i), b.x, head, 58, 19, t.text, bold);
-        text(cv, 'Knock', b.x + 62, head, 48, 15, t.dim);
+        const background = layer(['combustion-strip', t.name, bank.w, bank.h, i].join('|'), bank.w, bank.h, (back) => {
+            back.roundRect(0, 0, bank.w, bank.h, 7, t.panelBottom);
+            text(back, 'DME ' + (2 - i), b.x, head, 58, 19, t.text, bold);
+            text(back, 'Knock', b.x + 62, head, 48, 15, t.dim);
+            text(back, 'Misfires', b.x, first, labelW - 5, 17, t.dim);
+            text(back, 'Peak corr. °', b.x, last, labelW - 5, 17, t.dim);
+            cells.forEach((c, j) => {
+                back.fillRect(c.x, b.y + 1, c.w, b.h - 1, t.panelTop);
+                text(back, 'C' + cylinderRows[j][i], c.x + c.w / 2, head, c.w, 18, t.text, center);
+            });
+        }, cv.textScale);
+        cv.blit(background, bank.x, bank.y);
         const knock = knockIds[i];
-        reading(cv, t, vm, knock, b.x + labelW - 4, head, 32, right, liveFlag(vm, knock) ? t.warn : t.accent, 0, 20);
-        text(cv, 'Misfires', b.x, first, labelW - 5, 17, t.dim);
-        text(cv, 'Peak corr. °', b.x, last, labelW - 5, 17, t.dim);
+        reading(cv, t, vm, knock, bank.x + b.x + labelW - 4, bank.y + head, 32, right, liveFlag(vm, knock) ? t.warn : t.accent, 0, 20);
         cells.forEach((c, j) => {
-            const cylinder = cylinderRows[j][i], id = 'misfire' + cylinder, cx = c.x + c.w / 2;
-            cv.fillRect(c.x, b.y + 1, c.w, b.h - 1, t.panelTop);
-            text(cv, 'C' + cylinder, cx, head, c.w, 18, t.text, center);
-            reading(cv, t, vm, id, cx, first, c.w - 4, { font: 'num', align: 'center' },
+            const cylinder = cylinderRows[j][i], id = 'misfire' + cylinder, cx = bank.x + c.x + c.w / 2;
+            reading(cv, t, vm, id, cx, bank.y + first, c.w - 4, { font: 'num', align: 'center' },
                 liveFlag(vm, id) ? t.warn : t.accent, 0, 24);
             const timing = vm.demo ? { peak: demoCorrection(vm, cylinder), fresh: true } : vm.timing.cylinderTiming(cylinder, now);
-            text(cv, fmt(timing.peak, 1), cx, last, c.w - 4, 23,
+            text(cv, fmt(timing.peak, 1), cx, bank.y + last, c.w - 4, 23,
                 timing.fresh && timing.peak !== null ? t.accent : t.dim, { font: 'num', align: 'center' });
         });
     });
 }
 
 function draw(cv, t, vm, layout, display) {
-    const page = pageBox(vm), now = Date.now(), local = { x: 0, y: 0, w: page.w, h: page.h };
-    const boxes = regions(layout, local);
+    const page = pageBox(vm), now = Date.now();
     const key = [layout, page.w, page.h, cv.textScale, t.name, vm.model.settings.trendSeconds].join('|');
     const cache = layoutTrends(key, vm.model, now, display, () => {
-        const values = [];
-        // Cache only the chart area. The cylinder strip and all numeric readings remain live.
+        const values = [], boxes = regions(layout, { x: 0, y: 0, w: page.w, h: page.h });
+        // Keep this history layer within the chart area. All numeric readings remain live.
         const x = Math.min(boxes.temp.x, boxes.pressure.x), y = Math.min(boxes.temp.y, boxes.pressure.y);
         const w = Math.max(boxes.temp.x + boxes.temp.w, boxes.pressure.x + boxes.pressure.w) - x;
         const h = Math.max(boxes.temp.y + boxes.temp.h, boxes.pressure.y + boxes.pressure.h) - y;
@@ -122,13 +127,13 @@ function draw(cv, t, vm, layout, display) {
                 trendGroup(back, t, vm, { x: b.x - x, y: b.y - y, w: b.w, h: b.h }, pressure, groups, now, values);
             }
         }, cv.textScale);
-        return { layer, values, x, y };
+        return { layer, values, x, y, cylinders: boxes.cylinders, strip: boxes.strip };
     });
     const x = page.x + cache.x, y = page.y + cache.y;
     cv.blit(cache.layer, x, y);
     for (const v of cache.values) reading(cv, t, vm, v.id, x + v.x, y + v.y, v.w, v.options, v.color, v.places, v.size);
-    const c = boxes.cylinders, bank = { x: page.x + c.x, y: page.y + c.y, w: c.w, h: c.h };
-    if (boxes.strip) cylinderStrip(cv, t, vm, bank);
+    const c = cache.cylinders, bank = { x: page.x + c.x, y: page.y + c.y, w: c.w, h: c.h };
+    if (cache.strip) cylinderStrip(cv, t, vm, bank);
     else combustionPanel(cv, t, vm, bank.x, bank.y, bank.w, bank.h);
 }
 

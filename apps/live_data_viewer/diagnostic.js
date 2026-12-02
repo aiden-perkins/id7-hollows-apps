@@ -180,10 +180,15 @@ class DiagnosticServices {
         group.entries[0].config = c;
         group.payloadBytes = undefined; group.batchAfter = 0; group.lastMalformedAt = undefined;
     }
-    _status(group, state, note) {
-        group.entries.forEach(({ d }) => this.model.transport(D.sourceKey(d), d.field, state, note));
+    _status(group, state, note, deliveries) {
+        group.entries.forEach(({ d }) => this._fieldStatus(d, state, note, deliveries));
     }
-    _statusAll(state, note) { this.groups.forEach((group) => this._status(group, state, note)); }
+    _statusAll(state, note) {
+        // One availability event affects every active DID on this provider.
+        const deliveries = [];
+        this.groups.forEach((group) => this._status(group, state, note, deliveries));
+        if (deliveries.length) this.model.receiveBatch(deliveries, Date.now());
+    }
     _live(link) { return !this.closed && this.link === link && !link.closed; }
     _current(op) {
         return this._live(op.link) && this.pending.get(op.target) === op && op.epoch === op.link.epoch &&
@@ -420,15 +425,19 @@ class DiagnosticServices {
         }
         if (this.pending.size >= (this.liveGauges ? this.readWindow : 1)) return;
         const needBoost = this.groups.length && this.model.boostFromDme();
+        let nextAt = Infinity;
         const groups = this.groups.filter((group) => {
             if (this.pending.has(group.target)) return false;
             const wanted = (!group.boost || needBoost) && group.entries.some(({ d }) =>
                 !d.fallbackFor || this.model.state(this.model.definitions[d.fallbackFor], d.fallbackMaxAgeMs).state !== 'live');
-            if (!wanted && group.batchCheck) this._checkBatchMember(group, false);
+            if (!wanted) {
+                // A primary notification can go quiet. In-flight ECUs have their
+                // own reply/deadline wakeup and do not need this fallback timer.
+                nextAt = now + FAST_POLL_MS;
+                if (group.batchCheck) this._checkBatchMember(group, false);
+            }
             return wanted;
         });
-        // Recheck notification-backed fallbacks when their primary source goes quiet.
-        let nextAt = groups.length < this.groups.length ? now + FAST_POLL_MS : Infinity;
         const dueAt = (group) => {
             const target = this.liveGauges && this.targets.get(group.target);
             // On a serial-only link, start a footer read in time for its reply
@@ -504,16 +513,16 @@ class DiagnosticServices {
         const due = footerDue || background || fast || timed;
         if (due) {
             if (background) this.preferTiming = true;
-            this._request(due, this._dueBatch(due, groups, now));
+            this._request(due, this._dueBatch(due, groups, now, dueAt), groups);
         } else if (Number.isFinite(nextAt)) this._schedule(nextAt - now);
     }
     _payloadFits(group, length) {
         return Number.isSafeInteger(length) && group.entries.every(({ config: c }) =>
             length >= requiredPayload(c) && (c.exactBytes === undefined || length === c.exactBytes));
     }
-    _dueBatch(first, groups, now) {
+    _dueBatch(first, groups, now, dueAt) {
         const same = groups.filter((g) => g !== first && g.sid === first.sid && g.target === first.target &&
-            identifier(g) === identifier(first) && g.nextAt <= now);
+            identifier(g) === identifier(first) && dueAt(g) <= now);
         if (first.sid !== 0x22 || first.batchCheck || first.payloadBytes === undefined ||
             same.some((g) => g.batchCheck || g.payloadBytes !== first.payloadBytes)) {
             // A single identifier can validate several independent field decoders,
@@ -525,12 +534,12 @@ class DiagnosticServices {
         const maxDids = target && target.maxDids || MAX_DIDS, maxBytes = target && target.maxBytes || Infinity;
         let bytes = 3 + first.payloadBytes; // Positive SID, first echoed DID and data.
         const peers = groups.filter((g) => !g.batchCheck && batchPeer(first, g, this.liveGauges) &&
-            (g.nextAt <= now || this.statusPage && !first.focusedFast && g.focusedFast && target &&
+            (dueAt(g) <= now || this.statusPage && !first.focusedFast && g.focusedFast && target &&
                 g.nextAt <= now + Math.min(FAST_POLL_MS, target.elapsed || 0)));
         const priority = (g) => {
             // Spare bytes in an already necessary read can sample a pressure whose
             // next slot falls inside this round trip. Every due field goes first.
-            if (g.nextAt > now) return -1;
+            if (dueAt(g) > now) return -1;
             // Spend a slot on an overdue slower DID before it misses another period.
             // This matters when the ECU accepts only two or three identifiers.
             if (this.liveGauges && !g.focusedFast && now - g.nextAt >= g.pollMs / 2 &&
@@ -607,7 +616,7 @@ class DiagnosticServices {
         if (delivered && check.limit) check.target.maxDids = Math.min(check.target.maxDids || MAX_DIDS, check.count - 1);
         check.groups.forEach((g) => { g.batchCheck = null; });
     }
-    _request(group, groups) {
+    _request(group, groups, eligible) {
         groups = groups || [group];
         const link = this.link, diag = link.diag;
         // Several gauges can select different fields of one DID. Request it once and
@@ -618,7 +627,17 @@ class DiagnosticServices {
         const requestMs = group.timing ? group.timeoutMs : group.control ? REQUEST_MS :
             group.focusedFast && !this.statusPage ? FAST_REQUEST_MS : STATUS_REQUEST_MS;
         const queuedAt = Date.now();
-        const op = { link, target: group.target, group, groups, batch, widths, requestMs, queueUntil: queuedAt + QUEUE_WAIT_MS, startedAt: null,
+        // Another decoder of a requested identifier can become due while the
+        // ECU is answering. Keep only peers eligible under this page's source
+        // priorities; recovery probes still require their individual packet.
+        const aliases = eligible && eligible.filter((peer) => {
+            if (peer.target !== group.target || peer.sid !== group.sid || groups.includes(peer)) return false;
+            const did = identifier(peer);
+            if (!batch) return did === identifier(group);
+            return !peer.batchCheck && !(peer.batchAfter > queuedAt) && widths.has(did) &&
+                (peer.payloadBytes === undefined || peer.payloadBytes === widths.get(did));
+        });
+        const op = { link, target: group.target, group, groups, aliases, batch, widths, requestMs, queueUntil: queuedAt + QUEUE_WAIT_MS, startedAt: null,
             generation: this.generation, epoch: link.epoch, expiresAt: null,
             depth: 1, shared: false,
             sent: false, dispatched: false, sendSettled: false, accepted: false, answer: null, done: false, timer: null };
@@ -627,9 +646,13 @@ class DiagnosticServices {
         if (exclusive(group)) this.exclusive = op;
         const echo = group.sid === 0x23 ? [] : group.sid === 0x2C || group.control && group.sid === 0x2F ? params.slice(0, 3) : params;
         const answer = (result) => {
+            const receivedAt = Date.now();
             if (op.done || op.answer || !op.dispatched || this.pending.get(op.target) !== op || !this._live(op.link) ||
-                Date.now() >= op.expiresAt) return;
-            result.receivedAt = Date.now(); op.answer = result;
+                receivedAt >= op.expiresAt) return;
+            result.receivedAt = receivedAt; op.answer = result;
+            // The ECU answered in time. A pending native send acknowledgement
+            // has its own deadline and must still accept the request to publish.
+            clearTimeout(op.timer);
             if (op.accepted) this._finish(op, result.error, result);
         };
         op.answerWith = answer;
@@ -682,30 +705,35 @@ class DiagnosticServices {
             else this._finish(op, { state: 'error', kind: error && error.kind || 'send', note: error && error.message || String(error) });
         });
     }
+    _fieldStatus(d, state, note, deliveries) {
+        const key = D.sourceKey(d), field = d.field;
+        if (deliveries) deliveries.push({ key, field, transport: { state, note } });
+        else this.model.transport(key, field, state, note);
+    }
     _deliver(group, reply, deliveries, at) {
         const base = 1 + group.params.length;
         let delivered = false;
         group.entries.forEach(({ d, config: c }) => {
             const required = base + requiredPayload(c);
             if (c.exactBytes !== undefined && reply.uds.length !== base + c.exactBytes) {
-                this.model.transport(D.sourceKey(d), d.field, 'invalid', 'Unexpected diagnostic payload length: expected exactly ' + c.exactBytes + ' bytes');
+                this._fieldStatus(d, 'invalid', 'Unexpected diagnostic payload length: expected exactly ' + c.exactBytes + ' bytes', deliveries);
                 return;
             }
             if (reply.uds.length < required) {
-                this.model.transport(D.sourceKey(d), d.field, 'invalid', 'Short diagnostic response: expected at least ' + required + ' bytes');
+                this._fieldStatus(d, 'invalid', 'Short diagnostic response: expected at least ' + required + ' bytes', deliveries);
                 return;
             }
             const validity = c.validAt === undefined ? null : reply.uds[base + c.validAt];
             if (c.validAt !== undefined && !c.validValues.includes(c.validMask === undefined ? validity : validity & c.validMask)) {
-                this.model.transport(D.sourceKey(d), d.field, 'unavailable', 'Diagnostic validity byte at payload offset ' +
-                    c.validAt + ' is 0x' + hex(reply.uds[base + c.validAt]));
+                this._fieldStatus(d, 'unavailable', 'Diagnostic validity byte at payload offset ' +
+                    c.validAt + ' is 0x' + hex(validity), deliveries);
                 return;
             }
             if (c.qualityAt !== undefined) {
                 const quality = reply.uds[base + c.qualityAt];
                 if (quality <= 50 || quality > 100) {
-                    this.model.transport(D.sourceKey(d), d.field, 'unavailable', 'Wheel signal quality ' + quality +
-                        '%: no signal, weak signal or invalid quality'); return;
+                    this._fieldStatus(d, 'unavailable', 'Wheel signal quality ' + quality +
+                        '%: no signal, weak signal or invalid quality', deliveries); return;
                 }
             }
             let value = 0;
@@ -718,18 +746,22 @@ class DiagnosticServices {
                 if (c.mask !== undefined) value = (value & c.mask) >>> c.shift;
             }
             if (c.format === 'float32' ? !Number.isFinite(value) : !Number.isSafeInteger(value)) {
-                this.model.transport(D.sourceKey(d), d.field, 'invalid', 'Diagnostic quantity is not finite or safely representable'); return;
+                this._fieldStatus(d, 'invalid', 'Diagnostic quantity is not finite or safely representable', deliveries); return;
             }
-            const raw = { value, ecu: reply.ecu, sid: group.sid, identifier: c.did, uds: reply.uds.slice() };
+            // The reply already owns its UDS bytes. All fields can retain those
+            // same bytes as provenance without copying the packet per decoder.
+            const raw = { value, ecu: reply.ecu, sid: group.sid, identifier: c.did, uds: reply.uds };
+            let validated;
             if (group.candidates) {
                 const decoded = D.decode(d, raw);
                 if (decoded.state !== 'live') {
-                    this.model.transport(D.sourceKey(d), d.field, decoded.state, decoded.note); return;
+                    this._fieldStatus(d, decoded.state, decoded.note, deliveries); return;
                 }
+                validated = { definition: d, decoded };
             }
             const key = D.sourceKey(d);
-            if (deliveries) deliveries.push({ key, field: d.field, raw });
-            else this.model.receive(key, d.field, raw, 'diagnostic', at);
+            if (deliveries) deliveries.push({ key, field: d.field, raw, validated });
+            else this.model.receive(key, d.field, raw, 'diagnostic', at, validated);
             delivered = true;
         });
         return delivered;
@@ -788,12 +820,18 @@ class DiagnosticServices {
         } else if (current && op.batch && error) {
             this._recoverBatch(op, error, now);
         } else if (current) {
+            if (op.aliases && !error) {
+                for (const peer of op.aliases) {
+                    if (peer.nextAt <= reply.receivedAt && this.groups.includes(peer) &&
+                        (!op.batch || reply.replies.has(identifier(peer)))) op.groups.push(peer);
+                }
+            }
             const deliveries = op.groups.length > 1 || !op.group.control && op.group.entries.length > 1 ? [] : null;
             op.groups.forEach((group) => {
                 if (group.control || !this.groups.includes(group)) return;
                 const part = op.batch ? reply.replies.get(identifier(group)) : reply;
                 let delivered = false;
-                if (error) this._status(group, error.state, error.note);
+                if (error) this._status(group, error.state, error.note, deliveries);
                 else if (part) delivered = this._deliver(group, part, deliveries, reply.receivedAt);
                 this._checkBatchMember(group, delivered);
                 const cadence = group.pollMs, retryMs = group.statusPoll ? STATUS_RETRY_MS : 5000;
@@ -802,7 +840,8 @@ class DiagnosticServices {
                 else if (this.statusPage && group.focusedFast) {
                     // Keep pressures on a shared phase after discovery, an OBD fallback
                     // or a split batch. Skip missed slots without adding a reply-time delay.
-                    group.nextAt = this.statusEpoch + (Math.floor((op.startedAt - this.statusEpoch) / cadence) + 1) * cadence;
+                    const slot = op.aliases && op.aliases.includes(group) ? Math.max(group.nextAt, op.startedAt) : op.startedAt;
+                    group.nextAt = this.statusEpoch + (Math.floor((slot - this.statusEpoch) / cadence) + 1) * cadence;
                 } else {
                     // Advance from the requested slot. A late start doesn't shift
                     // every subsequent reading, and missed slots never accumulate.
@@ -837,12 +876,15 @@ class DiagnosticServices {
                     } else {
                         this._choose(group, (group.pick + 1) % group.candidates.length);
                         group.failedCandidates++;
-                        group.nextAt = now + (group.failedCandidates < group.candidates.length ? 50 : Math.max(retryMs, cadence));
+                        // A definitive addressed refusal or invalid field leaves
+                        // the ECU free to try its next candidate on the next turn.
+                        const retryDelay = !error || error.nrc !== undefined ? 0 : 50;
+                        group.nextAt = now + (group.failedCandidates < group.candidates.length ? retryDelay : Math.max(retryMs, cadence));
                         if (group.failedCandidates >= group.candidates.length) group.failedCandidates = 0;
                     }
                 }
             });
-            if (deliveries && deliveries.length) this.model.receiveBatch(deliveries, reply.receivedAt);
+            if (deliveries && deliveries.length) this.model.receiveBatch(deliveries, reply ? reply.receivedAt : now);
         }
         if (op.group.control) {
             if (!current) op.group.reject(new Error('Exhaust control cancelled'));

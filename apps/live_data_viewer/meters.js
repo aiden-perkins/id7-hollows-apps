@@ -1,5 +1,6 @@
 'use strict';
 const I = require('./instruments');
+const { layer } = require('./kit/gauges');
 const { text, get, numeric, fmt, ink } = I;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 function bounds(vm, id, base, step) {
@@ -59,18 +60,22 @@ function dial(cv, t, vm, id, title, box, color) {
     const scale = Math.min(box.w / 352, box.h / 320);
     const cx = box.x + box.w / 2, cy = box.y + box.h / 2 + 12 * scale;
     const angle = (value) => -130 + 260 * clamp((value - range[0]) / (range[1] - range[0]), 0, 1);
-    cv.arc(cx, cy, 137 * scale, 151 * scale, -130, 130, t.track);
-    cv.arc(cx, cy, 123 * scale, 128 * scale, -130, 130, t.accent + '60');
-    for (let i = 0; i <= 20; i++) {
-        const a = -130 + 13 * i, major = i % 5 === 0;
-        const p = point(cx, cy, 155 * scale, a), q = point(cx, cy, (major ? 164 : 160) * scale, a);
-        cv.line(p[0], p[1], q[0], q[1], (major ? 2 : 1.5) * scale, t.tick);
-        if (major) {
-            const z = point(cx, cy, 107 * scale, a);
-            text(cv, fmt(range[0] + (range[1] - range[0]) * i / 20, 0), z[0], z[1] + 6 * scale,
-                56 * scale, 17 * scale, t.dim, { align: 'center', font: 'num' });
+    const radius = Math.ceil(166 * scale) + 1;
+    const face = layer(['viewer-dial', t.name, scale, range[0], range[1]].join('|'), 2 * radius, 2 * radius, (back) => {
+        back.arc(radius, radius, 137 * scale, 151 * scale, -130, 130, t.track);
+        back.arc(radius, radius, 123 * scale, 128 * scale, -130, 130, t.accent + '60');
+        for (let i = 0; i <= 20; i++) {
+            const a = -130 + 13 * i, major = i % 5 === 0;
+            const p = point(radius, radius, 155 * scale, a), q = point(radius, radius, (major ? 164 : 160) * scale, a);
+            back.line(p[0], p[1], q[0], q[1], (major ? 2 : 1.5) * scale, t.tick);
+            if (major) {
+                const z = point(radius, radius, 107 * scale, a);
+                text(back, fmt(range[0] + (range[1] - range[0]) * i / 20, 0), z[0], z[1] + 6 * scale,
+                    56 * scale, 17 * scale, t.dim, { align: 'center', font: 'num' });
+            }
         }
-    }
+    }, cv.textScale);
+    cv.blit(face, cx - radius, cy - radius);
     const max = displayed(supported ? r.max : null);
     if (max !== null) { const p = point(cx, cy, 158 * scale, angle(max)); diamond(cv, p[0], p[1], 5 * scale, t.accent); }
     if (n !== null) {

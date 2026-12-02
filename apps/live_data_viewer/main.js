@@ -38,6 +38,7 @@ mgu.run({
     async start(ctx) {
         const ui = ctx.ui, storage = new Storage(ctx.dataDir);
         let closed = false, loop = null, dirty = true, lastDraw = 0;
+        let softwarePending = false, resumeSoftware = null;
         const displayed = new Map();
         normalizeSettings(ctx.settings.values);
         const state = { page: ctx.settings.get('section'), exhaustMode: null, notice: '', noticeUntil: 0 };
@@ -46,13 +47,26 @@ mgu.run({
             const value = ctx.settings.get(key);
             blend[key] = Number.isInteger(value) && value >= min && value <= max ? value : initial;
         }
+        const gpuActive = () => ctx.display && ctx.display.gpu && ctx.display.active('MAIN');
         const kick = () => {
-            // A pending renderer acknowledgement already schedules the next frame.
-            if (!closed && loop && !(ctx.display && ctx.display.gpu && ctx.display.active('MAIN') && ctx.display.gpu.waiting)) loop.kick();
+            if (closed || !loop) return;
+            if (gpuActive() ? ctx.display.gpu.waiting : softwarePending) return;
+            loop.kick();
+        };
+        const waitForSoftware = () => new Promise((resolve) => { resumeSoftware = resolve; });
+        const resumeDraw = () => {
+            if (resumeSoftware) {
+                resumeSoftware(); resumeSoftware = null;
+                // The kit clears its running flag after the returned promise settles.
+                if (dirty) setImmediate(() => { if (dirty) kick(); });
+            } else if (dirty) kick();
         };
         const redraw = () => {
             if (closed || dirty) return;
             dirty = true;
+            // A replacement frame is already owed. Further deliveries still publish,
+            // but need no comparisons with the superseded frame.
+            displayed.clear();
             kick();
         };
         let visit = null, channelLog = null;
@@ -65,7 +79,10 @@ mgu.run({
         const emulator = process.env.MGU_EMU_CLOSED !== undefined;
         const canDemo = emulator || ctx.preview;
         const ethanol = new SensorClient();
-        ethanol.on('update', redraw);
+        let displayedEthanol = null;
+        ethanol.on('update', (value) => {
+            if (!demo && value.ethanol_pct !== displayedEthanol) redraw();
+        });
         ethanol.on('sample', (at, payload) => {
             sample('ethanolPct', at);
             if (channelLog) {
@@ -130,12 +147,16 @@ mgu.run({
             if (closed) return;
             const next = demo ? 'demo' : visible ? state.page : 'background';
             const engine = model.engineFamily;
-            if (next === collection && engine === collectionEngine) return;
-            if (collection !== next) {
-                collectionGeneration++;
-                finishVisit(true);
-                if (ratesByPage[next]) visit = new SampleVisit(next, ratesByPage[next], Date.now());
+            if (next === collection) {
+                if (engine !== collectionEngine) {
+                    collectionEngine = engine;
+                    services.refreshDiagnostics(next);
+                }
+                return;
             }
+            collectionGeneration++;
+            finishVisit(true);
+            if (ratesByPage[next]) visit = new SampleVisit(next, ratesByPage[next], Date.now());
             collection = next; collectionEngine = engine;
             const readEthanol = (next === 'driving' || next === 'fuel') && !canDemo;
             if (ethanol.running !== readEthanol) ethanol.configure(NANO_AP_ADDRESS, readEthanol);
@@ -215,7 +236,14 @@ mgu.run({
             collect(); redraw();
         });
         if (ui.onFocus) ui.onFocus(() => { if (!closed) { collect(); redraw(); } });
-        if (ctx.onLayout) ctx.onLayout(() => { if (!closed) redraw(); });
+        if (ctx.onLayout) ctx.onLayout(() => {
+            // A newly available GPU can present a dirty frame during an HMI upload.
+            if (closed) return;
+            dirty = true;
+            displayed.clear();
+            if (gpuActive()) resumeDraw();
+            else kick();
+        });
         const demoTimer = emulator ? setInterval(() => {
             if (demo && !shown()) demo.advance(Date.now());
         }, 500) : null;
@@ -227,6 +255,7 @@ mgu.run({
             finishVisit();
             ethanol.stop();
             if (loop) loop.stop();
+            if (resumeSoftware) { resumeSoftware(); resumeSoftware = null; }
             clearInterval(demoTimer);
             Status.clearTrends(ctx.display);
             services.activate([], true, 'status');
@@ -236,34 +265,41 @@ mgu.run({
         };
         if (ctx.app && ctx.app.on) ctx.app.on('shutdown', close);
         process.once('exit', close);
-        loop = ctx.loop('MAIN', canDemo ? 60 : 1000 / FAST_POLL_MS, async () => {
+        loop = ctx.loop('MAIN', canDemo ? 60 : 1000 / FAST_POLL_MS, () => {
             if (closed) return;
             const visible = shown(), sheet = ctx.display && ctx.display.sheet;
             collect(visible);
             if (!visible && !(sheet && ui.isVisible('MAIN') && !ui.isVisible('SETTINGS'))) return;
             if (!visible && !dirty) return;
+            const gpu = gpuActive();
+            if (!gpu && softwarePending) return waitForSoftware();
             const now = Date.now();
-            const frameVisit = visit, drivingVisit = frameVisit && frameVisit.page === 'driving' ? frameVisit : null;
-            const due = drivingVisit ? now >= drivingVisit.nextFrameAt :
-                state.page === 'status' ? Status.trendsDue(now) : demo || now - lastDraw >= 1000;
+            const frameVisit = visit;
+            // A changed frame also advances the G trail and Pit wall's time axis.
+            const due = state.page === 'status' ? Status.trendsDue(now) :
+                demo || now - lastDraw >= (state.page === 'driving' ? FAST_POLL_MS : 1000);
             if (!dirty && !due) return;
-            if (drivingVisit && due) {
-                // Keep steady gauges on a 100 ms beat. A change can draw on any earlier renderer tick.
-                drivingVisit.nextFrameAt = now + FAST_POLL_MS - (now - drivingVisit.nextFrameAt) % FAST_POLL_MS;
-            }
             if (demo && visible) demo.advance(now);
             dirty = false; lastDraw = now;
             displayed.clear();
-            try {
-                await ui.image('MAIN_GFX', V.draw(ctx, Object.assign({}, state, { model: demo || model, demo: !!demo,
-                    displayed, timing, setExhaust, blend, setBlend,
-                    ethanolPct: demo ? demo.ethanolPct : ethanol.running ? ethanol.snapshot().ethanol_pct : null,
-                    notice: state.noticeUntil > now ? state.notice : '' })));
+            displayedEthanol = demo ? demo.ethanolPct : ethanol.running ? ethanol.snapshot().ethanol_pct : null;
+            const frame = V.draw(ctx, Object.assign({}, state, { model: demo || model, demo: !!demo,
+                displayed, timing, setExhaust, blend, setBlend, ethanolPct: displayedEthanol,
+                notice: state.noticeUntil > now ? state.notice : '' }));
+            const presented = Promise.resolve(ui.image('MAIN_GFX', frame)).then(() => {
                 if (frameVisit && frameVisit === visit) frameVisit.draws++;
-            } finally {
-                // The kit ignores kick() while a frame is being presented.
-                if (dirty) setImmediate(() => { if (dirty) kick(); });
+            }, (error) => ctx.log.error('Viewer image', error));
+            // The GPU has already consumed the recorder. Its tick can draw again even
+            // while the separate HMI background image is uploading on first show.
+            // Software needs the HMI acknowledgement before rasterizing another frame.
+            if (!gpu) {
+                softwarePending = true;
+                presented.then(() => { softwarePending = false; resumeDraw(); });
+                return waitForSoftware();
             }
+            // If the frame was invalidated during drawing, a deduplicated GPU
+            // submission has no renderer acknowledgement to wake the loop.
+            if (dirty) setImmediate(() => { if (dirty) kick(); });
         });
         updateLogging(); collect(); kick();
     },

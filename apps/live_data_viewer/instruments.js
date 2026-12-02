@@ -26,10 +26,21 @@ function text(cv, str, x, y, width, size, color, options) {
     }
     cv.text(s, x, y, size, color, opts);
 }
+function fittedText(cv, shown, x, y, width, maxSize, color, options) {
+    const measured = cv.textWidth(shown, maxSize, options);
+    if (measured <= width) {
+        cv.text(shown, x, y, maxSize, color, options);
+    } else {
+        // A smaller size may select a different font atlas. Check the fit at that size.
+        text(cv, shown, x, y, width, maxSize * width / Math.max(1, measured), color, options);
+    }
+}
 function get(vm, id) {
-    if (!vm.displayed) return vm.model.state(vm.model.definitions[id]);
-    if (!vm.displayed.has(id)) vm.displayed.set(id, vm.model.state(vm.model.definitions[id]));
-    return vm.displayed.get(id);
+    const cached = vm.displayed && vm.displayed.get(id);
+    if (cached) return cached;
+    const state = vm.model.state(vm.model.definitions[id]);
+    if (vm.displayed) vm.displayed.set(id, state);
+    return state;
 }
 function calibrated(d) { return d.numeric && d.decoder !== 'unscaled' && !/^raw\b/i.test(d.unit || ''); }
 function numeric(vm, id) {
@@ -162,4 +173,4 @@ function plot(cv, t, vm, box, series, options) {
     text(cv, '-' + seconds + 's', left, y + h - 9, traceWidth / 2, 13, t.dim);
     text(cv, 'NOW' + (unit ? ' / ' + unit : ''), left + traceWidth, y + h - 9, traceWidth / 2 - 4, 13, t.dim, { align: 'right' });
 }
-module.exports = { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, readinessColor, temperatureColor, text, get, calibrated, numeric, fmt, ink, plot };
+module.exports = { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, readinessColor, temperatureColor, text, fittedText, get, calibrated, numeric, fmt, ink, plot };

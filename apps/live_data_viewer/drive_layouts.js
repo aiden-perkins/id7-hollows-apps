@@ -1,6 +1,6 @@
 'use strict';
 const { layer } = require('./kit/gauges');
-const { text, get, fmt, calibrated, temperatureColor, rpmColor, RPM_MAX, RPM_REDLINE } = require('./instruments');
+const { text, fittedText, get, fmt, calibrated, temperatureColor, rpmColor, RPM_MAX, RPM_REDLINE } = require('./instruments');
 const { physical, chassis, gMeter, pedalStatus, centeredNumber, drawDamperPair } = require('./dynamics');
 const { BARS, M850I_GEAR_RATIOS, FOOTER_READOUTS, barReading, readout, ethanolReadout, exhaustControls } = require('./driving');
 const { dial } = require('./meters');
@@ -75,15 +75,13 @@ function bar(cv, t, vm, field, box, upright = false) {
         const y = b.y + 27, h = b.h - 88, w = Math.min(32, b.w * 0.4);
         cv.roundRect(cx - w / 2, y, w, h, 4, t.track);
         if (level > 0) cv.fillRect(cx - w / 2 + 2, y + (1 - level) * h, w - 4, level * h, color);
-        const fitted = Math.min(size, size * b.w / Math.max(1, cv.textWidth(r.text, size, options)));
-        text(cv, r.text, cx, b.y + b.h - 23, b.w, fitted, valueColor, options);
+        fittedText(cv, r.text, cx, b.y + b.h - 23, b.w, size, valueColor, options);
         text(cv, r.unit, cx, b.y + b.h - 3, b.w, 17, t.unit, center);
     } else {
         const y = b.y + b.h * 0.54, unitWidth = r.unit ? cv.textWidth(r.unit, 16) + 5 : 0;
         text(cv, field.label, b.x, y, b.w * 0.4, 16, t.dim, bold);
         const room = b.w * 0.60 - unitWidth;
-        const fitted = Math.min(size, size * room / Math.max(1, cv.textWidth(r.text, size, options)));
-        text(cv, r.text, b.x + b.w - unitWidth, y + 2, room, fitted, valueColor, options);
+        fittedText(cv, r.text, b.x + b.w - unitWidth, y + 2, room, size, valueColor, options);
         text(cv, r.unit, b.x + b.w, y + 1, unitWidth, 16, t.unit, right);
         cv.roundRect(b.x, b.y + b.h - 9, b.w, 5, 2, t.track);
         if (level > 0) cv.fillRect(b.x, b.y + b.h - 9, b.w * level, 5, color);
