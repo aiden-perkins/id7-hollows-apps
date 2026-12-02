@@ -3,6 +3,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -52,25 +53,35 @@ def copy_app_data(source, target, spec):
             shutil.copy2(item, destination)
 
 
-def write_temperature_readiness(app):
+def write_readiness_table(app):
     readme = (app / 'README.md').read_text(encoding='utf-8')
-    table = readme.partition('\n#### temperature readiness\n')[2].lstrip()
+    table = readme.partition('\n#### driving readiness\n')[2].lstrip()
+    units = {'oilCds': '°F', 'coolantCds': '°F', 'transmission2': '°F', 'tyreTemp': '°F', 'ethanolPct': '%'}
     limits = {}
     for row in table.splitlines()[2:]:
         row = row.strip()
         if not row.startswith('|'):
             break
         try:
-            _, key, ready, high = (cell.strip() for cell in row.strip('|').split('|'))
-            thresholds = [int(ready), int(high)]
-            if key in limits or thresholds[0] >= thresholds[1]:
-                raise ValueError('Expected a unique display key and strictly increasing thresholds')
+            _, key, unit, lower, red_when = (cell.strip() for cell in row.strip('|').split('|'))
+            if key in limits or units.get(key) != unit:
+                raise ValueError('Expected a unique display key with its documented unit')
+            cutoff = re.fullmatch(r'(>=|≥|>)\s*(.+)', red_when)
+            if not cutoff:
+                raise ValueError('Red when must start with ≥ or >')
+            number = float if unit == '%' else int
+            low, high = number(lower), number(cutoff[2])
+            red_at_limit = cutoff[1] != '>'
+            if unit == '%' and not 0 <= low <= high <= 100:
+                raise ValueError('Expected percentages between 0 and 100')
+            if low > high or (low == high and red_at_limit):
+                raise ValueError('Expected a nonempty ready range')
         except ValueError as error:
-            raise ValueError('Invalid temperature readiness row in Live Data Viewer README.md: ' + row) from error
-        limits[key] = thresholds
-    if limits.keys() != {'oilCds', 'coolantCds', 'transmission2', 'tyreTemp'}:
-        raise ValueError('Live Data Viewer README.md must list readiness thresholds for oil, coolant, transmission, and tires')
-    (app / 'temperature_readiness.js').write_text('module.exports = ' + json.dumps(limits, indent=4) + ';\n', encoding='utf-8')
+            raise ValueError(f'Invalid driving readiness row in Live Data Viewer README.md: {row}') from error
+        limits[key] = {'readyFrom': low, 'redLimit': high, 'redAtLimit': red_at_limit}
+    if limits.keys() != units.keys():
+        raise ValueError('Live Data Viewer README.md must list driving readiness for ' + ', '.join(units))
+    (app / 'readiness.js').write_text('module.exports = ' + json.dumps(limits, indent=4) + ';\n', encoding='utf-8')
 
 
 class RuntimeOverlay:
@@ -146,7 +157,7 @@ def build(args):
         # A Store-assigned alternate app ID retains the viewer's logging ID.
         if local and spec.get('loggingId') == 'OA9E':
             shutil.copy2(args.upstream / 'apps' / 'car_vitals' / 'demo.js', app / 'vitals_demo.js')
-            write_temperature_readiness(app)
+            write_readiness_table(app)
         if local and args.app == 'sol':
             ambient = args.upstream / 'apps' / 'ambient_config'
             for name in SOL_UPSTREAM_FILES:

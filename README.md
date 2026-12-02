@@ -18,9 +18,6 @@ Open **Add source** in the MGU Store, enter `aiden-perkins/id7-hollows-apps`,
 and select the `main` branch. Choose an app to install. The Store builds it
 using the head unit's SDK. [Repository catalog](mgu-repo.json)
 
-For the arcade games, add the separate source `aiden-perkins/hollows-games-id7`
-and select its `main` branch. [Arcade games repository](https://github.com/aiden-perkins/hollows-games-id7)
-
 ## Setup
 
 For builds on a computer, keep the wrapper and its upstream checkout next to

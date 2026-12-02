@@ -1,7 +1,7 @@
 'use strict';
 const { layer } = require('./kit/gauges');
 const { text, get, fmt, calibrated, temperatureColor, rpmColor, RPM_MAX, RPM_REDLINE } = require('./instruments');
-const { physical, chassis, gMeter, pedalStatus, centeredNumber, drawDamperCurrent } = require('./dynamics');
+const { physical, chassis, gMeter, pedalStatus, centeredNumber, drawDamperPair } = require('./dynamics');
 const { BARS, M850I_GEAR_RATIOS, FOOTER_READOUTS, barReading, readout, ethanolReadout, exhaustControls } = require('./driving');
 const { dial } = require('./meters');
 const { pageBox, columns, rows, inset } = require('./layout_geometry');
@@ -93,12 +93,13 @@ function bar(cv, t, vm, field, box, upright = false) {
 function wheelReport(cv, t, vm, box) {
     const b = inset(box, 13, 8);
     cv.roundRect(box.x, box.y, box.w, box.h, 7, t.panelBottom);
-    const widths = [0.18, 0.09, 0.09, 0.14, 0.16, 0.17, 0.17], widthsPx = widths.map((v) => v * b.w);
+    const widths = [0.18, 0.09, 0.09, 0.14, 0.16, 0.34], widthsPx = widths.map((v) => v * b.w);
     const centers = [];
     let edge = b.x;
     for (const width of widthsPx) { centers.push(edge + width / 2); edge += width; }
     const step = Math.min(62, (b.h * 0.56 - 22) / 4);
-    ['Wheel', 'PSI', '°F', 'MPH', 'Steer °', 'Comp A', 'Reb A'].forEach((value, i) =>
+    const damperWidth = Math.round(widthsPx[5] - 4), damperHeight = Math.round(step - 12);
+    ['Wheel', 'PSI', '°F', 'MPH', 'Steer °'].forEach((value, i) =>
         text(cv, value, centers[i], b.y + 16, widthsPx[i], 17, t.dim, center));
     let front = physical(vm, 'frontAxleNative', 'deg');
     if (!front.live) {
@@ -118,8 +119,8 @@ function wheelReport(cv, t, vm, box) {
         const w = Math.min(60, widthsPx[4] - 6), h = Math.min(32, step - 7);
         cv.strokeRoundRect(centers[4] - w / 2, y - h / 2, w, h, 6, 1.5, t.tick);
         centeredNumber(cv, fmt(angle.value, 1) + '°', centers[4], y + 7, w - 3, 20, angle.live ? t.accent2 : t.dim);
-        drawDamperCurrent(cv, t, vm, 'damperCompression' + wheel, centers[5], y + 8, widthsPx[5] - 3);
-        drawDamperCurrent(cv, t, vm, 'damperRebound' + wheel, centers[6], y + 8, widthsPx[6] - 3);
+        drawDamperPair(cv, t, vm, wheel, centers[5], y - damperHeight / 2, damperWidth, damperHeight,
+            i === 0 ? b.y + 16 : undefined);
     });
     const top = b.y + 26 + step * 4, rowH = (b.y + b.h - top) / 4;
     const xs = [b.x, b.x + b.w * 0.45, b.x + b.w * 0.70, b.x + b.w * 0.94];

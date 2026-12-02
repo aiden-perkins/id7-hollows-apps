@@ -6,7 +6,13 @@ const { drawCoupe } = require('./coupe');
 // Fixed display scales.
 const MOTOR_TORQUE_FULL_SCALE_NM = 10;
 const REAR_DIFF_LOCK_FULL_SCALE_NM = 1500;
-const WHEEL_OFFSET = 180, WHEEL_HALF_WIDTH = 30, WHEEL_HALF_HEIGHT = 52;
+// All eight valve currents share this display range. The numeric readout can exceed it.
+const DAMPER_SCALE_A = 2, DAMPER_HEADER_HEIGHT = 20;
+const DAMPER_VALVES = [
+    { prefix: 'damperCompression', label: 'Comp', side: -1, color: 'accent' },
+    { prefix: 'damperRebound', label: 'Reb', side: 1, color: 'accent2' },
+];
+const WHEEL_OFFSET = 180, WHEEL_DATA_OFFSET = 306, WHEEL_HALF_WIDTH = 30, WHEEL_HALF_HEIGHT = 52;
 const POWER_BOX_HALF_WIDTH = 52, POWER_BOX_HALF_HEIGHT = 22, POWER_BOX_RADIUS = 6;
 const G_TRAIL_MS = 10000;
 const wheelFields = [
@@ -122,11 +128,37 @@ function centeredNumber(cv, shown, x, y, width, maxSize, color) {
     const size = Math.min(maxSize, maxSize * width / Math.max(1, cv.textWidth(shown, maxSize, opts)));
     text(cv, shown, x, y, width, size, color, opts);
 }
-function drawDamperCurrent(cv, t, vm, id, x, y, width, label) {
-    const current = physical(vm, id, 'A');
-    const value = fmt(current.live ? current.value : null, 3);
-    centeredNumber(cv, label ? label + ' ' + value + ' A' : value, x, y, width,
-        label ? 18 : 23, current.live ? t.accent : t.dim);
+function drawDamperPair(cv, t, vm, wheelId, cx, top, width, height, headingY) {
+    const barWidth = Math.min(14, Math.round(height / 3)), barOffset = (barWidth + 6) / 2;
+    const numberWidth = (width - 42) / 2, numberOffset = (width - numberWidth) / 2;
+    const headings = Number.isFinite(headingY);
+    const baseline = 15, headroom = headings ? baseline + Math.round(top - headingY) : 5;
+    const guides = layer(['damper-pair', t.name, width, height, headroom].join('|'), width, headroom + height, (back) => {
+        const middle = width / 2;
+        if (headings) text(back, '0–' + DAMPER_SCALE_A + ' A', middle, baseline, 42, 14, t.dim, { align: 'center' });
+        for (const { label, side } of DAMPER_VALVES) {
+            back.fillRect(middle + side * barOffset - barWidth / 2, headroom, barWidth, height, t.track);
+            if (headings) text(back, label, middle + side * numberOffset, baseline, numberWidth, 16, t.text, { align: 'center' });
+        }
+        back.fillRect(middle - 3, headroom + Math.floor(height / 2), 6, 1, t.tick);
+    }, cv.textScale);
+    cv.blit(guides, cx - width / 2, top - headroom);
+    for (const { prefix, side, color } of DAMPER_VALVES) {
+        const current = physical(vm, prefix + wheelId, 'A');
+        centeredNumber(cv, fmt(current.live ? current.value : null, 3), cx + side * numberOffset,
+            top + height / 2 + 7, numberWidth - 2, 22, current.live ? t[color] : t.dim);
+        const x = cx + side * barOffset - barWidth / 2;
+        if (!current.live) {
+            const middle = top + height / 2;
+            cv.line(x, middle + 3, x + barWidth, middle - 3, 1.5, t.dim);
+            continue;
+        }
+        const fill = height * Math.min(1, current.value / DAMPER_SCALE_A);
+        if (fill > 0) cv.fillRect(x, top + height - fill, barWidth, fill, t[color]);
+        if (current.value > DAMPER_SCALE_A) {
+            cv.polyline([[x, top - 1], [x + barWidth / 2, top - 4], [x + barWidth, top - 1]], 2, t[color]);
+        }
+    }
 }
 function wheelData(cv, t, vm, wheelId, x, y) {
     const options = { align: 'center', font: 'num' };
@@ -150,7 +182,7 @@ function progress(cv, t, cx, y, end, value, color, thickness) {
     const fill = Math.min(1, value / MOTOR_TORQUE_FULL_SCALE_NM);
     if (fill > 0) cv.line(cx, y, cx + (end - cx) * fill, y, thickness - 4, color);
 }
-function axle(cv, t, vm, name, cx, cy, bodyLength) {
+function axle(cv, t, vm, name, cx, cy, bodyLength, damperHeight) {
     const motorTorque = physical(vm, 'sway' + name + 'MotorActual', 'Nm');
     const front = name === 'Front';
     let roadAngle = physical(vm, front ? 'frontAxleNative' : 'rearAxle', 'deg');
@@ -170,6 +202,12 @@ function axle(cv, t, vm, name, cx, cy, bodyLength) {
     const wheelOffset = instrument ? bodyLength * 0.178 : WHEEL_OFFSET;
     const railStart = instrument ? wheelOffset + scale * Math.hypot(WHEEL_HALF_WIDTH, WHEEL_HALF_HEIGHT) + 6 : POWER_BOX_HALF_WIDTH;
     const railEnd = instrument ? 216 : wheelOffset;
+    // The coupe leaves space above each sway rail. The original diagram has room beside
+    // the tire readings, between each wheel and the horizontal divider.
+    const damperWidth = instrument ? Math.round(WHEEL_DATA_OFFSET - 62 - railStart) : 148;
+    const damperOffset = instrument ? railStart + damperWidth / 2 : WHEEL_DATA_OFFSET - 16;
+    const damperTop = instrument ? cy - 8 - damperHeight :
+        front ? cy + WHEEL_HALF_HEIGHT + DAMPER_HEADER_HEIGHT : cy - WHEEL_HALF_HEIGHT - damperHeight;
     if (instrument) cv.line(cx - wheelOffset, cy, cx + wheelOffset, cy, 3, t.tick);
     [-1, 1].forEach((side) => {
         const start = cx + side * railStart, end = cx + side * railEnd, wheelX = cx + side * wheelOffset;
@@ -179,13 +217,9 @@ function axle(cv, t, vm, name, cx, cy, bodyLength) {
         centeredNumber(cv, fmt(roadAngle.value, 1) + '°', wheelX, cy + 10 * scale,
             54 * scale, 30 * scale, roadAngle.live ? t.accent2 : t.dim);
         const wheelId = (front ? 'F' : 'R') + (side < 0 ? 'LH' : 'RH');
-        wheelData(cv, t, vm, wheelId, cx + side * 306, cy);
+        wheelData(cv, t, vm, wheelId, cx + side * WHEEL_DATA_OFFSET, cy);
+        drawDamperPair(cv, t, vm, wheelId, cx + side * damperOffset, damperTop, damperWidth, damperHeight, damperTop - 7);
         const torqueX = instrument ? (start + end) / 2 : start + side * 54;
-        const damperX = instrument ? torqueX : cx + side * (POWER_BOX_HALF_WIDTH + 14);
-        const damperWidth = instrument ? railEnd - railStart : 100;
-        const damperY = cy - (instrument ? 12 : POWER_BOX_HALF_HEIGHT + 8);
-        drawDamperCurrent(cv, t, vm, 'damperCompression' + wheelId, damperX, damperY - 21, damperWidth, 'Comp');
-        drawDamperCurrent(cv, t, vm, 'damperRebound' + wheelId, damperX, damperY, damperWidth, 'Reb');
         centeredNumber(cv, fmt(torque, 2) + ' Nm', torqueX, cy + (instrument ? 28 : 43), 92, 20, torqueColor);
     });
 }
@@ -267,11 +301,13 @@ function chassis(cv, t, vm, box) {
             cv.line(outer, middle, cx + side * POWER_BOX_HALF_WIDTH, middle, 2, t.tick);
         });
     }
-    axle(cv, t, vm, 'Front', cx, frontY, bodyLength);
-    axle(cv, t, vm, 'Rear', cx, rearY, bodyLength);
+    const damperRoom = vm.instrumentLayout ? frontY - top - 8 : middle - frontY - WHEEL_HALF_HEIGHT - 6;
+    const damperHeight = Math.max(14, Math.min(44, Math.floor(damperRoom) - DAMPER_HEADER_HEIGHT));
+    axle(cv, t, vm, 'Front', cx, frontY, bodyLength, damperHeight);
+    axle(cv, t, vm, 'Rear', cx, rearY, bodyLength, damperHeight);
     torqueSplit(cv, t, vm, cx, frontY, rearY);
     powerBox(cv, t, vm, 'frontPower', cx, frontY, halfWidth);
     powerBox(cv, t, vm, 'rearPower', cx, rearY, halfWidth);
     rearDiffLock(cv, t, vm, cx, rearY, halfWidth);
 }
-module.exports = { chassis, gMeter, pedalStatus, physical, liveRaw, centeredNumber, drawDamperCurrent };
+module.exports = { chassis, gMeter, pedalStatus, physical, liveRaw, centeredNumber, drawDamperPair };

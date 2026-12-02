@@ -35,18 +35,19 @@
 | Kickdown                             | on/off                    | N/A | N/A             | instant/AFAP                       | too slow                                       |
 | Parking Brake                        | on/releasing/engaging/off | N/A | N/A             | instant/AFAP                       | done                                           |
 
-#### temperature readiness
+#### driving readiness
 
-| Driving readout  | Display key   | Ready from (°F) | Red from (°F) |
-| ---------------- | ------------- | --------------- | ------------- |
-| Engine oil       | oilCds        | 180             | 250           |
-| Coolant          | coolantCds    | 175             | 230           |
-| Transmission     | transmission2 | 130             | 220           |
-| All four tires   | tyreTemp      | 80              | 140           |
+| Driving readout  | Display key   | Unit | Ready from | Red when |
+| ---------------- | ------------- | ---- | ---------- | -------- |
+| Engine oil       | oilCds        | °F   | 180        | ≥ 250    |
+| Coolant          | coolantCds    | °F   | 175        | ≥ 230    |
+| Transmission     | transmission2 | °F   | 130        | ≥ 220    |
+| All four tires   | tyreTemp      | °F   | 80         | ≥ 140    |
+| Ethanol content  | ethanolPct    | %    | 45         | > 55     |
 
-Readings are blue below Ready, match the theme's main gauges from Ready up to the red cutoff, and turn red at the cutoff. The thresholds apply to the displayed whole-degree temperature. Held or unavailable readings are gray.
+Readings are blue below **Ready from** and use the theme's normal gauge color until **Red when** applies. Temperatures use the displayed whole degree. Ethanol uses the displayed percentage rounded to one decimal place. Held or unavailable readings use the theme's dim color.
 
-To change these display defaults, edit the two temperature columns and rebuild Live Data Viewer. Use whole degrees Fahrenheit in ascending order for each reading.
+Edit the thresholds and rebuild Live Data Viewer to apply them. `≥` includes the cutoff. `>` turns red only above it.
 
 #### ideas
 

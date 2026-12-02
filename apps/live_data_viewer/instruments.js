@@ -1,5 +1,5 @@
 'use strict';
-const temperatureReadiness = require('./temperature_readiness');
+const readiness = require('./readiness');
 
 const RPM_MAX = 7000;
 const RPM_REDLINE = 6500;
@@ -8,12 +8,14 @@ const PEDAL_COLORS = { brake: '#ff4c55', accelerator: '#3cde54' };
 function rpmColor(t, value) {
     return value >= RPM_REDLINE ? t.crit : t.accent;
 }
+function readinessColor(t, key, displayed) {
+    const { readyFrom, redLimit, redAtLimit } = readiness[key];
+    if (displayed < readyFrom) return t.cold;
+    const red = redAtLimit ? displayed >= redLimit : displayed > redLimit;
+    return red ? t.crit : t.accent;
+}
 function temperatureColor(t, key, current) {
-    if (!current.live) return t.dim;
-    const [readyFrom, highFrom] = temperatureReadiness[key];
-    const degrees = Number(current.value.toFixed(0));
-    if (degrees < readyFrom) return t.cold;
-    return degrees < highFrom ? t.accent : t.crit;
+    return current.live ? readinessColor(t, key, Number(current.value.toFixed(0))) : t.dim;
 }
 function text(cv, str, x, y, width, size, color, options) {
     let s = String(str == null ? '' : str);
@@ -160,4 +162,4 @@ function plot(cv, t, vm, box, series, options) {
     text(cv, '-' + seconds + 's', left, y + h - 9, traceWidth / 2, 13, t.dim);
     text(cv, 'NOW' + (unit ? ' / ' + unit : ''), left + traceWidth, y + h - 9, traceWidth / 2 - 4, 13, t.dim, { align: 'right' });
 }
-module.exports = { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, temperatureColor, text, get, calibrated, numeric, fmt, ink, plot };
+module.exports = { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, readinessColor, temperatureColor, text, get, calibrated, numeric, fmt, ink, plot };

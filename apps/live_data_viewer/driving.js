@@ -1,5 +1,5 @@
 'use strict';
-const { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, temperatureColor, text, get, fmt } = require('./instruments');
+const { RPM_MAX, RPM_REDLINE, PEDAL_COLORS, rpmColor, readinessColor, temperatureColor, text, get, fmt } = require('./instruments');
 const { chassis, gMeter, pedalStatus, physical, liveRaw } = require('./dynamics');
 const Icons = require('./footer_icons');
 const { layer } = require('./kit/gauges');
@@ -137,8 +137,7 @@ function ethanolReadout(cv, t, percent, x, cy, width) {
         return;
     }
     const shown = fmt(percent, 1);
-    const displayed = Number(shown);
-    const color = displayed < 45 ? t.cold : displayed > 55 ? t.crit : t.accent;
+    const color = readinessColor(t, 'ethanolPct', Number(shown));
     footerValue(cv, Icons.ethanol, shown + '%', color, x, cy, width);
 }
 function exhaustControls(cv, t, vm, barBox, cy) {
