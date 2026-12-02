@@ -1,7 +1,7 @@
 'use strict';
 const { layer } = require('./kit/gauges');
 const { text, get, fmt, calibrated, temperatureColor, rpmColor, RPM_MAX, RPM_REDLINE } = require('./instruments');
-const { physical, chassis, gMeter, pedalStatus } = require('./dynamics');
+const { physical, chassis, gMeter, pedalStatus, centeredNumber, drawDamperCurrent } = require('./dynamics');
 const { BARS, M850I_GEAR_RATIOS, FOOTER_READOUTS, barReading, footerValue, readout, exhaustControls } = require('./driving');
 const { dial } = require('./meters');
 const { ethanol } = require('./footer_icons');
@@ -94,12 +94,12 @@ function bar(cv, t, vm, field, box, upright = false) {
 function wheelReport(cv, t, vm, box) {
     const b = inset(box, 13, 8);
     cv.roundRect(box.x, box.y, box.w, box.h, 7, t.panelBottom);
-    const widths = [0.23, 0.16, 0.16, 0.21, 0.24], widthsPx = widths.map((v) => v * b.w);
+    const widths = [0.18, 0.09, 0.09, 0.14, 0.16, 0.17, 0.17], widthsPx = widths.map((v) => v * b.w);
     const centers = [];
     let edge = b.x;
     for (const width of widthsPx) { centers.push(edge + width / 2); edge += width; }
     const step = Math.min(62, (b.h * 0.56 - 22) / 4);
-    ['Wheel', 'PSI', '°F', 'MPH', 'Steer °'].forEach((value, i) =>
+    ['Wheel', 'PSI', '°F', 'MPH', 'Steer °', 'Comp A', 'Reb A'].forEach((value, i) =>
         text(cv, value, centers[i], b.y + 16, widthsPx[i], 17, t.dim, center));
     let front = physical(vm, 'frontAxleNative', 'deg');
     if (!front.live) {
@@ -114,11 +114,13 @@ function wheelReport(cv, t, vm, box) {
         for (const [column, prefix, unit, places] of [[1, 'pressure', 'psi', 0], [2, 'tyreTemp', 'F', 0], [3, 'wheelSpeed', 'mph', 1]]) {
             const r = physical(vm, prefix + wheel, unit);
             const color = unit === 'F' ? temperatureColor(t, prefix, r) : r.live ? t.text : t.dim;
-            text(cv, fmt(r.value, places), centers[column], y + 8, widthsPx[column] - 3, 24, color, centerNum);
+            centeredNumber(cv, fmt(r.value, places), centers[column], y + 8, widthsPx[column] - 3, 24, color);
         }
         const w = Math.min(60, widthsPx[4] - 6), h = Math.min(32, step - 7);
         cv.strokeRoundRect(centers[4] - w / 2, y - h / 2, w, h, 6, 1.5, t.tick);
-        text(cv, fmt(angle.value, 1) + '°', centers[4], y + 7, w - 3, 20, angle.live ? t.accent2 : t.dim, centerNum);
+        centeredNumber(cv, fmt(angle.value, 1) + '°', centers[4], y + 7, w - 3, 20, angle.live ? t.accent2 : t.dim);
+        drawDamperCurrent(cv, t, vm, 'damperCompression' + wheel, centers[5], y + 8, widthsPx[5] - 3);
+        drawDamperCurrent(cv, t, vm, 'damperRebound' + wheel, centers[6], y + 8, widthsPx[6] - 3);
     });
     const top = b.y + 26 + step * 4, rowH = (b.y + b.h - top) / 4;
     const xs = [b.x, b.x + b.w * 0.45, b.x + b.w * 0.70, b.x + b.w * 0.94];

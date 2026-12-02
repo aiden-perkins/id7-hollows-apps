@@ -5,6 +5,8 @@ const GET_TIMEOUT_MS = 1200;
 const drivingFast = new Set([
     'frontAxle', 'rearAxle', 'brakePressure', 'kickdown', 'parkingBrake',
     'swayFrontMotorActual', 'swayRearMotorActual', 'rearTorqueShare', 'rearDiffLockTorque',
+    'damperCompressionFLH', 'damperCompressionFRH', 'damperCompressionRLH', 'damperCompressionRRH',
+    'damperReboundFLH', 'damperReboundFRH', 'damperReboundRLH', 'damperReboundRRH',
     'boostFes', 'boostAbsolute', 'lmvFrontTorque', 'gearboxOutputRpm',
     'rpm', 'torque', 'gLat', 'gLong', 'horsepower', 'frontPower', 'rearPower', 'gForce',
 ]);

@@ -122,6 +122,12 @@ function centeredNumber(cv, shown, x, y, width, maxSize, color) {
     const size = Math.min(maxSize, maxSize * width / Math.max(1, cv.textWidth(shown, maxSize, opts)));
     text(cv, shown, x, y, width, size, color, opts);
 }
+function drawDamperCurrent(cv, t, vm, id, x, y, width, label) {
+    const current = physical(vm, id, 'A');
+    const value = fmt(current.live ? current.value : null, 3);
+    centeredNumber(cv, label ? label + ' ' + value + ' A' : value, x, y, width,
+        label ? 18 : 23, current.live ? t.accent : t.dim);
+}
 function wheelData(cv, t, vm, wheelId, x, y) {
     const options = { align: 'center', font: 'num' };
     wheelFields.forEach((field, index) => {
@@ -175,6 +181,11 @@ function axle(cv, t, vm, name, cx, cy, bodyLength) {
         const wheelId = (front ? 'F' : 'R') + (side < 0 ? 'LH' : 'RH');
         wheelData(cv, t, vm, wheelId, cx + side * 306, cy);
         const torqueX = instrument ? (start + end) / 2 : start + side * 54;
+        const damperX = instrument ? torqueX : cx + side * (POWER_BOX_HALF_WIDTH + 14);
+        const damperWidth = instrument ? railEnd - railStart : 100;
+        const damperY = cy - (instrument ? 12 : POWER_BOX_HALF_HEIGHT + 8);
+        drawDamperCurrent(cv, t, vm, 'damperCompression' + wheelId, damperX, damperY - 21, damperWidth, 'Comp');
+        drawDamperCurrent(cv, t, vm, 'damperRebound' + wheelId, damperX, damperY, damperWidth, 'Reb');
         centeredNumber(cv, fmt(torque, 2) + ' Nm', torqueX, cy + (instrument ? 28 : 43), 92, 20, torqueColor);
     });
 }
@@ -263,4 +274,4 @@ function chassis(cv, t, vm, box) {
     powerBox(cv, t, vm, 'rearPower', cx, rearY, halfWidth);
     rearDiffLock(cv, t, vm, cx, rearY, halfWidth);
 }
-module.exports = { chassis, gMeter, pedalStatus, physical, liveRaw };
+module.exports = { chassis, gMeter, pedalStatus, physical, liveRaw, centeredNumber, drawDamperCurrent };

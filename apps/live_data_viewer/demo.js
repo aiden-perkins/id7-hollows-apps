@@ -24,7 +24,11 @@ const units = {
     units['exhaustCommand' + side] = '%'; units['exhaustOutput' + side] = '%';
 });
 const wheels = ['FLH', 'FRH', 'RLH', 'RRH'];
-wheels.forEach((wheel) => { units['pressure' + wheel] = 'psi'; units['target' + wheel] = 'psi'; units['tyreTemp' + wheel] = 'F'; units['wheelSpeed' + wheel] = 'mph'; });
+wheels.forEach((wheel) => {
+    units['pressure' + wheel] = 'psi'; units['target' + wheel] = 'psi';
+    units['tyreTemp' + wheel] = 'F'; units['wheelSpeed' + wheel] = 'mph';
+    units['damperCompression' + wheel] = 'A'; units['damperRebound' + wheel] = 'A';
+});
 for (let cylinder = 1; cylinder <= 8; cylinder++) {
     units['timingCorrection' + cylinder] = 'deg'; units['misfire' + cylinder] = 'count'; units['knock' + cylinder] = 'V*ms';
 }
@@ -128,6 +132,9 @@ class Demo {
             values['target' + wheel] = 35; values['tyreTemp' + wheel] = 87 + index * 2 + wave * 2;
             values['wheelSpeed' + wheel] = data.speed / 1.609344;
             values['wheelDirection' + wheel] = data.speed > 0.1 ? 'FORWARD' : 'STANDSTILL';
+            const stroke = Math.sin(swaySeconds * 2 - index * 0.6);
+            values['damperCompression' + wheel] = 0.55 + 0.18 * stroke;
+            values['damperRebound' + wheel] = 0.75 - 0.22 * stroke;
         });
         for (let cylinder = 1; cylinder <= 8; cylinder++) {
             values['timingCorrection' + cylinder] = -cylinder * 0.3 - data.throttle * 0.2;

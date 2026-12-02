@@ -289,6 +289,16 @@ candidate('tyreTemperatureUnit', 'Reported tire temperature unit', 'sources', 'T
     diagnostic('wheelDirection' + wheel, 'Wheel direction ' + wheel, 'sources', 'Motion', 0x29, 0xDBE4, 10 + index, 1, {
         decoder: 'wheelDirection', numeric: false, pollMs: 100, staleMs: 2000, diag: { minBytes: 19, qualityAt: 15 + index },
         notes: 'ISTA IB_G05 TAB_DREHRICHTUNG: 0 standstill, 1 forward, 2 reverse; 3 undefined remains unavailable. Own wheel quality must be >50% and <=100%.' });
+    // VDP_G11 RES_0XDC75_D: four 12-byte wheel records, followed by four output states per valve type.
+    for (const [valve, actualAt, statesAt] of [['Compression', 6, 52], ['Rebound', 0, 48]]) {
+        diagnostic('damper' + valve + wheel, valve + ' valve actual current ' + wheel, 'driving', 'Dampers',
+            0x76, 0xDC75, 12 * index + actualAt, 2, {
+                unit: 'A', scale: 0.001, staleMs: 2000,
+                diag: { exactBytes: 56, validAt: statesAt + index, validValues: [0x00, 0x02, 0x04, 0x08, 0x10, 0x20] },
+                notes: 'ISTA VDP_G11 VDC_2_VENTILE_WERTE: actual valve current, unsigned BE16 mA displayed in A. ' +
+                    'Use the measured current for each documented output command, including output off. ' +
+                    'Reserved, invalid or undefined output commands suppress only that valve. Vehicle support is unverified.' });
+    }
 });
 candidate('rearTorqueShare', 'Rear axle torque share', 'driving', 'Drivetrain', 'thermal', 'basicDataSet',
     'valueDistributionLongitudinalTorqueRearAxisFrontAxis', 65535,
