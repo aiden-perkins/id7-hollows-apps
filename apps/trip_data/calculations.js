@@ -1,4 +1,5 @@
 'use strict';
+const { accountFuel, SETTLE_MS } = require('./fuel_accounting');
 
 const SAMPLE_MS = 100, ALTITUDE_DEADBAND_FT = 10;
 const HEIGHT_WINDOW_MS = 5000, MIN_HEIGHT_SPAN_MS = 3000;
@@ -12,10 +13,11 @@ function create(policy) {
         altitude: { start: null, end: null, min: null, max: null, ascent: 0, descent: 0, coverageMs: 0, anchor: null, verticalFpm: null },
         gears: { unknown: bucket() }, bands: policy.speedBands.map(() => bucket()).concat([bucket(), bucket()]) };
     if (policy.calculationVersion >= 2) { stats.distanceMs = 0; stats.movingDistanceMs = 0; }
-    if (policy.calculationVersion === 4) {
+    if (policy.calculationVersion >= 4) {
         stats.odometer = { start: null, end: null, startSource: null, endSource: null, unit: 'mi' };
         stats.tank = { start: null, end: null, startSource: null, endSource: null, unit: 'US gal' };
-        stats.economyWindow = [];
+        if (policy.calculationVersion === 4) stats.economyWindow = [];
+        else { stats.fuelBySource = Object.create(null); stats.matchedMovement = false; }
     }
     return stats;
 }
@@ -211,7 +213,7 @@ function acceptContext(stats, values) {
 function acceptCurrent(stats, previous, row, policy) {
     const values = row.values, old = previous && previous.values;
     stats.samples++; stats.durationMs = row.recordedMs;
-    if (policy.calculationVersion === 4) acceptContext(stats, values);
+    if (policy.calculationVersion >= 4) acceptContext(stats, values);
     const altitude = values.gps.state === 'live' && Number.isFinite(values.gps.altitudeFt) ? values.gps.altitudeFt : null;
     if (altitude !== null) {
         const a = stats.altitude; if (a.start === null) a.start = altitude;
@@ -227,7 +229,8 @@ function acceptCurrent(stats, previous, row, policy) {
         if (policy.calculationVersion === 4) stats.economyWindow = [];
         if (dt > 0) { stats.gears.unknown.durationMs += dt; stats.bands[stats.bands.length - 1].durationMs += dt; }
         if (policy.calculationVersion === 2) gpsDistance(stats, previous, row, policy, null, false);
-        return { distance: null, fuel: null, dt, continuous: false, distanceMs: 0, distanceStartMs: null, distanceEndMs: null, distanceIntervals: [] };
+        const fuelPoints = policy.calculationVersion === 5 ? accountFuel(stats, previous, row, policy, null) : null;
+        return { distance: null, fuel: null, fuelPoints, dt, continuous: false, distanceMs: 0, distanceStartMs: null, distanceEndMs: null, distanceIntervals: [] };
     }
     const speedOK = paired(old.speed, values.speed);
     const gearOK = old.gear.state === 'live' && values.gear.state === 'live' && old.gear.epoch === values.gear.epoch && old.gear.source === values.gear.source;
@@ -263,7 +266,7 @@ function acceptCurrent(stats, previous, row, policy) {
         } else stats.altitude.anchor = altitude;
     } else stats.altitude.anchor = altitude;
     let intervals;
-    if (policy.calculationVersion === 3 || policy.calculationVersion === 4) {
+    if (policy.calculationVersion >= 3) {
         intervals = [];
         if (speedOK) {
             const a = old.speed.value, b = values.speed.value, threshold = policy.movingMph;
@@ -302,6 +305,16 @@ function acceptCurrent(stats, previous, row, policy) {
         }
     }
     let mpg = null;
+    let fuelPoints = null;
+    if (policy.calculationVersion === 5) {
+        const beforeGallons = stats.fuelGallons, beforeMs = stats.fuelMs;
+        fuelPoints = accountFuel(stats, previous, row, policy, { startMs: previous.recordedMs, endMs: row.recordedMs,
+            elapsedMs: row.elapsedMs, gear, band, speedA: speedOK ? old.speed.value : null,
+            speedB: speedOK ? values.speed.value : null, movingMph: policy.movingMph,
+            distance: speedOK ? stats.distanceMiles : null });
+        if (stats.fuelMs > beforeMs) fuel = stats.fuelGallons - beforeGallons;
+        if (fuelPoints.length) mpg = fuelPoints[fuelPoints.length - 1].mpg;
+    }
     if (policy.calculationVersion === 4) {
         if (distance === null || fuel === null) stats.economyWindow = [];
         else {
@@ -316,34 +329,34 @@ function acceptCurrent(stats, previous, row, policy) {
             if (gallons > 0) mpg = miles / gallons;
         }
     }
-    return { distance, fuel, mpg, dt, continuous: true,
+    return { distance, fuel, mpg, fuelPoints, dt, continuous: true,
         distanceMs: intervals.reduce((sum, i) => sum + i.distanceMs, 0),
         distanceStartMs: intervals.length ? intervals[0].startMs : null, distanceEndMs: intervals.length ? intervals[intervals.length - 1].endMs : null,
         distanceIntervals: intervals };
 }
 function accept(stats, previous, row, policy) {
     if (policy.calculationVersion === 1) return acceptLegacy(stats, previous, row, policy);
-    if ([2, 3, 4].includes(policy.calculationVersion)) return acceptCurrent(stats, previous, row, policy);
+    if ([2, 3, 4, 5].includes(policy.calculationVersion)) return acceptCurrent(stats, previous, row, policy);
     throw new Error('Unsupported calculation policy');
 }
 function policy(settings) {
-    return { calculationVersion: 4, sampleMs: SAMPLE_MS, movingMph: 1,
+    return { calculationVersion: 5, sampleMs: SAMPLE_MS, movingMph: 1,
         maxIntervalMs: 5000, altitudeThresholdFt: ALTITUDE_DEADBAND_FT,
-        speedBands: settings.speedBands.slice(), rollingMpgSeconds: 60,
+        speedBands: settings.speedBands.slice(), rollingMpgSeconds: 60, fuelSettleMs: SETTLE_MS,
         distance: 'Trapezoidal integration of live Vehicle2.statusCarSpeed2 in mph over bounded monotonic sample intervals, as upstream trip computers integrate vehicle speed. GPS is not required for distance.',
         distanceTiming: 'Both endpoint speeds must be live and from the same provider epoch, with no recording-segment change or interval over the configured gap limit. Missing/stale data and interruptions contribute no distance or coverage. Getter cadence is not a sensor-rate claim.',
         distanceAllocation: 'Each accepted interval belongs to the previous connected gear and the trapezoidal-mean speed band. Moving distance integrates only the above-1-mph portion of the interval. MPG uses only intervals with both speed distance and measured fuel coverage.',
         speedBandsRule: 'Each bounded app interval uses its trapezoidal-mean vehicle-speed band; unknown speed has its own bucket. Distance and coverage use exactly the same accepted speed intervals.',
-        fuel: 'Trapezoidal integration of live nonnegative fuel flow in US gallons/hour over bounded monotonic sample intervals. Flow comes from read-only physical DME diagnostic consumption or a calibrated injection-volume counter; litres/hour are divided by 3.785411784 before accounting.',
-        fuelTiming: 'Both endpoint flows must be live with the same source and epoch, within one recording segment and the configured gap limit. Missing, stale, invalid, uncalibrated and source-change intervals have no fuel coverage; measured zero flow is valid coverage.',
+        fuel: 'Integrate each bank at its own diagnostic receipt times and sum the overlapping spans, or integrate the whole-engine OBD rate. Apply calibrated injection-counter increments only to uncovered time. Units are US gallons.',
+        fuelTiming: 'Same-source diagnostic readings bracket at most three seconds. Counter deltas require a clean calibrated window. Zero flow counts as coverage. Intervals with neither source have unknown consumption.',
         fuelAllocation: 'Fuel belongs to the previous connected gear and mean-speed band, or their unknown buckets. Matched miles, gallons and duration require both fuel and speed coverage for the identical interval; unmatched fuel remains in the observed fuel total.',
-        fuelEconomy: 'Rolling 60-second MPG is summed matched miles / summed matched gallons, reset at missing coverage or a source/epoch/recording break. A boundary interval is time-prorated; individual MPG readings are never averaged.',
+        fuelEconomy: 'Show rolling MPG after a full continuous minute of matched miles and gallons. Gaps and source or epoch changes restart the window. Speeds and flow are integrated at the exact window boundaries.',
         context: 'First and last live odometer (miles) and tank (US gallons) values retain their sources as optional context only. Neither tank differences nor odometer differences derive consumption or trip distance.',
         gear: 'Previous valid connected state holds for each bounded interval; actual gearbox precedes explicit selector fallback. Count direct forward 1–10 changes only within one source/connection; gaps, source changes and P/R/N/NP do not count as shifts.',
         elevation: 'First/last accepted altitude; ascent/descent use a deadband anchor, reset at gaps. Vertical speed uses distinct UTC-stamped GPS heights over a 3–5 second window.',
         duration: 'Monotonic recorded duration includes stationary periods and in-process sample gaps; recovery downtime is separate.',
         capabilities: { speed: true, rpm: true, engine: true, fuel: true, ignition: false, gps: true,
-            fuelUnit: 'US gal/h', fuelTotalUnit: 'US gal', fuelCoverage: 'Only live same-source, same-epoch endpoint pairs; unavailable data is not zero',
+            fuelUnit: 'US gal/h', fuelTotalUnit: 'US gal', fuelCoverage: 'Bracketed diagnostic readings or validated calibrated counter increments',
             odometer: 'optional live miles; context only', tank: 'optional live US gallons; context only',
             gear: 'actual gearbox enum, explicit selector fallback; no guessed gears' } };
 }

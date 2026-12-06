@@ -269,14 +269,18 @@ class Interior extends EventEmitter {
         const blocked = this.cabinBlocked();
         if (blocked) return blocked;
         const state = this.profile, target = this.targetColor(), preset = presetFor(target);
+        const reported = this.vehicle.reportedPreset();
         if (!state.effect && preset) {
+            const request = this.vehicle.ambientTarget;
+            if (reported && (reported === preset || request.menu === preset.menu && request.confirmed))
+                return 'iDrive reports ' + reported.label;
             if (!this.vehicle.ambientAvailable()) return 'iDrive preset control unavailable';
             if (this.vehicle.ambientError) return 'iDrive preset request failed';
-            if (this.vehicle.ambientMenu === preset.menu) return 'iDrive reports ' + preset.label;
             if (this.vehicle.ambientSentAt && Date.now() - this.vehicle.ambientSentAt > 4000) return 'iDrive has not confirmed ' + preset.label;
             return 'Requesting ' + preset.label;
         }
-        if (!Array.isArray(target) && !state.effect && !this.lights.scene) return 'iDrive controls cabin lighting';
+        if (!Array.isArray(target) && !state.effect && !this.lights.scene)
+            return reported ? 'iDrive reports ' + reported.label : 'iDrive controls cabin lighting';
         if (!this.diag.available) return 'Diagnostic link unavailable';
         if (this.scan) return 'Finding cabin lights';
         if (this.lights.state === 'none') return 'No compatible cabin lights detected';

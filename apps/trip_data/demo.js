@@ -13,14 +13,15 @@ class Demo {
         this.sim.t0 = this.startedAt;
         this.at = this.startedAt;
         this.longitude = 8; this.previous = null;
-        this.projection = new Projection();
         this.trip = { id: 'demo-current', demo: true, name: 'Demo drive', annotation: '', status: 'recording',
             startedAt: this.startedAt, endedAt: null, policy: C.policy(settings), missingWallMs: 0, gaps: [] };
         this.trip.stats = C.create(this.trip.policy);
+        this.projection = new Projection(this.trip.policy);
         this.advance(Date.now());
         this.saved = Object.assign({}, this.trip, { id: 'demo-saved', name: 'Demo mountain drive', status: 'finished',
             endedAt: this.at, stats: JSON.parse(JSON.stringify(this.trip.stats)) });
         this.savedProjection = { points: this.projection.points.slice(), distancePoints: this.projection.distancePoints.slice(),
+            fuelPoints: this.projection.fuelPoints.slice(), fuelWindowMs: this.projection.fuelWindowMs,
             rpmMax: this.projection.rpmMax, verticalFpm: this.projection.verticalFpm };
     }
     advance(now) {
@@ -43,15 +44,17 @@ class Demo {
             if ((this.at - this.startedAt) % C.SAMPLE_MS) continue;
             const row = { schemaVersion: 2, segment: 'demo', recordedMs: this.at - this.startedAt,
                 elapsedMs: this.at - this.startedAt, wallAt: this.at, values: this.live };
+            row.fuelIntervals = this.previous ? [{ source: 'demo/fuel', epoch: 1,
+                startMs: this.previous.recordedMs, endMs: row.recordedMs, startGph: this.previous.values.fuel.value,
+                endGph: this.live.fuel.value }] : [];
             const interval = C.accept(this.trip.stats, this.previous, row, this.trip.policy);
             row.distanceMiles = interval.distance !== null ? this.trip.stats.distanceMiles : null;
-            row.mpg = Number.isFinite(interval.mpg) ? interval.mpg : null;
             if (interval.distance !== null && interval.distanceMs > 0) {
                 row.distanceStartMs = interval.distanceStartMs; row.distanceEndMs = interval.distanceEndMs;
                 row.distanceIntervals = interval.distanceIntervals;
             }
             this.previous = row;
-            this.projection.add(row);
+            this.projection.add(row, false, interval.fuelPoints);
         }
     }
 }

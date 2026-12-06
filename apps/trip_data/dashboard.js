@@ -82,8 +82,10 @@ function chart(cv, t, vm, box, metric, axis, controls) {
     const valid = points.filter((p) => numeric(p[key]) && numeric(p[xkey]));
     const left = box.x + 86, top = box.y + (box.compact ? 39 : 36);
     const width = box.w - (box.compact ? 106 : 112), height = box.h - (box.compact ? 84 : 81);
-    const caption = box.compact && key === 'mpg' ? 'US MPG / 60 s' :
-        (key === 'altitude' ? 'ELEVATION' : key === 'mpg' ? 'ROLLING ECONOMY / 60 s' : 'VEHICLE SPEED') + ' / ' + V.unit(key);
+    const windowMs = vm.projection && vm.projection.fuelWindowMs || 0;
+    const warming = windowMs < 60000, seconds = Math.floor(windowMs / 100) / 10;
+    const caption = key === 'mpg' ? 'US MPG / ' + (warming ? seconds + ' of 60 s' : '60 s') :
+        (key === 'altitude' ? 'ELEVATION' : 'VEHICLE SPEED') + ' / ' + V.unit(key);
     if (box.compact) {
         const summaryWidth = box.summary ? Math.min(cv.textWidth(box.summary, 15, { font: 'bold' }) + 12, box.w * 0.65) : 0;
         label(cv, caption, box.x + 16, box.y + 24, box.w - 48 - summaryWidth, 15, t.dim);
@@ -92,8 +94,9 @@ function chart(cv, t, vm, box, metric, axis, controls) {
     for (let i = 0; i < 5; i++) cv.line(left, top + height * i / 4, left + width, top + height * i / 4, 1, t.track);
     if (!valid.length || vm.graphLoading || !vm.trip) {
         const stats = vm.trip && vm.trip.stats;
-        const fuelMessage = stats && stats.matchedMs && stats.matchedGallons === 0 ? 'No finite MPG / zero matched fuel' :
-            stats && stats.fuelMs ? 'Waiting for matched fuel and speed samples' : 'Fuel consumption is unavailable';
+        const fuelMessage = !warming ? 'No finite MPG / zero matched fuel' :
+            windowMs > 0 ? 'Matched ' + seconds + ' of 60 seconds' :
+                stats && stats.fuelMs ? 'Waiting for matched fuel and speed samples' : 'Fuel consumption is unavailable';
         const why = vm.graphLoading ? 'Loading recorded samples' : vm.graphError || vm.graphSkipped ? 'Samples could not be read' :
             !vm.trip ? 'Start a trip to record this view' :
             xkey === 'distance' ? 'Distance alignment unavailable' : key === 'altitude' ? 'Waiting for valid altitude' :
@@ -222,6 +225,11 @@ function table(cv, t, columns, rows, x, y, w, rowHeight, size) {
         row.forEach((value, j) => { label(cv, value, cellX + 9, py + rowHeight / 2 + 7, w * columns[j][1] - 18, size || 20, j === 0 ? blue : t.text, { font: j === 0 ? 'label' : 'num' }); cellX += w * columns[j][1]; });
     });
 }
+function matchedCells(b) {
+    if (!b || !b.matchedMs) return ['--', '--', '--'];
+    return [amount(b.matchedMiles), amount(b.matchedGallons),
+        b.matchedGallons > 0 ? amount(b.matchedMiles / b.matchedGallons) : b.matchedMiles > 0 ? 'Coast' : 'N/A'];
+}
 function fuel(cv, t, vm) {
     const s = vm.trip, a = s && s.stats;
     const top = vm.contentTop, h = vm.contentBottom - top;
@@ -246,18 +254,19 @@ function fuel(cv, t, vm) {
     label(cv, 'Speed bands ' + (start + 1) + '-' + Math.min(start + vm.bandRows, names.length) + ' / ' + names.length, 910, top + 31, 642, 22, t.text, { font: 'bold' });
     const rows = names.slice(start, start + vm.bandRows).map((name, i) => {
         const b = a && a.bands && a.bands[start + i];
-        if (vm.tableCoverage) return [name, b ? amount(b.durationMs / 60000) : '--',
+        if (vm.tableMode === 'coverage') return [name, b ? amount(b.durationMs / 60000) : '--',
             b && b.durationMs ? amount(b.distanceMs / b.durationMs * 100) : '--',
             b && b.durationMs ? amount(b.fuelMs / b.durationMs * 100) : '--',
             b && b.durationMs ? amount(b.matchedMs / b.durationMs * 100) : '--'];
-        return [name, b ? amount(b.durationMs / 60000) : '--', b && b.distanceMs ? amount(b.distanceMiles) : '--',
-            b && b.fuelMs ? amount(b.fuelGallons) : '--',
-            b && b.matchedMs && b.matchedGallons > 0 ? amount(b.matchedMiles / b.matchedGallons) :
-                b && b.matchedMs ? (b.matchedMiles > 0 ? 'Coast' : 'N/A') : '--'];
+        const first = [name, b ? amount(b.durationMs / 60000) : '--'];
+        if (vm.tableMode === 'totals') return first.concat(b && b.distanceMs ? amount(b.distanceMiles) : '--',
+            b && b.fuelMs ? amount(b.fuelGallons) : '--');
+        return first.concat(matchedCells(b));
     });
     const distanceLabel = s && s.policy.calculationVersion === 2 ? 'Dist %' : 'Speed %';
-    const columns = vm.tableCoverage ? [['mph', 0.2], ['Time min', 0.2], [distanceLabel, 0.2], ['Fuel %', 0.2], ['Match %', 0.2]] :
-        [['mph', 0.2], ['Time min', 0.2], ['Miles', 0.2], ['US gal', 0.2], ['MPG', 0.2]];
+    const columns = vm.tableMode === 'coverage' ? [['mph', 0.2], ['Time min', 0.2], [distanceLabel, 0.2], ['Fuel %', 0.2], ['Match %', 0.2]] :
+        vm.tableMode === 'totals' ? [['mph', 0.24], ['Time min', 0.24], ['Observed mi', 0.26], ['Observed US gal', 0.26]] :
+            [['mph', 0.16], ['Time min', 0.18], ['Matched mi', 0.22], ['Matched US gal', 0.26], ['MPG', 0.18]];
     table(cv, t, columns, rows, 900, top + 41, 668, (h - 102) / vm.bandRows, 22);
     label(cv, V.distanceSource(s), 910, top + h - 15, 642, 16, t.dim);
 }
@@ -267,25 +276,26 @@ function gears(cv, t, vm) {
     const rpmMax = validRpm(projectedPeak) ? projectedPeak : r && validRpm(r.max) ? r.max : null;
     const top = vm.contentTop, h = vm.contentBottom - top;
     panel(cv, t, 24, top, 1108, h);
-    const names = ['1', '2', '3', '4', '5', '6', '7', '8', 'R'];
-    const rows = names.map((name) => {
+    const names = V.gearNames(a), start = vm.tablePage * vm.gearRows;
+    const rows = names.slice(start, start + vm.gearRows).map((name) => {
         const b = gearStats[name];
         const distanceShare = b && b.distanceMs && a.distanceMiles > 0 ? amount(b.distanceMiles / a.distanceMiles * 100) + '%' : '--';
-        if (vm.tableCoverage) return [name, b ? amount(b.durationMs / 1000) : '--',
-            distanceShare,
+        if (vm.tableMode === 'coverage') return [name, b ? amount(b.durationMs / 1000) : '--',
+            b && b.durationMs ? amount(b.distanceMs / b.durationMs * 100) + '%' : '--',
             b && b.durationMs ? amount(b.fuelMs / b.durationMs * 100) + '%' : '--',
             b && b.durationMs ? amount(b.matchedMs / b.durationMs * 100) + '%' : '--', b ? String(b.shifts) : '--'];
-        return [name, b ? amount(b.durationMs / 1000) : '--', b && b.distanceMs ? amount(b.distanceMiles) : '--',
-            b ? String(b.shifts) : '--', b && b.fuelMs ? amount(b.fuelGallons) : '--',
-            b && b.matchedMs && b.matchedGallons > 0 ? amount(b.matchedMiles / b.matchedGallons) :
-                b && b.matchedMs ? (b.matchedMiles > 0 ? 'Coasting' : 'Undefined') : '--',
-            distanceShare];
+        const first = [name, b ? amount(b.durationMs / 1000) : '--', b ? String(b.shifts) : '--'];
+        if (vm.tableMode === 'totals') return first.concat(b && b.distanceMs ? amount(b.distanceMiles) : '--',
+            b && b.fuelMs ? amount(b.fuelGallons) : '--', distanceShare);
+        return first.concat(matchedCells(b));
     });
-    const distanceLabel = 'Trip miles %';
-    const columns = vm.tableCoverage ? [['Gear', 0.1], ['Time / s', 0.2], [distanceLabel, 0.18], ['Fuel %', 0.18], ['Matched %', 0.2], ['Shifts', 0.14]] :
-        [['Gear', 0.08], ['Time / s', 0.18], ['Miles', 0.15], ['Shifts', 0.09], ['US gal', 0.15], ['US MPG', 0.15], [distanceLabel, 0.2]];
-    table(cv, t, columns, rows, 34, top + 8, 1088, (h - 76) / names.length, 21);
-    label(cv, V.distanceSource(vm.trip), 42, top + h - 12, 1072, 16, t.dim);
+    const distanceLabel = vm.trip && vm.trip.policy.calculationVersion === 2 ? 'Dist %' : 'Speed %';
+    const columns = vm.tableMode === 'coverage' ? [['Gear', 0.13], ['Time / s', 0.17], [distanceLabel, 0.18], ['Fuel %', 0.18], ['Matched %', 0.2], ['Shifts', 0.14]] :
+        vm.tableMode === 'totals' ? [['Gear', 0.13], ['Time / s', 0.17], ['Shifts', 0.1], ['Observed mi', 0.2], ['Observed US gal', 0.24], ['Trip miles %', 0.16]] :
+            [['Gear', 0.13], ['Time / s', 0.17], ['Shifts', 0.1], ['Matched mi', 0.22], ['Matched US gal', 0.23], ['US MPG', 0.15]];
+    table(cv, t, columns, rows, 34, top + 8, 1088, (h - 76) / vm.gearRows, 21);
+    const page = names.length > vm.gearRows ? '  /  Page ' + (vm.tablePage + 1) + ' of ' + Math.ceil(names.length / vm.gearRows) : '';
+    label(cv, V.distanceSource(vm.trip) + page, 42, top + h - 12, 1072, 16, t.dim);
     panel(cv, t, 1148, top, 428, h, 'ENGINE / GEAR SUMMARY');
     [
         ['RPM minimum', r && r.min], ['RPM maximum', rpmMax],
@@ -299,8 +309,7 @@ function gears(cv, t, vm) {
     coverageBar(cv, t, 1166, top + h - 122, 392, 'RPM coverage', r ? r.coverageMs : 0, a ? a.durationMs : 0);
     const time = (key) => gearStats[key] ? amount(gearStats[key].durationMs / 1000) : '--';
     label(cv, 'P ' + time('P') + ' / N ' + time('N') + ' s', 1166, top + h - 76, 392, 17, t.dim);
-    const unknown = a ? Object.keys(gearStats).filter((key) => !names.includes(key) && !['P', 'N', 'NP'].includes(key))
-        .reduce((total, key) => total + (gearStats[key] && gearStats[key].durationMs || 0), 0) : null;
+    const unknown = a ? (gearStats.unknown && gearStats.unknown.durationMs || 0) : null;
     label(cv, 'N/P ' + time('NP') + ' / Unknown ' + (unknown === null ? '--' : amount(unknown / 1000)) + ' s', 1166, top + h - 44, 392, 17, t.dim);
     label(cv, 'Shifts count forward-gear changes only.', 1166, top + h - 13, 392, 16, t.dim);
 }

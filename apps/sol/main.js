@@ -2,10 +2,13 @@
 
 const mgu = require('./kit/mgu');
 const { Diag } = require('./kit/diag');
+const { listSheet } = require('./kit/sheet');
 const { Vehicle } = require('./vehicle');
 const { Interior } = require('./interior');
+const { PresetPalette } = require('./palette');
 const { Exterior } = require('./exterior');
 const View = require('./view');
+const { lampCheckSheet } = require('./animation-ui');
 
 const WIDTH = 1600, HEIGHT = 520;
 
@@ -50,14 +53,31 @@ mgu.run({
     async start(ctx) {
         const { ui, settings } = ctx;
         const { vehicle, interior, exterior } = ctx.background || background(ctx);
-        const state = { page: 0, editMode: null, draft: null, exterior: 'switch', output: null };
+        const palette = new PresetPalette(ctx);
+        const state = { page: 0, editMode: null, draft: null, exterior: 'functions', lamps: { functions: null, outputs: null }, sequencePage: false };
         let loop = null, dirty = true, tracks = [], drag = null, previousDraw = 0;
         const shown = () => ui.isVisible('MAIN') && (!ui.hasFocus || ui.hasFocus('MAIN')) && !(ctx.display && ctx.display.sheet);
         const changed = () => { dirty = true; if (loop) loop.kick(); };
+        const refreshPalette = (name) => { palette.refresh(name); changed(); };
+        if (ctx.settingsRow) ctx.settingsRow({
+            label: 'iDrive preset colors',
+            value: () => palette.current ? palette.current.name : 'Color unavailable',
+            open: () => {
+                refreshPalette();
+                return listSheet({ schema: [] }, 'iDrive preset colors', { extra: () => [
+                    { label: 'Reload data/inbox', value: palette.notice, open: () => refreshPalette() },
+                    ...palette.files.map((name) => ({
+                        label: name, value: palette.current && name === palette.current.name ? 'Imported' : 'Import',
+                        open: () => refreshPalette(name),
+                    })),
+                ] });
+            },
+        });
         const act = (run) => {
-            const page = state.page, exteriorPage = state.exterior;
+            const page = state.page, exteriorPage = state.exterior, sequencePage = state.sequencePage;
             return () => {
-                if (!shown() || state.page !== page || (page === 3 && state.exterior !== exteriorPage)) return;
+                if (!shown() || state.page !== page || (page === 3 && state.exterior !== exteriorPage) ||
+                    (page === 4 && state.sequencePage !== sequencePage)) return;
                 vehicle.lastUse = Date.now();
                 return run();
             };
@@ -66,8 +86,14 @@ mgu.run({
         function page(index) {
             drag = null;
             state.page = index;
+            if (index !== 4) state.sequencePage = false;
             if (index !== 0) { state.editMode = null; state.draft = null; }
-            if (index === 3 && state.exterior !== 'outputs') vehicle.watchSwitch();
+            changed();
+        }
+
+        function openSheet(sheet) {
+            if (ctx.sheet(sheet)) return;
+            exterior.note = 'Use the full-screen canvas to open lighting settings';
             changed();
         }
 
@@ -90,7 +116,10 @@ mgu.run({
             previousDraw = Date.now();
             const cv = ctx.canvas(WIDTH, HEIGHT);
             tracks = View.render(cv, ctx.theme(), {
-                state, vehicle, interior, exterior, act, rgb, selectColor,
+                state, vehicle, interior, exterior, palette, act, rgb, selectColor,
+                openSheet,
+                openLampCheck: () => openSheet(lampCheckSheet(ctx, exterior)),
+                sequencePage: (on) => { state.sequencePage = on; changed(); },
                 adjust: (group, amount) => setSlider(group, (group === 'brightness' ? interior.profile.brightness : rgb()[group]) + amount),
                 editMode: (mode) => {
                     state.editMode = mode;
@@ -101,10 +130,9 @@ mgu.run({
                 saveMode: () => { interior.setColor(state.draft, state.editMode); page(1); },
                 selectExterior: (selection) => {
                     state.exterior = selection;
-                    if (selection !== 'outputs') vehicle.watchSwitch();
                     changed();
                 },
-                selectOutput: (id) => { state.output = id; changed(); },
+                selectLamp: (id) => { state.lamps[state.exterior] = id; changed(); },
             });
             return ui.image('MAIN_GFX', cv);
         }
@@ -134,10 +162,12 @@ mgu.run({
         ui.onVisible((name, visible) => {
             if (name !== 'MAIN') return;
             vehicle.setVisible(visible);
-            if (!visible) { drag = null; interior.save(); }
+            if (visible) palette.refresh();
+            else { drag = null; interior.save(); }
             changed();
         });
         vehicle.setVisible(ui.isVisible('MAIN'));
+        if (ui.isVisible('MAIN')) palette.refresh();
         ctx.onLayout(changed);
         settings.onChange(changed);
         vehicle.on('change', changed);

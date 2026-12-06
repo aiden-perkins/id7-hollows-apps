@@ -5,13 +5,23 @@ const { mix } = require('./kit/canvas');
 const { hex } = require('./scenes');
 const { MODES, EFFECTS } = require('./interior');
 const { PRESETS, presetFor } = require('./presets');
-const { FUNCTIONS, PATTERNS } = require('./exterior');
-const { SWITCH_COMMANDS } = require('./vehicle');
+const { FUNCTIONS, FUNCTION_PAIRS, OUTPUT_PAIRS } = require('./exterior');
+const { exteriorAnimations } = require('./animation-ui');
 
 const TABS = ['Interior colors', 'Interior modes', 'Interior animations', 'Exterior control', 'Exterior animations'];
 const C = { bg: '#10151d', panel: '#171f2a', line: '#2e3a4a', soft: '#223042', text: '#f4f6fa', muted: '#acb9c9', accent: '#ffc56e', red: '#ff8e83' };
-const EXT_PAGES = [['switch', 'Factory switch'], ['functions', 'Lamp functions'], ['outputs', 'Lamp outputs']];
-const OUTPUT_SETTINGS = [[true, 'On', 'output-on'], [false, 'Off', 'output-off'], [null, 'Vehicle control', 'output-vehicle']];
+const EXT_PAGES = [['functions', 'Lamp functions'], ['outputs', 'Lamp outputs']];
+const LAMP_MODES = [[false, 'Off'], [true, 'On'], [null, 'Vehicle control']];
+const SIDES = ['Left', 'Right'];
+const FUNCTION_PANELS = [
+    FUNCTION_PAIRS.map(([label, left, right]) => [label, [left, right]]),
+    [
+        ['Headlamps', ['high'], ['High beams']],
+        ['Fog lamps', ['fog', 'rearFog'], ['Front', 'Rear']],
+        ['Rear lamps', ['brake', 'reverse'], ['Brake', 'Reverse']],
+    ],
+];
+const OUTPUT_PANELS = [OUTPUT_PAIRS.map(([label, left, right]) => [label, [left[0], right[0]]])];
 
 function text(cv, label, x, y, size, color, options) {
     cv.text(label, x, y, size, color || C.text, Object.assign({ literal: true }, options));
@@ -55,10 +65,32 @@ function slider(cv, data, tracks, group, index, label, value, max, ramp) {
     tracks.push({ x, y, w, h, max, group });
 }
 
+function presetSwatch(cv, x, y, w, h, colors) {
+    const upper = colors && colors.upper, lower = colors && colors.lower;
+    const band = (top, height, rgb) => {
+        cv.fillRect(x, top, w, height, rgb || C.panel);
+        if (!rgb) cv.line(x + 2, top + height - 2, x + w - 2, top + 2, 1, C.muted);
+    };
+    if (upper === lower) band(y, h, upper);
+    else {
+        const half = Math.floor(h / 2);
+        band(y, half, upper);
+        band(y + half, h - half, lower);
+    }
+    cv.strokeRoundRect(x, y, w, h, 1, 1, C.muted);
+}
+
+function presetText(preset, colors) {
+    if (!colors || (!colors.upper && !colors.lower)) return preset.label + ' · Color unavailable';
+    if (colors.upper === colors.lower) return preset.label + ' · ' + colors.upper;
+    return preset.label + ' · Lower ' + (colors.lower || 'unavailable') + ' / Upper ' + (colors.upper || 'unavailable');
+}
+
 function colors(cv, data, tracks) {
-    const { interior, state } = data;
+    const { interior, state, palette, vehicle } = data;
     const { profile } = interior, rgb = data.rgb(), editing = state.editMode;
     const selection = editing ? state.draft : interior.baseColor();
+    const selectedPreset = editing ? presetFor(state.draft) : vehicle.reportedPreset();
     const mode = MODES.find(([key]) => key === editing);
     panel(cv, 30, 54, 950, 392);
     panel(cv, 998, 54, 572, 392);
@@ -82,16 +114,19 @@ function colors(cv, data, tracks) {
         button(cv, 712, 378, 246, 50, 'Save mode color', data.act(data.saveMode), 'save-mode', { selected: true });
     }
 
-    text(cv, 'iDrive presets', 1025, 107, 31, C.text, { font: 'bold' });
-    PRESETS.forEach(({ id, label, primary, secondary }, i) => {
+    text(cv, 'iDrive presets', 1025, 86, 29, C.text, { font: 'bold' });
+    const caption = selectedPreset ? presetText(selectedPreset, palette.colors(selectedPreset)) :
+        editing ? (Array.isArray(selection) ? 'Custom RGB' : 'Cabin default') :
+        vehicle.factoryAmbient === false ? 'Ambient lighting off' : 'Waiting for iDrive selection';
+    text(cv, caption, 1025, 112, 19, C.muted);
+    PRESETS.forEach((preset, i) => {
         const x = 1025 + i % 2 * 264, y = 124 + Math.floor(i / 2) * 51;
-        const selected = selection === id;
-        button(cv, x, y, 252, 45, label, data.act(() => data.selectColor(id)), 'preset-' + id, { selected, size: 19 });
-        cv.roundRect(x + 11, y + 13, 16, 19, 4, primary);
-        if (secondary) cv.fillRect(x + 19, y + 14, 7, 17, secondary);
+        button(cv, x, y, 252, 45, preset.label, data.act(() => data.selectColor(preset.id)), 'preset-' + preset.id,
+            { selected: selectedPreset === preset, size: 19 });
+        presetSwatch(cv, x + 11, y + 12, 18, 21, palette.colors(preset));
     });
     button(cv, 1289, 379, 252, 45, editing ? 'Use cabin default' : 'Use vehicle setting', data.act(() => data.selectColor(null)),
-        'preset-default', { selected: selection === null, size: 19 });
+        'preset-default', { selected: !selectedPreset && selection === null, size: 19 });
 }
 
 function modes(cv, data) {
@@ -105,10 +140,11 @@ function modes(cv, data) {
         panel(cv, x, 124, w, 322, active);
         text(cv, label, x + 27, 184, 41, C.text, { font: 'bold' });
         if (active) text(cv, 'Current', x + w - 27, 183, 23, C.accent, { align: 'right' });
-        cv.roundRect(x + 28, 209, 448, 83, 12, preset ? preset.primary : color || C.soft);
-        if (preset && preset.secondary) cv.roundRect(x + 252, 209, 224, 83, 12, preset.secondary);
-        const description = preset ? preset.label : color ? hex(color).toUpperCase() : 'Cabin default';
-        text(cv, description, x + 29, 326, 23, C.muted, { font: color && !preset ? 'num' : 'label' });
+        const coded = data.palette.colors(preset);
+        if (preset) presetSwatch(cv, x + 28, 209, 448, 83, coded);
+        else cv.roundRect(x + 28, 209, 448, 83, 12, color || C.soft);
+        const description = preset ? presetText(preset, coded) : color ? hex(color).toUpperCase() : 'Cabin default';
+        text(cv, description, x + 29, 326, preset ? 18 : 23, C.muted, { font: color && !preset ? 'num' : 'label' });
         button(cv, x + 27, 359, 216, 61, 'Set color', data.act(() => data.editMode(mode)), 'mode-edit-' + mode);
         button(cv, x + 254, 359, 223, 61, 'Use default', data.act(() => interior.setColor(null, mode)), 'mode-clear-' + mode, { disabled: !color });
     });
@@ -126,132 +162,131 @@ function interiorAnimations(cv, data) {
     });
 }
 
-function grid(items, drawButton) {
-    items.forEach((item, i) => drawButton(item, 30 + i % 4 * 388, 130 + Math.floor(i / 4) * 84));
+function lampButton(cv, theme, x, y, w, h, label, run, key, selected) {
+    if (G.button(cv, theme, x, y, w, h, label, run, { key, primary: selected, busy: !run })) return;
+    // The kit draws its page buttons only when it owns the renderer.
+    button(cv, x, y, w, h, label, run, key, { selected, disabled: !run });
 }
 
-function factoryButton(cv, data, command, x, y, label) {
-    const { vehicle, exterior } = data;
-    const available = vehicle.switchAvailable();
-    const selected = available && vehicle.switchSelected(command);
-    const known = command.field && available && typeof vehicle.lightSwitch[command.field] === 'boolean';
-    const caption = known ? label + (selected ? ' / On' : ' / Off') : label;
-    button(cv, x, y, 376, 72, caption, data.act(() => exterior.setFactorySwitch(command, !selected)), 'switch-' + command.id,
-        { selected, disabled: exterior.factoryPending || !vehicle.switchAllowed(command) });
+function lampControl(data, id) {
+    const { exterior, state } = data;
+    if (state.exterior === 'outputs') {
+        const output = exterior.outputs.find(([key]) => key === id);
+        if (!output) return null;
+        const job = exterior.job && exterior.job.kind === 'outputs' ? exterior.job : null;
+        const mode = exterior.outputMode(id);
+        const pending = job && mode === undefined && (job.wanted.has(id) || job.owned.has(id) || job.confirmed.has(id));
+        const reading = exterior.outputReadings.get(id);
+        const hint = reading === 0 || reading === 1 ? 'Last BDC reading · ' + (reading ? 'On' : 'Off') : 'Output state unknown';
+        return {
+            id, label: output[1], mode, pending, hint,
+            releaseUnconfirmed: !pending && exterior.unreleasedOutputs.has(id) && mode === undefined,
+            canSet: () => exterior.canSetOutput(id), apply: (mode) => exterior.setOutput(id, mode),
+        };
+    }
+    const lamp = FUNCTIONS.find(([key]) => key === id);
+    if (!lamp) return null;
+    const job = exterior.functionJob;
+    const unconfirmed = exterior.unconfirmedFunctions.has(id);
+    if (!exterior.functionsSupported) return null;
+    const mode = exterior.functionMode(id);
+    let hint = id === 'high' ? 'Individual beam requests are on Lamp outputs.' : 'This function supports On and Vehicle control.';
+    if (exterior.unconfirmedFunctions.size && !unconfirmed) {
+        const outstanding = FUNCTIONS.find(([key]) => exterior.unconfirmedFunctions.has(key));
+        if (outstanding) hint = 'Select ' + outstanding[1].toLowerCase() + ' and retry Vehicle control.';
+    }
+    return {
+        id, label: lamp[1], mode, hint,
+        pending: mode === undefined && job && (job.name === id || job.nextName === id),
+        releaseUnconfirmed: unconfirmed && !job,
+        canSet: (mode) => exterior.canSetFunction(id, mode), apply: (mode) => exterior.setFunction(id, mode),
+    };
 }
 
-function exteriorControl(cv, data) {
-    const { exterior, state, vehicle } = data;
+function lampActions(cv, theme, data, lamp) {
+    const { state, exterior } = data;
+    const outputs = state.exterior === 'outputs';
+    const title = lamp ? lamp.label : outputs ? 'Select a lamp output' : 'Select a lamp function';
+    let hint = lamp && lamp.hint;
+    if (lamp && lamp.releaseUnconfirmed) hint = lamp.canSet(null) ? 'Release unconfirmed. Choose Vehicle control to retry.' : 'Release unconfirmed.';
+    if (!lamp && !(outputs ? exterior.outputs.length : exterior.functionsSupported)) {
+        const type = outputs ? 'individual outputs' : 'diagnostic functions';
+        hint = exterior.scanned ? 'The controller did not report ' + type + '.' : 'Use Detect lamps to find ' + type + '.';
+    }
+    panel(cv, 30, 346, 1540, 104);
+    text(cv, title, 51, 378, 26, C.text, { font: 'bold' });
+    if (hint) text(cv, hint, 782, 417, 22, C.muted);
+    LAMP_MODES.forEach(([mode, label], i) => {
+        const selected = !!lamp && lamp.mode === mode;
+        const enabled = lamp && (selected || lamp.canSet(mode));
+        const run = enabled && data.act(() => {
+            if (state.lamps[state.exterior] !== lamp.id) return;
+            const live = lampControl(data, lamp.id);
+            if (live && live.mode !== mode && live.canSet(mode)) return live.apply(mode);
+        });
+        const key = 'lamp-mode-' + (lamp ? lamp.id : 'none') + '-' + mode;
+        lampButton(cv, theme, 51 + i * 205, 387, i === 2 ? 281 : 191, 50, label, run, key, selected);
+    });
+}
+
+function lampPicker(cv, theme, data) {
+    const { state } = data, outputs = state.exterior === 'outputs';
+    const panels = outputs ? OUTPUT_PANELS : FUNCTION_PANELS;
+    const width = outputs ? 1540 : 762;
+    let selected = null;
+    panels.forEach((rows, column) => {
+        const x = 30 + column * 778;
+        panel(cv, x, 120, width, 218);
+        const stride = outputs ? 53 : 70;
+        rows.forEach(([label, ids, captions = SIDES], row) => {
+            const y = (outputs ? 125 : 130) + row * stride, h = outputs ? 46 : 56;
+            text(cv, label, x + 22, y + h / 2 + 9, 26, C.text, { font: 'bold' });
+            const start = outputs ? 510 : 253;
+            const w = (width - start - 18 - (ids.length - 1) * 14) / ids.length;
+            ids.forEach((id, i) => {
+                const lamp = lampControl(data, id), picked = !!lamp && state.lamps[state.exterior] === id;
+                let caption = captions[i];
+                if (lamp && typeof lamp.mode === 'boolean') caption += lamp.mode ? ' · On' : ' · Off';
+                else if (lamp && lamp.releaseUnconfirmed) caption += ' · ?';
+                else if (lamp && lamp.pending) caption += ' · …';
+                const pick = lamp && data.act(() => data.selectLamp(id));
+                lampButton(cv, theme, x + start + i * (w + 14), y, w, h, caption, pick, 'pick-lamp-' + id, picked);
+                // The knob follows target insertion order. One click after the picked lamp reaches its modes.
+                if (picked) { selected = lamp; lampActions(cv, theme, data, lamp); }
+            });
+        });
+    });
+    if (!selected) lampActions(cv, theme, data, null);
+}
+
+function exteriorControl(cv, data, _tracks, theme) {
+    const { exterior, state } = data;
     const busy = exterior.busy || exterior.active;
     EXT_PAGES.forEach(([id, label], i) => {
-        button(cv, 30 + i * 250, 58, 232, 51, label, data.act(() => data.selectExterior(id)), 'ext-' + id, { selected: state.exterior === id });
+        lampButton(cv, theme, 30 + i * 250, 58, 232, 51, label, data.act(() => data.selectExterior(id)), 'ext-' + id, state.exterior === id);
     });
-    if (state.exterior !== 'switch') {
-        button(cv, 1288, 58, 282, 51, 'Detect lamps', data.act(() => exterior.detect()), 'detect-lamps',
-            { disabled: busy || !!exterior.blocked('scan') });
+    if (state.exterior === 'outputs' && exterior.suggestHeadlightRead) {
+        const read = !busy && !exterior.blocked('headlights') && data.act(() => exterior.readHeadlights());
+        lampButton(cv, theme, 950, 58, 320, 51, 'Read FLM02 channels', read, 'read-headlights', false);
     }
-
-    if (state.exterior === 'switch') {
-        grid(SWITCH_COMMANDS, (command, x, y) => factoryButton(cv, data, command, x, y, command.label));
-        return;
-    }
-
-    if (state.exterior === 'functions') {
-        const blocked = !!exterior.blocked();
-        const supported = exterior.scanned && exterior.strobe.kind === 'fn';
-        const job = exterior.functionJob;
-        grid(FUNCTIONS, ([id, label], x, y) => {
-            const current = job && job.name === id;
-            const factory = SWITCH_COMMANDS.find((command) => command.lampFunction === id);
-            if (!current && factory && vehicle.switchOperable(factory)) {
-                factoryButton(cv, data, factory, x, y, factory.label + ' (iDrive)');
-                return;
-            }
-            const on = current && job.accepted && !job.finishing && !job.cancelled;
-            const caption = supported ? label + (on ? ' / On' : current ? ' / …' : ' / Off') : label;
-            button(cv, x, y, 376, 72, caption, data.act(() => exterior.setFunction(id, !current)), 'lamp-' + id,
-                { selected: on, disabled: current ? job.finishing || job.cancelled : !supported || busy || blocked });
-        });
-        const hint = supported ? 'One diagnostic hold at a time while parked. Off returns it to the vehicle.' :
-            exterior.scanned ? 'The controller did not report diagnostic lamp functions.' : 'Select Detect lamps to check for parked diagnostic controls.';
-        text(cv, vehicle.switchNote || hint, 32, 421, 24, C.muted);
-        return;
-    }
-
-    if (!exterior.outputs.length) {
-        const hint = exterior.scanned ? 'The controller did not report individual lamp outputs.' : 'Select Detect lamps to find individual outputs.';
-        text(cv, hint, 33, 169, 25, C.muted);
-        return;
-    }
-    grid(exterior.outputs, ([id, label], x, y) => {
-        const on = exterior.outputState(id);
-        button(cv, x, y, 376, 72, label + (on === undefined ? '' : on ? ' / On' : ' / Off'),
-            data.act(() => data.selectOutput(id)), 'output-' + id, { selected: state.output === id });
-    });
-    const output = state.output, selected = exterior.outputs.find(([id]) => id === output);
-    text(cv, selected ? selected[1] : 'Select a lamp output', 33, 374, 26, C.text, { font: 'bold' });
-    const enabled = exterior.canSetOutput(output), value = exterior.outputState(output);
-    OUTPUT_SETTINGS.forEach(([on, label, key], i) => {
-        const select = data.act(() => {
-            if (state.output === output) return exterior.setOutput(output, on);
-        });
-        button(cv, 769 + 270 * i, 336, 261, 59, label, select, key, {
-            disabled: !enabled, selected: !!selected && (on === null ? value === undefined : value === on),
-        });
-    });
-}
-
-function patternGraphic(cv, x, y, pattern) {
-    const phases = { strobe: [[1, 1], [0, 0], [1, 1]], show: [[1, 0], [1, 1], [0, 1]], cop: [[1, 0], [1, 1], [0, 1]] }[pattern];
-    phases.forEach((phase, step) => {
-        const left = x + 12 + step * 151;
-        cv.roundRect(left, y, 137, 77, 10, C.bg);
-        phase.forEach((on, side) => {
-            const color = pattern === 'show' && step === 1 ? '#ffc56e' : '#e6f2ff';
-            cv.roundRect(left + 17 + side * 57, y + 28, 46, 21, 7, on ? color : C.line);
-        });
-    });
-}
-
-function exteriorAnimations(cv, data) {
-    const exterior = data.exterior, blocked = !!exterior.blocked();
-    PATTERNS.forEach(([id, name, description], i) => {
-        const x = 30 + i * 518, active = exterior.pattern === id;
-        panel(cv, x, 54, 504, 337, active);
-        text(cv, name, x + 26, 117, 39, C.text, { font: 'bold' });
-        patternGraphic(cv, x + 14, 145, id);
-        description.forEach((line, row) => text(cv, line, x + 27, 256 + row * 26, 23, C.muted));
-        button(cv, x + 26, 306, 452, 60, active ? 'On' : 'Off',
-            data.act(() => exterior.setPattern(id, !active)), 'pattern-' + id,
-            { selected: active, disabled: !active && (blocked || exterior.active || exterior.busy || !exterior.canPattern(id)) });
-    });
-    text(cv, 'Repeats while parked, with cooldowns between runs.', 33, 429, 23, C.muted);
-    if (exterior.strobe.head && !exterior.strobe.high) {
-        button(cv, 1248, 400, 322, 47, 'Learn high beams', data.act(() => exterior.learn()), 'learn-high',
-            { disabled: !!exterior.blocked('learn') || exterior.busy || exterior.active });
-    } else if (!exterior.strobe.kind) {
-        button(cv, 1288, 400, 282, 47, 'Detect lamps', data.act(() => exterior.detect()), 'detect-effects',
-            { disabled: !!exterior.blocked('scan') || exterior.busy });
-    }
+    const detect = !busy && !exterior.blocked('scan') && data.act(() => exterior.detect());
+    lampButton(cv, theme, 1288, 58, 282, 51, 'Detect lamps', detect, 'detect-lamps', false);
+    lampPicker(cv, theme, data);
 }
 
 function render(cv, theme, data) {
     const { state, exterior, interior, vehicle } = data;
     const tracks = [];
     cv.clear(C.bg);
-    [colors, modes, interiorAnimations, exteriorControl, exteriorAnimations][state.page](cv, data, tracks);
+    const pageStatus = state.page === 4 ? exteriorAnimations(cv, theme, data, lampButton) :
+        [colors, modes, interiorAnimations, exteriorControl][state.page](cv, data, tracks, theme);
     cv.fillRect(30, 458, 1540, 1, C.line);
     let status;
     if (state.page < 3) {
         status = interior.status();
         if (state.page === 1 && vehicle.mode === null) status = 'Waiting for driving mode';
         if (exterior.busy && !interior.blocked()) status = 'Cabin updates paused during exterior diagnostics';
-    } else if (state.page === 3 && exterior.factoryPending) {
-        status = 'Applying factory light switch';
-    } else if (state.page === 3 && state.exterior === 'switch') {
-        if (exterior.active && vehicle.switchAvailable()) status = 'Selecting a factory switch returns the lamps to the vehicle';
-        else status = vehicle.switchNote || (vehicle.switchAvailable() ? 'The vehicle controls which switches are available' : 'Factory light switch unavailable');
-    } else status = exterior.status();
+    } else status = pageStatus || exterior.status();
     text(cv, status, 33, 498, 25, C.muted);
     if (exterior.active) button(cv, 1262, 466, 308, 48, 'Stop exterior', data.act(() => exterior.stop()), 'stop-exterior', { danger: true });
     G.frame(cv, theme, TABS, state.page, []);

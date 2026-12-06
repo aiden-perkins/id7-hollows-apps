@@ -1,5 +1,6 @@
 'use strict';
 const C = require('./calculations');
+const { finishFuel } = require('./fuel_accounting');
 const { mono } = require('./sources');
 const { bulkDeletable, ended, CHUNK_LIMIT, storageFull } = require('./storage');
 
@@ -174,6 +175,7 @@ class Recorder {
         };
         this.session = session;
         this.engineCandidate = null;
+        this.sources.fuel.beginRecording(now);
         this.syncSources();
         this.checkpoint(session);
         this.timer = setInterval(() => this.tick(), C.SAMPLE_MS);
@@ -188,8 +190,9 @@ class Recorder {
         const now = mono(), s = session.summary;
         try {
             const recordedMs = Math.max(0, now - session.startedMono);
-            const row = { schemaVersion: 2, segment: s.id + ':' + session.segment, recordedMs, elapsedMs: recordedMs,
-                wallAt: Date.now(), values: this.sources.sample(now, false) };
+            const row = { schemaVersion: 2, segment: s.id + ':' + session.segment, recordedMs, elapsedMs: recordedMs, wallAt: Date.now() };
+            this.sources.fuel.measurements.drain(row);
+            row.values = this.sources.sample(now, false);
             const peak = this.sources.takeRpmPeak();
             if (peak !== null) row.values.rpm.peak = peak;
             const interval = C.accept(s.stats, session.previous, row, s.policy);
@@ -199,7 +202,9 @@ class Recorder {
                 row.distanceEndMs = interval.distanceEndMs;
                 row.distanceIntervals = interval.distanceIntervals;
             }
-            row.mpg = Number.isFinite(interval.mpg) ? interval.mpg : null;
+            const points = interval.fuelPoints, latest = points && points[points.length - 1];
+            row.mpg = latest ? latest.mpg : null;
+            if (latest) { row.mpgRecordedMs = latest.recordedMs; row.mpgWindowMs = latest.windowMs; }
             session.previous = row;
             // Leave room to mark this as a gap if older buffered samples are dropped.
             let size = Infinity;
@@ -218,7 +223,7 @@ class Recorder {
                 session.gapBefore = true;
             }
             session.sampleError = '';
-            this.changed({ type: 'sample', trip: s, row });
+            this.changed({ type: 'sample', trip: s, row, fuelPoints: points });
         } catch (error) {
             if (session.sampleError !== error.message) this.log.warn(error);
             session.sampleError = error.message;
@@ -289,13 +294,15 @@ class Recorder {
         if (!session) return null;
         clearInterval(this.timer);
         this.timer = null;
-        if (takeSample) this.tick(false);
+        const measurements = this.sources.fuel.measurements;
+        if (takeSample || measurements.ready.length || measurements.failures.length) this.tick(false);
+        this.sources.fuel.endRecording();
 
         const s = session.summary;
         s.status = 'finished';
         s.endedAt = s.lastWallAt || s.startedAt;
         s.finishReason = reason;
-        s.stats.economyWindow = [];
+        const fuelPoints = finishFuel(s.stats, s.policy);
         session.previous = null;
         this.session = null;
         this.engineCandidate = null;
@@ -313,7 +320,7 @@ class Recorder {
             }
         }
         this.syncSources();
-        this.changed({ type: 'finish', trip: s, reason });
+        this.changed({ type: 'finish', trip: s, reason, fuelPoints });
         return s;
     }
     notice() {

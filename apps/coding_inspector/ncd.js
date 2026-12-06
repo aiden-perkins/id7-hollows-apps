@@ -27,6 +27,7 @@ function decode(bytes) {
 
     const chunks = [];
     let countRecord = false, ended = false;
+    let headers = 0, headerCafd = null;
     const text = bytes.toString('utf8'), lines = /([^\r\n]*)(?:\r\n|\r|\n|$)/g;
     let lineNumber = 0;
     while (lines.lastIndex < text.length) {
@@ -46,6 +47,11 @@ function decode(bytes) {
         const data = record.slice(1 + width, record.length - 1);
         if (type === 0) {
             if (chunks.length || countRecord) invalid('unexpected header');
+            // E-Sys stores the four-byte CAFD number and three revision bytes in S0.
+            if (++headers === 1 && at === 0 && data.length === 7) {
+                const revision = Array.from(data.slice(4), (v) => String(v).padStart(3, '0')).join('_');
+                headerCafd = 'CAFD_' + hex(data.readUInt32BE(0), 8) + '_' + revision;
+            } else headerCafd = null;
         } else if (type <= 3) {
             if (countRecord) invalid('data after record count');
             if (at + data.length > Math.pow(256, width)) invalid('record crosses address limit');
@@ -77,7 +83,7 @@ function decode(bytes) {
     }
     finishSpan();
     if (!size) throw new Error('The S-record file contains no addressed data.');
-    return { format: 'srecord', records: chunks.length, size, spans };
+    return { format: 'srecord', records: chunks.length, size, spans, headerCafd };
 }
 
 // Locate the first span ending after the address. Sparse gaps never allocate memory.

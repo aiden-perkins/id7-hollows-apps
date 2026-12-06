@@ -3,20 +3,10 @@
 const EventEmitter = require('events');
 const Car = require('./kit/car');
 const { modeOf, slotOf, MIN_GAP_MS, request: presetRequest } = require('./ambient');
+const { presetForMenu } = require('./presets');
 
 const SPEED_MAX_AGE = 3000;
 const LAST_USE_MS = 15 * 60000;
-const SWITCH = 'de.bmw.body.drivinglight.LightswitchOperation';
-const SWITCH_COMMANDS = [
-    { id: 'auto', label: 'Auto', availability: 'pushButtonAUTO', method: 'pushButtonAuto', state: 'AUTO', code: 1 },
-    { id: 'drive', label: 'Low beams', availability: 'pushButtonDrivingLight', method: 'pushButtonDrivingLight', state: 'DRIVINGLIGHT', code: 0 },
-    { id: 'position', label: 'Position lights', availability: 'pushButtonPositionLight', method: 'pushButtonPositionLight', state: 'POSITIONLIGHT', code: 2 },
-    { id: 'off', label: 'Lights off', availability: 'pushButtonOff', method: 'pushButtonLightOff', state: 'LIGHT_OFF', code: 5 },
-    { id: 'parkLeft', label: 'Left parking', availability: 'pushButtonParklightLeft', method: 'pushButtonParkinglightLeft', state: 'PARKINGLIGHT_LEFT', code: 3 },
-    { id: 'parkRight', label: 'Right parking', availability: 'pushButtonParklightRight', method: 'pushButtonParkinglightRight', state: 'PARKINGLIGHT_RIGHT', code: 4 },
-    { id: 'fogFront', label: 'Front fog', availability: 'pushButtonFoglightFront', field: 'foglightFront', lampFunction: 'fog' },
-    { id: 'fogRear', label: 'Rear fog', availability: 'pushButtonFoglightRear', field: 'foglightRear', lampFunction: 'rearFog' },
-];
 
 const DIRECTION = {
     7: 'left', 9: 'left', 18: 'left', 20: 'left', 22: 'left',
@@ -68,9 +58,6 @@ class Vehicle extends EventEmitter {
         this.night = false;
         this.turn = null;
         this.doors = [];
-        this.lightSwitch = {};
-        this.switchNote = '';
-        this.switchBusy = false;
         this.watches = [];
     }
 
@@ -142,6 +129,7 @@ class Vehicle extends EventEmitter {
                 const menu = ambientMenuOf(slot);
                 if (mode === 0 || mode === 'AUS' || slot === 0 || slot === 'AMBIENTEBELEUCHTUNG_AUS') this.put('factoryAmbient', false);
                 else if (mode === 1 || mode === 'EIN' || menu !== null) this.put('factoryAmbient', true);
+                if (menu !== null && menu === this.ambientTarget.menu) this.ambientTarget.confirmed = true;
                 this.put('ambientMenu', menu);
             },
         }, { pollMs: 2000 }).then((watch) => this.put('ambientConnection', watch));
@@ -173,8 +161,12 @@ class Vehicle extends EventEmitter {
         return !!(watch && watch.available && watch.proxy && typeof watch.proxy.setValue === 'function');
     }
 
+    reportedPreset() {
+        return this.ambientConnection && this.ambientConnection.available ? presetForMenu(this.ambientMenu) : null;
+    }
+
     retryAmbientPreset() {
-        this.ambientTarget = Object.assign({}, this.ambientTarget);
+        this.ambientTarget = Object.assign({}, this.ambientTarget, { confirmed: false });
         this.ambientSentAt = 0;
         this.ambientError = false;
     }
@@ -188,7 +180,7 @@ class Vehicle extends EventEmitter {
         this.ambientPaused = paused;
         const menu = presetMenu || this.ambientRestore;
         if (this.ambientTarget.menu !== menu || this.ambientTarget.byMode !== byMode) {
-            this.ambientTarget = { menu, byMode };
+            this.ambientTarget = { menu, byMode, confirmed: !!menu && menu === this.ambientMenu };
             this.ambientSentAt = 0;
             this.ambientError = false;
         }
@@ -231,62 +223,10 @@ class Vehicle extends EventEmitter {
         });
     }
 
-    watchSwitch() {
-        if (this.switchConnection || this.switchConnecting) return;
-        const read = (field) => (value) => {
-            this.lightSwitch[field] = value;
-            this.emit('change');
-        };
-        this.switchConnecting = true;
-        this.watch(SWITCH, {
-            mainLightswitchState: read('mode'),
-            lightswitchButtonAvailability: read('availability'),
-            foglightFront: read('foglightFront'),
-            foglightRear: read('foglightRear'),
-            showLightswitchOperationFeedback: (value) => {
-                if (value && value.successful === false) this.put('switchNote', 'The vehicle declined the switch request');
-            },
-        }).then((connection) => {
-            this.switchConnecting = false;
-            this.put('switchConnection', connection);
-        });
-    }
-
-    switchAvailable() { return !!(this.switchConnection && this.switchConnection.available); }
-
-    switchSelected(command) {
-        if (command.field) return this.lightSwitch[command.field] === true;
-        return this.lightSwitch.mode === command.state || this.lightSwitch.mode === command.code;
-    }
-
-    switchOperable(command) {
-        const availability = this.lightSwitch.availability && this.lightSwitch.availability[command.availability];
-        return this.switchAvailable() && (availability === 'OPERABLE' || availability === 2) &&
-            (!command.field || typeof this.lightSwitch[command.field] === 'boolean');
-    }
-
-    switchAllowed(command) { return !this.switchBusy && this.switchOperable(command); }
-
-    async setSwitch(command, on = !this.switchSelected(command)) {
-        if (!this.switchAllowed(command)) return;
-        const proxy = this.switchConnection.proxy;
-        this.put('switchBusy', true);
-        this.put('switchNote', '');
-        try {
-            if (command.field) await this.signals.set(proxy, command.field, on, 2000);
-            else await this.signals.call(proxy, command.method, {}, 2000);
-        } catch (e) {
-            this.log.warn('Sol exterior switch: ' + e);
-            this.put('switchNote', 'The light switch did not accept the request');
-        } finally {
-            this.put('switchBusy', false);
-        }
-    }
-
     stop() {
         this.stopped = true;
         this.watches.forEach((watch) => watch.shutdown());
     }
 }
 
-module.exports = { Vehicle, SWITCH_COMMANDS };
+module.exports = { Vehicle };

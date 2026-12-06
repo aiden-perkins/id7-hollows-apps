@@ -2,28 +2,35 @@
 
 const EventEmitter = require('events');
 const { Strobe, KINDS, F, statusIndex, MAX_MS, SHOW_MS } = require('./strobe');
+const Patterns = require('./patterns');
+const { FUNCTIONS, LABELS } = Patterns;
+const { cooldownMs, playBeats } = require('./pattern-player');
+const { bytes, exchange, headlightReadout } = require('./output-diagnostics');
 
 const BDC = 0x40;
 const FUNCTION_DID = [0xd5, 0x42];
 const FUNCTION_HOLD_MS = 2000;
 const OUTPUT_CHECK_MS = 1500;
-const FLASH_BUDGET_MS = 120000;
-const OUTPUTS = [
-    [1, 'Left low beam'], [2, 'Right low beam'], [3, 'Left running light'], [4, 'Right running light'],
-    [5, 'Left side marker'], [6, 'Right side marker'], [7, 'Left high beam'], [8, 'Right high beam'],
+const LAMP_CHECK_MS = 5000;
+const durationOf = (id) => id === 'show' ? SHOW_MS : MAX_MS;
+const OUTPUT_PAIRS = [
+    ['Low beams', [1, 'Left low beam'], [2, 'Right low beam']],
+    ['Running lights', [3, 'Left running light'], [4, 'Right running light']],
+    ['Side markers', [5, 'Left side marker'], [6, 'Right side marker']],
+    ['High beams', [7, 'Left high beam'], [8, 'Right high beam']],
 ];
-const FUNCTIONS = [
-    ['high', 'High beams'], ['fog', 'Front fog lamps'], ['cornL', 'Left cornering'], ['cornR', 'Right cornering'],
-    ['indL', 'Left indicator'], ['indR', 'Right indicator'], ['parkL', 'Left parking'], ['parkR', 'Right parking'],
-    ['brake', 'Brake lamps'], ['reverse', 'Reverse lamps'], ['rearFog', 'Rear fog lamp'],
+const OUTPUTS = [].concat(...OUTPUT_PAIRS.map(([, left, right]) => [left, right]));
+const FUNCTION_PAIRS = [
+    ['Turn indicators', 'indL', 'indR'],
+    ['Cornering lamps', 'cornL', 'cornR'],
+    ['Parking lamps', 'parkL', 'parkR'],
 ];
-const PATTERNS = [
-    ['strobe', 'Strobe', ['High beams flash together']],
-    ['show', 'Light show', ['Cycles through the available lamps']],
-    ['cop', 'Cop mode', ['High beam bursts', 'Alternate where supported']],
-];
+const readOnlyJob = (kind) => kind === 'scan' || kind === 'learn' || kind === 'headlights';
 
-const readOnlyJob = (kind) => kind === 'scan' || kind === 'learn';
+function outputAction(id, on) {
+    const lamp = OUTPUTS.find(([key]) => key === id);
+    return lamp[1] + ' ' + (on === null ? 'release' : on ? 'on' : 'off');
+}
 
 // Cleanup can return control after movement, even when it is too late to start another request.
 function releases(sid, data) {
@@ -43,11 +50,20 @@ class Exterior extends EventEmitter {
         this.vehicle = vehicle;
         this.interior = interior;
         this.job = null;
+        this.lastJob = null;
         this.pattern = null;
+        this.playback = null;
+        this.options = Patterns.preferences(this.settings.get('solAnimationOptions'));
+        this.sequence = Patterns.sequence(this.settings.get('solLightSequence'));
+        this.observed = {};
         this.kind = null;
         this.outputs = [];
+        this.outputReadings = new Map();
+        this.suggestHeadlightRead = false;
+        this.headlightSnapshots = new Map();
+        this.unreleasedOutputs = new Set();
+        this.unconfirmedFunctions = new Set();
         this.scanned = false;
-        this.factoryPending = false;
         this.note = '';
         this.changed = () => this.emit('change');
         this.queue = Promise.resolve();
@@ -67,21 +83,22 @@ class Exterior extends EventEmitter {
         if (this.closed) return 'Sol is closing';
         if (!this.diag.available) return 'Diagnostic link unavailable';
         if (readOnlyJob(kind)) return this.vehicle.occupied() ? null : 'Waiting for an active vehicle';
-        if (this.factoryPending) return 'Applying factory light switch';
-        // return this.vehicle.parkReason();
+        if (kind === 'lampCheck' && this.job && this.job.kind === kind && !this.job.visible()) return 'Lamp check closed';
+        if (kind === 'lampCheck' || kind === 'sequence') return this.vehicle.parkReason();
         return null;
     }
 
-    request(target, sid, data, ms, accept) {
+    request(target, sid, data, ms, accept, onPending) {
         const cleanup = releases(sid, data);
         const matching = accept || ((r) => (r[0] === sid + 0x40 && r[1] === data[0] &&
             (sid === 0x10 || r[2] === data[1])) || (r[0] === 0x7f && r[1] === sid));
         const next = this.queue.then(() => {
             const job = this.job;
-            if (!cleanup && (!job || job.cancelled || this.blocked(job.kind))) return null;
-            if (job && readOnlyJob(job.kind) && sid !== 0x22) return null;
+            // No dispatch is distinct from the transport's null (a reply timeout).
+            if (!cleanup && (!job || job.cancelled || this.blocked(job.kind))) return;
+            if (job && readOnlyJob(job.kind) && sid !== 0x22) return;
             return this.diag.physical(target, sid, data, Math.min(ms || 1500, 2000), matching,
-                { maxRetries: 0, callTimeoutMs: 1800, pendingTimeoutMs: 1800, hardTimeoutMs: 2200 });
+                { maxRetries: 0, callTimeoutMs: 1800, pendingTimeoutMs: 1800, hardTimeoutMs: 2200, onPending });
         });
         this.queue = next.catch(() => null);
         return next;
@@ -97,13 +114,18 @@ class Exterior extends EventEmitter {
         this.note = '';
         const drained = this.interior.lights.hold('exterior', true);
         job.done = Promise.all([drained, this.interior.scan]).then(() => {
-            if (!job.cancelled && !this.blocked(kind)) return work(job);
+            if (job.cancelled) return;
+            const reason = this.blocked(kind);
+            if (reason) { this.stop(reason); return; }
+            return work(job);
         }).catch((e) => {
             this.log.warn('Sol exterior ' + kind + ': ' + e);
             this.note = 'The lamp controller did not accept the request';
             this.pattern = null;
+            this.playback = null;
         }).then(() => {
             this.interior.lights.hold('exterior', false);
+            this.lastJob = kind;
             this.job = null;
             this.changed();
         });
@@ -111,76 +133,92 @@ class Exterior extends EventEmitter {
         return job.done;
     }
 
-    async setFactorySwitch(command, on) {
-        if (this.closed || this.factoryPending || !this.vehicle.switchAllowed(command)) return;
-        this.factoryPending = true;
-        this.changed();
-        try {
-            if (this.active) {
-                const job = this.job;
-                this.stop('Factory light switch selected');
-                if (job) await job.done;
-            }
-            if (!this.closed) await this.vehicle.setSwitch(command, on);
-        } finally {
-            this.factoryPending = false;
-            this.changed();
-        }
-    }
-
     detect() {
         if (this.pattern) return;
         return this.run('scan', async (job) => {
             this.scanned = false;
             this.outputs = [];
+            this.outputReadings.clear();
+            this.headlightSnapshots.clear();
+            this.suggestHeadlightRead = false;
             this.kind = null;
+            this.observed = {};
+            let sawOutputStatus = false;
             for (const kind of ['g05', 'bdc']) {
-                const answer = await this.request(BDC, 0x22, KINDS[kind].status, 1500).catch(() => null);
-                if (!answer || answer[0] !== 0x62) continue;
+                const result = await exchange(this, BDC, 0x22, KINDS[kind].status, KINDS[kind].name + ' detect output states');
+                if (job.cancelled) return;
+                if (result.issue) continue;
+                const answer = result.reply;
+                sawOutputStatus = true;
                 const supported = OUTPUTS.filter(([id]) => {
                     const state = answer[3 + statusIndex(kind, id)];
                     return state === 0 || state === 1;
                 });
-                if (supported.length) { this.kind = kind; this.outputs = supported; break; }
+                if (supported.length) {
+                    this.kind = kind;
+                    this.outputs = supported;
+                    for (const [id] of supported) this.outputReadings.set(id, answer[3 + statusIndex(kind, id)]);
+                    break;
+                }
             }
             await this.strobe.find();
             if (job.cancelled) return;
             this.scanned = true;
+            this.suggestHeadlightRead = !this.kind && (sawOutputStatus || !!this.strobe.kind);
+            if (this.strobe.kind === 'fn') this.observed = Patterns.observations(this.settings.get(this.observationKey()));
             const saved = this.settings.get('solHighBeam'), head = this.strobe.head;
             if (head && saved && saved.kind === this.strobe.kind && Array.isArray(saved.channels)) {
                 this.strobe.learned = saved.channels.filter((item) => item && Number.isInteger(item.ch) && item.ch >= 1 && item.ch <= head.n &&
                     Number.isInteger(item.cur) && item.cur > 0 && item.cur <= 150 && Number.isInteger(item.pwm) && item.pwm > 0 && item.pwm <= 100);
                 if (this.strobe.learned.length === 0) this.strobe.learned = null;
             }
-            this.note = this.kind || this.strobe.kind ? 'Lamp controller detected' : 'No compatible lamp controller answered';
+            this.note = this.suggestHeadlightRead ? 'Lamp controller detected · no individual output states' :
+                this.kind || this.strobe.kind ? 'Lamp controller detected' : 'No compatible lamp controller answered';
         });
     }
 
+    async sessionIssue(mode) {
+        if (this.job && this.job.kind === 'outputs') {
+            const label = mode === 3 ? 'open session for ' + this.job.firstAction : 'cleanup end session';
+            const result = await exchange(this, BDC, 0x10, [mode], KINDS[this.kind].name + ' ' + label);
+            return result.issue;
+        }
+        const reply = await this.request(BDC, 0x10, [mode]);
+        return reply && reply[0] === 0x50 ? null : 'unconfirmed';
+    }
+
     async closeSession() {
-        const reply = await this.request(BDC, 0x10, [0x01]).catch(() => null);
-        return reply && reply[0] === 0x50;
+        return !await this.sessionIssue(0x01).catch(() => 'unconfirmed');
     }
 
     async inSession(job, work, releaseOutputs) {
         try {
-            const open = await this.request(BDC, 0x10, [0x03]);
+            const issue = await this.sessionIssue(0x03);
             if (job.cancelled) return;
-            if (!open || open[0] !== 0x50) { this.note = 'Body controller declined lamp control'; return; }
+            if (issue) {
+                this.note = job.kind === 'outputs' ? job.firstAction + ' · open session · ' + issue : 'Body controller declined lamp control';
+                return;
+            }
             if (!this.blocked()) await work();
         } finally {
             job.finishing = true;
+            const outputOutcome = releaseOutputs && this.note;
             // On loss of parking, return all outputs in one request. An unconfirmed session
             // end falls back to the individual releases, which are also allowed after movement.
-            const closed = releaseOutputs && this.blocked() && await this.closeSession();
+            let closed = releaseOutputs && this.blocked() && await this.closeSession();
             if (!closed) {
                 if (releaseOutputs) await releaseOutputs();
-                if (!await this.closeSession()) this.note = 'The vehicle did not confirm the end of lamp control';
+                closed = await this.closeSession();
             }
+            if (outputOutcome) this.note = outputOutcome;
+            if (!closed) this.note = outputOutcome ? outputOutcome + ' · Session end unconfirmed' :
+                'The vehicle did not confirm the end of lamp control';
+            else if (releaseOutputs) this.unreleasedOutputs.clear();
         }
     }
 
     wait(job, ms) {
-        if (job.cancelled || this.blocked()) return Promise.resolve();
+        if (job.cancelled || ms <= 0 || this.blocked(job.kind)) return Promise.resolve();
         return new Promise((resolve) => {
             const timer = setTimeout(() => job.wake(), ms);
             job.wake = () => { clearTimeout(timer); job.wake = null; resolve(); };
@@ -193,22 +231,35 @@ class Exterior extends EventEmitter {
             (!job || (job.kind === 'outputs' && !job.cancelled && !job.finishing));
     }
 
-    outputState(id) {
-        return this.job && this.job.kind === 'outputs' ? this.job.confirmed.get(id) : undefined;
+    // true/false are confirmed overrides, null is vehicle control, undefined is unknown or pending.
+    outputMode(id) {
+        const job = this.job;
+        if (job && job.kind === 'outputs') {
+            const confirmed = job.confirmed.get(id);
+            if (job.wanted.get(id) !== confirmed || (job.applying && job.applying.get(id) !== confirmed)) return undefined;
+            if (confirmed !== undefined) return job.cancelled || job.finishing ? undefined : confirmed;
+        } else if (this.active || this.busy) return undefined;
+        return this.unreleasedOutputs.has(id) ? undefined : null;
     }
 
     setOutput(id, on) {
-        if (!this.canSetOutput(id)) return;
+        if ((on !== null && typeof on !== 'boolean') || !this.canSetOutput(id)) return;
         const job = this.job;
+        if (!job && on === null && !this.unreleasedOutputs.has(id)) return;
+        const action = outputAction(id, on);
+        this.log.info('Sol output selected ' + action + ' · ' + KINDS[this.kind].name + ' ECU=0x40 DID=' + bytes(KINDS[this.kind].control) + ' element=' + id);
         if (!job) {
-            if (on === null) return;
             return this.run('outputs', (session) => this.holdOutputs(session), {
-                wanted: new Map([[id, on]]), confirmed: new Map(),
+                firstAction: action,
+                wanted: on === null ? new Map() : new Map([[id, on]]), confirmed: new Map(),
+                owned: new Set(on === null ? [id] : []),
             });
         }
         const wanted = new Map(job.wanted);
-        if (on === null) wanted.delete(id);
-        else wanted.set(id, on);
+        if (on === null) {
+            wanted.delete(id);
+            if (this.unreleasedOutputs.has(id)) job.owned.add(id);
+        } else wanted.set(id, on);
         job.wanted = wanted;
         if (job.wake) job.wake();
         this.changed();
@@ -216,35 +267,59 @@ class Exterior extends EventEmitter {
 
     holdOutputs(job) {
         const kind = this.kind;
-        const { status, control } = KINDS[kind];
-        const owned = new Set();
-        const write = async (id, on) => {
-            const reply = await this.request(BDC, 0x2f, control.concat([on === null ? 0x00 : 0x03, id, on ? 1 : 0]));
-            return reply && reply[0] === 0x6f;
+        const { name, status, control } = KINDS[kind];
+        const owned = job.owned;
+        const write = async (id, on, cleanup = false) => {
+            const action = outputAction(id, on);
+            const data = control.concat([on === null ? 0x00 : 0x03, id, on ? 1 : 0]);
+            const result = await exchange(this, BDC, 0x2f, data, name + (cleanup ? ' cleanup ' : ' ') + action);
+            if (result.issue && !cleanup && !job.cancelled) {
+                this.note = action + ' · ' + result.issue;
+                if (on !== null && result.reply && [0x11, 0x31].includes(result.reply[2])) this.suggestHeadlightRead = true;
+            }
+            return !result.issue;
         };
         return this.inSession(job, async () => {
             while (!job.cancelled && !this.blocked()) {
                 const wanted = job.wanted;
+                job.applying = wanted;
                 for (const id of owned) {
                     if (wanted.has(id)) continue;
-                    if (!await write(id, null)) { this.note = 'Lamp output release was not confirmed'; return; }
+                    if (!await write(id, null)) return;
                     owned.delete(id);
+                    this.unreleasedOutputs.delete(id);
                 }
                 for (const [id, on] of wanted) {
+                    if (job.cancelled) return;
                     if (owned.has(id) && job.confirmed.get(id) === on) continue;
                     // A lost reply may still have applied the override.
                     owned.add(id);
-                    if (!await write(id, on)) { this.note = 'Lamp output declined the request'; return; }
+                    this.unreleasedOutputs.add(id);
+                    if (!await write(id, on)) return;
                 }
-                if (wanted.size) {
+                if (wanted.size && !job.cancelled) {
                     // Reading the same output status keeps the session alive and detects a lost override.
-                    const read = await this.request(BDC, 0x22, status);
+                    const targets = Array.from(wanted, ([id, on]) => id + '=' + Number(on)).join(',');
+                    const read = await exchange(this, BDC, 0x22, status, name + ' readback ' + targets, wanted !== job.confirmed);
                     if (job.cancelled) return;
-                    if (!read || read[0] !== 0x62 || Array.from(wanted).some(([id, on]) =>
-                        read[3 + statusIndex(kind, id)] !== Number(on))) {
-                        this.note = 'Lamp output state could not be confirmed'; return;
+                    if (read.issue) {
+                        this.note = 'Output acknowledged · status read · ' + read.issue;
+                        return;
                     }
+                    for (const [id] of this.outputs) this.outputReadings.set(id, read.reply[3 + statusIndex(kind, id)]);
+                    let firstMismatch;
+                    for (const [id, on] of wanted) {
+                        const actual = this.outputReadings.get(id);
+                        if (actual === Number(on)) continue;
+                        const state = actual === 0 ? 'Off' : actual === 1 ? 'On' : actual === undefined ? 'missing' : 'invalid (' + actual + ')';
+                        const mismatch = outputAction(id, on) + ' acknowledged · BDC reported ' + state;
+                        this.log.warn('Sol ' + name + ' ' + mismatch + ' ECU=0x40 request=' + bytes([0x22].concat(status)) + ' reply=' + bytes(read.reply));
+                        if (!firstMismatch) firstMismatch = mismatch;
+                        if (actual === 0 || actual === 1) this.suggestHeadlightRead = true;
+                    }
+                    if (firstMismatch) { this.note = firstMismatch; return; }
                 }
+                if (job.cancelled) return;
                 job.confirmed = wanted;
                 this.changed();
                 if (wanted !== job.wanted) continue;
@@ -252,48 +327,192 @@ class Exterior extends EventEmitter {
                 await this.wait(job, OUTPUT_CHECK_MS);
             }
         }, async () => {
-            for (const id of owned) await write(id, null).catch(() => null);
+            for (const id of owned) {
+                if (await write(id, null, true)) this.unreleasedOutputs.delete(id);
+            }
+        });
+    }
+
+    readHeadlights() {
+        if (!this.suggestHeadlightRead || this.pattern) return;
+        return this.run('headlights', async (job) => {
+            const summary = [];
+            for (const [side, ecu] of [['Left', 0x43], ['Right', 0x44]]) {
+                if (job.cancelled) return;
+                const label = 'FLM02 ' + side;
+                const result = await exchange(this, ecu, 0x22, [0xd6, 0xdb], label);
+                if (job.cancelled) return;
+                const read = result.issue ? { summary: result.issue } : headlightReadout(result.reply, this.headlightSnapshots.get(ecu));
+                if (read.channels) {
+                    this.headlightSnapshots.set(ecu, read.channels);
+                    this.log.info('Sol ' + label + ' channels ' + read.channels.map((v, i) => (i + 1) + '=' + (v || '?')).join(' '));
+                } else {
+                    this.headlightSnapshots.delete(ecu);
+                    if (!result.issue) this.log.warn('Sol ' + label + ' ' + read.summary);
+                }
+                summary.push(side + ' ' + read.summary);
+            }
+            this.note = 'FLM02 · ' + summary.join(' · ');
         });
     }
 
     get functionJob() { return this.job && this.job.kind === 'function' ? this.job : null; }
 
-    setFunction(name, on) {
-        if (!on) {
-            const job = this.functionJob;
-            if (job && job.name === name && !job.cancelled && !job.finishing) this.stop('Lamp function off');
+    get functionsSupported() { return this.scanned && this.strobe.kind === 'fn'; }
+
+    functionMode(name) {
+        const job = this.functionJob;
+        if (!this.functionsSupported || this.pattern || (this.job && !job)) return undefined;
+        if (job && job.name === name) {
+            return job.accepted && !job.cancelled && !job.finishing && !job.nextName ? true : undefined;
+        }
+        if ((job && job.nextName === name) || this.unconfirmedFunctions.has(name)) return undefined;
+        return null;
+    }
+
+    canSetFunction(name, mode) {
+        if (!LABELS.has(name)) return false;
+        const job = this.functionJob;
+        if (mode === null) {
+            if (job) return !job.cancelled && (job.name === name || job.nextName === name) &&
+                (!job.finishing || !!job.nextName);
+            return this.unconfirmedFunctions.has(name) && this.functionsSupported && !this.busy && !this.pattern && !this.blocked();
+        }
+        if (mode !== true || !this.functionsSupported || this.blocked() || this.pattern || this.unconfirmedFunctions.size) return false;
+        if (!this.busy) return true;
+        return !!job && job.accepted && !job.cancelled && !job.finishing && !job.nextName &&
+            FUNCTION_PAIRS.some(([, left, right]) => (job.name === left && name === right) || (job.name === right && name === left));
+    }
+
+    setFunction(name, mode) {
+        if (!this.canSetFunction(name, mode)) return;
+        const current = this.functionJob;
+        if (mode === null) {
+            if (current) return this.stop('Lamp function returned to vehicle control');
+            // Retry an unconfirmed release without starting another hold.
+            return this.run('function', (job) => this.inSession(job, () => this.releaseFunction(job)), { name, finishing: true });
+        }
+        if (current) {
+            current.nextName = name;
+            if (current.wake) current.wake();
+            this.changed();
             return;
         }
-        if (this.pattern || !this.scanned || this.strobe.kind !== 'fn' || !FUNCTIONS.some(([supported]) => supported === name)) return;
-        const command = FUNCTION_DID.concat([0, F[name]]);
-        const ticks = FUNCTION_HOLD_MS / 10;
         return this.run('function', (job) => this.inSession(job, async () => {
-            let expires = 0;
-            try {
-                // The controller times this function itself. A lost session must expire on the car.
-                while (!job.cancelled && !this.blocked()) {
-                    const sent = Date.now();
-                    if (expires && sent >= expires) { this.note = 'Lamp function hold expired'; return; }
-                    const reply = await this.request(BDC, 0x2e, command.concat([ticks >> 8, ticks & 255]));
-                    if (job.cancelled || this.blocked()) return;
-                    if (!reply || reply[0] !== 0x6e) { this.note = 'Lamp function declined the request'; return; }
-                    const now = Date.now();
-                    if (now >= (expires || sent + FUNCTION_HOLD_MS)) { this.note = 'Lamp function hold expired'; return; }
-                    expires = sent + FUNCTION_HOLD_MS;
-                    if (!job.accepted) { job.accepted = true; this.changed(); }
-                    await this.wait(job, Math.max(0, sent + FUNCTION_HOLD_MS / 2 - now));
-                }
-            } finally {
-                job.finishing = true;
-                const released = await this.request(BDC, 0x2e, command.concat([0, 0])).catch(() => null);
-                if (!released || released[0] !== 0x6e) this.note = 'Lamp function release was not confirmed';
+            while (!job.cancelled && !this.blocked()) {
+                const released = await this.holdFunction(job);
+                if (!released || !job.nextName || job.cancelled || this.blocked()) return;
+                job.name = job.nextName;
+                job.nextName = null;
+                job.accepted = false;
+                job.finishing = false;
+                this.changed();
             }
-        }), { name, accepted: false });
+        }), { name, accepted: false, nextName: null });
+    }
+
+    async holdFunction(job) {
+        const command = FUNCTION_DID.concat([0, F[job.name]]);
+        const ticks = FUNCTION_HOLD_MS / 10;
+        let expires = 0, released = false;
+        try {
+            // The controller times this function itself. A lost session must expire on the car.
+            while (!job.nextName && !job.cancelled && !this.blocked()) {
+                const sent = Date.now();
+                if (expires && sent >= expires) { this.note = 'Lamp function hold expired'; return false; }
+                const reply = await this.request(BDC, 0x2e, command.concat([ticks >> 8, ticks & 255]));
+                if (job.cancelled || this.blocked()) return false;
+                if (!reply || reply[0] !== 0x6e) { this.note = 'Lamp function declined the request'; return false; }
+                const now = Date.now();
+                if (now >= (expires || sent + FUNCTION_HOLD_MS)) { this.note = 'Lamp function hold expired'; return false; }
+                expires = sent + FUNCTION_HOLD_MS;
+                if (!job.accepted) { job.accepted = true; this.changed(); }
+                if (!job.nextName) await this.wait(job, Math.max(0, sent + FUNCTION_HOLD_MS / 2 - now));
+            }
+        } finally {
+            released = await this.releaseFunction(job);
+        }
+        return released;
+    }
+
+    async releaseFunction(job) {
+        job.finishing = true;
+        this.changed();
+        const command = FUNCTION_DID.concat([0, F[job.name], 0, 0]);
+        const reply = await this.request(BDC, 0x2e, command).catch(() => null);
+        if (reply && reply[0] === 0x6e) {
+            this.unconfirmedFunctions.delete(job.name);
+            return true;
+        }
+        this.unconfirmedFunctions.add(job.name);
+        this.note = LABELS.get(job.name) + ' release unconfirmed';
+        return false;
+    }
+
+    observationKey() {
+        // The map belongs to this head unit's timed functions, even if its digital output probe misses a scan.
+        return 'solLampPositions-' + this.strobe.kind;
+    }
+
+    setOption(key, value) {
+        const entry = Patterns.OPTIONS[key];
+        if (this.busy || this.pattern || !entry || !entry.options.some(([v]) => v === value)) return;
+        this.options = Object.assign({}, this.options, { [key]: value });
+        this.settings.set('solAnimationOptions', this.options);
+        this.changed();
+    }
+
+    setBeat(index, key, value) {
+        if (this.busy || this.pattern || !Number.isInteger(index) || !this.sequence[index]) return;
+        if (key === 'lamp') {
+            if (value !== '' && (!LABELS.has(value) || !this.observed[value])) return;
+        } else if (key !== 'ms' || !Patterns.DURATIONS.includes(value)) return;
+        const next = this.sequence.slice();
+        next[index] = Object.assign({}, next[index], { [key]: value });
+        this.sequence = next;
+        this.settings.set('solLightSequence', next);
+        this.changed();
+    }
+
+    plan(id) {
+        if (this.pattern === id && this.playback) return this.playback;
+        return Patterns.pattern(id, this.strobe, this.observed, this.options, this.sequence);
+    }
+
+    jobKind(plan) {
+        return plan.parked ? 'sequence' : 'animation';
+    }
+
+    checkReason() {
+        if (!this.scanned || this.strobe.kind !== 'fn') return 'Detect body-controller lamp functions first';
+        if (this.busy || this.pattern) return 'Exterior lighting is busy';
+        const blocked = this.blocked('lampCheck');
+        if (blocked) return blocked;
+        const seconds = Math.ceil(cooldownMs(this.strobe, LAMP_CHECK_MS) / 1000);
+        return seconds ? 'Cooling · ' + seconds + ' s' : null;
+    }
+
+    async checkLamp(lamp, visible) {
+        if (!LABELS.has(lamp) || !visible() || this.checkReason()) return false;
+        let checked = false;
+        await this.run('lampCheck', async (job) => {
+            checked = await playBeats(this, job, { beats: [{ lamp, pulse: 150, ms: 170 }] }, LAMP_CHECK_MS, true);
+        }, { visible, label: 'check ' + lamp });
+        return checked && visible();
+    }
+
+    recordLamp(lamp, mask) {
+        if (!this.scanned || this.strobe.kind !== 'fn' || !LABELS.has(lamp) || this.busy || this.pattern ||
+            !Number.isInteger(mask) || mask < 0 || mask > 15) return false;
+        this.observed = Object.assign({}, this.observed, { [lamp]: mask });
+        this.settings.set(this.observationKey(), this.observed);
+        this.changed();
+        return true;
     }
 
     canPattern(id) {
-        return PATTERNS.some(([name]) => name === id) && !!this.strobe.kind &&
-            (id === 'show' || !this.strobe.head || !!this.strobe.high);
+        const plan = this.plan(id);
+        return this.scanned && !plan.reason && !this.blocked(this.jobKind(plan));
     }
 
     setPattern(id, on) {
@@ -301,38 +520,52 @@ class Exterior extends EventEmitter {
             if (this.pattern === id) this.stop();
             return;
         }
-        if (this.busy || this.pattern || this.blocked() || !this.canPattern(id)) return;
+        if (this.busy || this.pattern || !Patterns.NAMES[id] || !this.canPattern(id)) return;
+        this.playback = this.plan(id);
         this.pattern = id;
         this.changed();
         this.tick();
     }
 
-    cooling() {
-        if (!this.pattern) return null;
-        const rest = this.strobe._resting();
-        if (rest) return 'Cooling: ' + rest;
-        const nextRun = (this.pattern === 'show' ? SHOW_MS : MAX_MS) + 4000;
-        return this.strobe._flashedLately() + nextRun > FLASH_BUDGET_MS ? 'Cooling: rolling flash limit' : null;
+    patternState() {
+        if (this.job) {
+            if (this.job.finishing || this.job.cancelled) return 'Releasing lamps';
+            if (this.job.pulsesPerSecond) return 'Running · ' + this.job.pulsesPerSecond.toFixed(1) + ' pulses/s';
+            if (this.job.started || (this.strobe.running && /^(Strobe|Light show) on\b/.test(this.strobe.note))) return 'Running';
+            return 'Starting';
+        }
+        const seconds = Math.ceil(cooldownMs(this.strobe, durationOf(this.pattern)) / 1000);
+        return seconds ? 'Cooling · resumes in ' + seconds + ' s' : 'Starting';
     }
 
     stopIfBlocked() {
         if (!this.pattern && (!this.job || this.job.cancelled)) return null;
-        const blocked = this.blocked(this.job && this.job.kind);
+        const kind = this.job ? this.job.kind : this.jobKind(this.playback);
+        const blocked = this.blocked(kind);
         if (blocked) this.stop(blocked);
         return blocked;
     }
 
     tick() {
-        if (this.stopIfBlocked() || this.busy || !this.pattern || this.cooling()) return;
-        const id = this.pattern;
-        this.run('animation', async () => {
-            if (id === 'show') await this.strobe.show({ rate: 'normal' });
-            else await this.strobe.start({ pattern: id === 'cop' ? 'police' : 'both', lights: 'high', rate: 'normal' });
-            if (this.strobe.noteType === 'warn') {
-                this.pattern = null;
-                this.note = this.strobe.note;
+        if (this.stopIfBlocked() || this.busy || !this.pattern) return;
+        const id = this.pattern, plan = this.playback, duration = durationOf(id);
+        if (cooldownMs(this.strobe, duration)) return;
+        this.run(this.jobKind(plan), async (job) => {
+            let ok;
+            if (plan.beats) ok = await playBeats(this, job, plan, duration, false);
+            else {
+                if (plan.native === 'show') await this.strobe.show({ rate: this.options.nativeShowRate });
+                else await this.strobe.start({ pattern: plan.native, lights: 'high', rate: this.options.nativeRate,
+                    flashMs: 80, every: 0, order: this.options.accent ? 'lbr' : 'lr' });
+                ok = this.strobe.noteType !== 'warn';
+                if (!ok && !job.cancelled) this.note = this.strobe.note;
             }
-        });
+            if (!ok && !job.cancelled) {
+                this.pattern = null;
+                this.playback = null;
+                this.note = this.blocked(job.kind) || this.note || 'The lighting pattern stopped before the first beat';
+            }
+        }, { label: id });
     }
 
     learn() {
@@ -345,6 +578,7 @@ class Exterior extends EventEmitter {
 
     stop(reason) {
         this.pattern = null;
+        this.playback = null;
         if (this.job) {
             this.job.cancelled = true;
             if (this.job.wake) this.job.wake();
@@ -357,8 +591,10 @@ class Exterior extends EventEmitter {
     status() {
         if (this.job && this.job.cancelled) return readOnlyJob(this.job.kind) ? 'Stopping lamp readout' : 'Returning lamps to the vehicle';
         if (this.job && this.job.kind === 'scan') return 'Detecting exterior lamp controls';
+        if (this.job && this.job.kind === 'headlights') return 'Reading left and right headlight channels';
         if (this.job && this.job.kind === 'learn') return this.strobe.note || 'Reading headlight channels';
         if (!this.active && !this.busy && (this.note || !this.scanned)) {
+            if (this.note && (this.lastJob === 'outputs' || this.lastJob === 'headlights')) return this.note;
             return this.blocked('scan') || this.note || 'Detect the lamp controller to begin';
         }
         const blocked = this.blocked();
@@ -368,13 +604,15 @@ class Exterior extends EventEmitter {
             return this.job.confirmed === this.job.wanted ? 'Selected lamp states confirmed' : 'Applying lamp settings';
         }
         if (this.functionJob) {
+            const label = LABELS.get(this.job.name);
+            if (this.job.nextName) return 'Releasing ' + label.toLowerCase();
             if (this.job.finishing) return 'Returning lamps to the vehicle';
-            const label = FUNCTIONS.find(([name]) => name === this.job.name)[1];
             return this.job.accepted ? label + ' request active' : 'Requesting ' + label.toLowerCase();
         }
-        if (this.job) return this.strobe.note || 'Starting exterior animation';
-        return this.cooling() || this.note || (this.strobe.kind || this.kind ? 'Exterior controls ready' : 'Detect the lamp controller to begin');
+        if (this.job && this.job.kind === 'lampCheck') return 'Checking a lamp';
+        if (this.pattern) return this.playback.title + ' · ' + this.patternState();
+        return this.note || (this.strobe.kind || this.kind ? 'Exterior controls ready' : 'Detect the lamp controller to begin');
     }
 }
 
-module.exports = { Exterior, FUNCTIONS, PATTERNS };
+module.exports = { Exterior, FUNCTIONS, FUNCTION_PAIRS, OUTPUT_PAIRS };

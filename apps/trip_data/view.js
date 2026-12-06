@@ -1,5 +1,6 @@
 'use strict';
 const { accept, create, rpmPeak, verticalSpeed, SAMPLE_MS } = require('./calculations');
+const { finishFuel } = require('./fuel_accounting');
 const { STALE_FINISH, chunkSequence } = require('./storage');
 const finite = (v) => Number.isFinite(v);
 const MIN_COVERAGE = 0.95;
@@ -48,12 +49,12 @@ function movingDistanceCoverage(summary) {
 }
 function distanceSource(summary) {
     const version = summary && summary.policy && summary.policy.calculationVersion;
-    return version === 1 ? 'Legacy vehicle-speed integration' : version === 3 || version === 4 ? 'Vehicle-speed integration' :
+    return version === 1 ? 'Legacy vehicle-speed integration' : version >= 3 ? 'Vehicle-speed integration' :
         'GPS / WGS84 degrees assumed / unverified on-car';
 }
 function records(history) {
     const trips = (history || []).filter((s) => s && !s.demo && s.status === 'finished' && s.finishReason !== STALE_FINISH && s.stats && s.policy &&
-        [1, 2, 3, 4].includes(s.policy.calculationVersion) && finite(s.stats.durationMs) && s.stats.durationMs > 0)
+        [1, 2, 3, 4, 5].includes(s.policy.calculationVersion) && finite(s.stats.durationMs) && s.stats.durationMs > 0)
         .slice().sort((a, b) => a.startedAt - b.startedAt || String(a.id).localeCompare(String(b.id)));
     const complete = (s) => !s.missingWallMs && !s.samplesOmitted && !(s.gaps && s.gaps.length) && !s.interruptionReason &&
         !/interrupt|recover/i.test(s.finishReason || '');
@@ -84,6 +85,8 @@ function records(history) {
         let winner = null;
         trips.forEach((s) => {
             if (d.full && !complete(s) || d.fuel && (!s.policy.capabilities || s.policy.capabilities.fuel !== true || !tripMpgCovered(s))) return;
+            if (d.fuel && (!(s.stats.matchedMiles > 0) ||
+                !(s.policy.calculationVersion === 5 ? s.stats.matchedMovement : s.stats.movingMiles > 0))) return;
             const value = d.value(s), covered = d.covered(s), durationMs = coverageDuration(s);
             if (!finite(value) || d.unit !== 'ft' && value < 0 || !finite(covered) || covered < durationMs * MIN_COVERAGE) return;
             if (!winner || (d.high ? value > winner.value : value < winner.value)) {
@@ -91,9 +94,16 @@ function records(history) {
             }
         });
         return winner || { id: d.id, label: d.label, value: null, unit: d.unit, trip: null, coverageMs: 0, durationMs: 0,
-            detail: d.fuel ? 'Requires matched fuel and speed for 95% of trip time and distance' :
+            detail: d.fuel ? 'Requires movement and matched fuel and speed for 95% of trip time and distance' :
                 'Requires a finished real trip with at least 95% relevant coverage' };
     });
+}
+function gearNames(stats) {
+    const gears = stats && stats.gears || {};
+    const names = ['1', '2', '3', '4', '5', '6', '7', '8'];
+    const active = (key) => gears[key] && (gears[key].durationMs > 0 || gears[key].fuelMs > 0 || gears[key].shifts > 0);
+    names.push(...['9', '10'].filter(active), 'R');
+    return names.concat(Object.keys(gears).filter((key) => !names.includes(key) && active(key)));
 }
 function project(row) {
     return { elapsedMs: row.elapsedMs, recordedMs: row.recordedMs, wallAt: row.wallAt, segment: row.segment,
@@ -167,15 +177,31 @@ class GraphSeries {
 }
 
 class Projection {
-    constructor() {
+    constructor(policy) {
+        this.policy = policy;
         this.byTime = new GraphSeries();
         this.byDistance = new GraphSeries();
+        this.byFuel = policy && policy.calculationVersion === 5 ? new GraphSeries() : null;
+        this.fuelWindowMs = 0; this.lastFuel = null; this.legacyFuelInputs = null;
         this.lastPoint = null; this.lastDistance = null;
         this.rpmMax = null; this.heightFixes = []; this.verticalFpm = null;
     }
     get points() { return this.byTime.points(); }
     get distancePoints() { return this.byDistance.points(); }
-    add(row, gapBefore = row.gapBefore) {
+    get fuelPoints() { return this.byFuel && this.byFuel.points(); }
+    addFuel(points) {
+        if (!this.byFuel || !points) return;
+        for (const p of points) {
+            const last = this.lastFuel;
+            if (last && p.elapsedMs <= last.elapsedMs) continue;
+            const point = Object.assign({ speed: null, altitude: null, runs: {} }, p);
+            point.runs.mpg = last && last.mpg !== null && p.mpg !== null ? last.runs.mpg : p.elapsedMs;
+            point.runs.distance = last && last.distance !== null && p.distance !== null ? last.runs.distance : p.elapsedMs;
+            this.fuelWindowMs = p.windowMs;
+            this.byFuel.add(point); this.lastFuel = point;
+        }
+    }
+    add(row, gapBefore = row.gapBefore, fuelPoints) {
         const previous = this.lastPoint;
         if (!finite(row.elapsedMs) || row.elapsedMs < 0 || previous && row.elapsedMs <= previous.elapsedMs) return;
         const point = project(row);
@@ -183,6 +209,23 @@ class Projection {
         if (peak !== null) this.rpmMax = this.rpmMax === null ? peak : Math.max(this.rpmMax, peak);
         const elapsed = previous && row.recordedMs - previous.recordedMs;
         const continuous = previous && !gapBefore && previous.segment === row.segment && elapsed > 0 && elapsed <= 5000;
+        if (this.byFuel) {
+            point.mpg = null; // Its confirmed measurement time can precede this recorder tick.
+            this.addFuel(fuelPoints);
+        } else if (this.policy && this.policy.calculationVersion === 4) {
+            // Recorded v4 points include short averages. Recover their window
+            // duration from the original endpoint validity, including zero flow.
+            const { fuel, speed } = row.values, old = this.legacyFuelInputs;
+            const valid = (s) => s.state === 'live' && finite(s.value);
+            const paired = continuous && old && valid(speed) && valid(old.speed) && speed.epoch === old.speed.epoch &&
+                valid(fuel) && valid(old.fuel) && fuel.value >= 0 && old.fuel.value >= 0 && fuel.epoch != null &&
+                fuel.epoch === old.fuel.epoch && fuel.source && fuel.source === old.fuel.source;
+            const target = this.policy.rollingMpgSeconds * 1000;
+            this.fuelWindowMs = paired ? Math.min(target, row.recordedMs - this.legacyWindowStart) : 0;
+            if (!paired) this.legacyWindowStart = row.recordedMs;
+            if (this.fuelWindowMs < target) point.mpg = null;
+            this.legacyFuelInputs = { fuel, speed };
+        }
         this.verticalFpm = verticalSpeed(this.heightFixes, row, continuous);
         // Retained points from different runs must never be joined, even when
         // compaction drops the intervening missing sample.
@@ -204,35 +247,52 @@ class Projection {
     }
 }
 async function load(storage, trip, pending, cancelled) {
-    const projection = new Projection();
+    const projection = new Projection(trip.policy);
     let last = null, restored = null, skipped = 0;
-    if (pending.onDisk) {
-        const names = storage.chunkNames(trip.id);
-        const hasLaterChunk = names.length && chunkSequence(names[names.length - 1]) > (trip.sequence || 0);
-        const incomplete = trip.finishReason === STALE_FINISH && hasLaterChunk;
-        let stats = incomplete && !trip.samplesOmitted && [2, 3, 4].includes(trip.policy.calculationVersion) ? create(trip.policy) : null;
-        skipped = await storage.samples(trip.id, (row) => {
-            projection.add(row);
-            if (stats) {
-                try { accept(stats, last, row, trip.policy); }
-                catch (error) { stats = null; }
+    const names = pending.onDisk ? storage.chunkNames(trip.id) : [];
+    const hasLaterChunk = names.length && chunkSequence(names[names.length - 1]) > (trip.sequence || 0);
+    const incomplete = trip.finishReason === STALE_FINISH && hasLaterChunk;
+    const v5 = trip.policy.calculationVersion === 5;
+    const recoverStats = incomplete && !trip.samplesOmitted && [2, 3, 4, 5].includes(trip.policy.calculationVersion);
+    let stats = v5 || recoverStats ? create(trip.policy) : null;
+    let calculationFailed = false;
+    const add = (row) => {
+        let points;
+        if (stats) {
+            try { points = accept(stats, last, row, trip.policy).fuelPoints; }
+            catch (error) {
+                stats = v5 ? create(trip.policy) : null;
+                calculationFailed = true;
+                projection.add(row, true);
+                if (v5) projection.addFuel([{ recordedMs: row.recordedMs, elapsedMs: row.elapsedMs, distance: null, windowMs: 0, mpg: null }]);
+                last = null;
+                return;
             }
-            last = row;
-        }, names, cancelled);
+        }
+        projection.add(row, row.gapBefore || !last, points);
+        last = row;
+    };
+    if (pending.onDisk) skipped = await storage.samples(trip.id, add, names, cancelled);
+    if (!cancelled()) {
+        pending.rows.forEach(add);
+        if (v5 && stats) projection.addFuel(finishFuel(stats, trip.policy));
         if (incomplete && last && last.recordedMs >= trip.stats.durationMs) {
             restored = { endedAt: last.wallAt, lastWallAt: last.wallAt, timelineMs: last.elapsedMs };
-            if (stats && !skipped) restored.stats = stats;
+            if (stats && !skipped && !calculationFailed && !trip.samplesOmitted) restored.stats = stats;
         }
     }
-    if (!cancelled()) pending.rows.forEach((row) => projection.add(row));
-    return { projection, restored, skipped };
+    return { projection, restored, skipped: skipped + (calculationFailed ? 1 : 0) };
 }
 const unit = (metric) => metric === 'speed' ? 'mph' : metric === 'altitude' ? 'ft' : 'US MPG';
 function windowPoints(projection, config) {
     if (!projection) return [];
-    const points = config.axis === 'distance' ? projection.distancePoints : projection.points;
+    const byDistance = config.axis === 'distance';
+    const fuel = config.metric === 'mpg' && projection.fuelPoints;
+    let points;
+    if (fuel) points = byDistance ? fuel.filter((p) => finite(p.distance)) : fuel;
+    else points = byDistance ? projection.distancePoints : projection.points;
     if (!config.zoomSeconds) return points.slice();
-    const timeline = config.axis === 'distance' ? projection.points : points;
+    const timeline = byDistance ? projection.points : points;
     const end = timeline.length ? timeline[timeline.length - 1].elapsedMs : 0;
     const start = Math.max(0, end - config.zoomSeconds * 1000);
     return points.filter((p) => p.elapsedMs >= start);
@@ -256,4 +316,4 @@ function duration(ms) {
     return String(h).padStart(2, '0') + ':' + String(Math.floor(seconds / 60) % 60).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
 }
 module.exports = { number, date, tripTitle, tripStatus, coverage, coverageDuration, mpg, tripMpgCovered, duration, distanceCoverage, movingDistanceCoverage, distanceSource, records,
-    Projection, load, unit, windowPoints, selectedPoint, moveCursor };
+    Projection, load, unit, windowPoints, selectedPoint, moveCursor, gearNames };

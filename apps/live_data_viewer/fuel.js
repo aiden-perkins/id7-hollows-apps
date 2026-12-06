@@ -47,7 +47,7 @@ function vehicle(cv, t, vm, x, y, w, h) {
     cv.roundRect(x, y, w, h, 8, t.panelBottom);
     const metrics = [
         ['Odometer', 'odometer', 'mi', 0], ['Battery voltage', 'voltage', 'V', 2],
-        ['Distance since fill-up', 'refuelDistance', 'mi', FUEL_DECIMALS], ['Avg MPG since fill-up', 'refuelMpg', 'MPG', FUEL_DECIMALS],
+        ['Distance since fill-up', 'refuelDistance', 'mi', 1], ['Avg MPG since fill-up', 'refuelMpg', 'MPG', 1],
     ];
     metrics.forEach(([label, id, unit, places], i) => {
         const value = physical(vm, id, unit);

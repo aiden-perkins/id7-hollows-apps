@@ -141,7 +141,7 @@ def build(args):
                 shutil.copy2(viewer / name, app / name)
             trip = args.root / 'apps' / 'trip_data'
             (app / 'trip_data').mkdir()
-            for name in ('sources.js', 'fuel.js', 'calculations.js', 'storage.js'):
+            for name in ('sources.js', 'fuel.js', 'fuel_intervals.js', 'fuel_accounting.js', 'calculations.js', 'storage.js'):
                 shutil.copy2(trip / name, app / 'trip_data' / name)
             viewer_spec = json.loads((viewer / 'app.json').read_text(encoding='utf-8'))
             spec['signals'] = viewer_spec['signals']
@@ -160,6 +160,9 @@ def build(args):
             shutil.copy2(args.upstream / 'apps' / 'car_vitals' / 'demo.js', app / 'vitals_demo.js')
             write_readiness_table(app)
         if local and args.app == 'sol':
+            inspector = args.root / 'apps' / 'coding_inspector'
+            for name in ('ncd.js', 'local-files.js'):
+                shutil.copy2(inspector / name, app / name)
             ambient = args.upstream / 'apps' / 'ambient_config'
             for name in SOL_UPSTREAM_FILES:
                 shutil.copy2(ambient / name, app / name)

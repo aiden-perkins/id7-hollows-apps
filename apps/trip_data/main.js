@@ -12,7 +12,7 @@ const Demo = require('./demo');
 const PAGES = ['trip', 'elevation', 'fuel', 'gears', 'history', 'records'];
 const TABS = ['Trip', 'Elevation', 'Fuel', 'Gears', 'History', 'Records'];
 const DATA_PAGES = PAGES.slice(0, 4);
-const RECORDS_ROWS = 4, BAND_ROWS = 8;
+const RECORDS_ROWS = 4, BAND_ROWS = 8, GEAR_ROWS = 9;
 const MENU_INPUT = {
     BTN_MENU_PREV: (sheet) => sheet.move(-1),
     BTN_MENU_NEXT: (sheet) => sheet.move(1),
@@ -30,17 +30,18 @@ function background(ctx) {
         if (model.closed) return;
         if (event && event.type === 'start') {
             graphGap = false;
-            model.projection = new V.Projection();
+            model.projection = new V.Projection(event.trip.policy);
         } else if (event && event.type === 'sample' && model.projection) {
             try {
                 // A missed disk write can mark this row for replay while the live graph saw every sample.
-                model.projection.add(event.row, graphGap);
+                model.projection.add(event.row, graphGap, event.fuelPoints);
                 graphGap = false;
             } catch (error) {
                 if (!graphGap) ctx.log.warn(error);
                 graphGap = true;
             }
         } else if (event && event.type === 'finish') {
+            if (model.projection) model.projection.addFuel(event.fuelPoints);
             event.projection = model.projection;
             model.projection = null;
         }
@@ -77,7 +78,7 @@ mgu.run({
         const state = {
             page: PAGES.includes(initial) ? initial : 'trip', saved: null, backPage: null, detail: null,
             history: [], records: [], recordsPage: 0, selection: null,
-            fuelPage: 0, coverage: { fuel: false, gears: false }, modal: null, draft: null,
+            fuelPage: 0, gearPage: 0, tableMode: { fuel: 'mpg', gears: 'mpg' }, modal: null, draft: null,
             notice: '', noticeUntil: 0, revision: 0,
         };
         let loop, demo = null, dirty = true, historyDirty = true;
@@ -104,8 +105,8 @@ mgu.run({
         function route(page, saved = state.saved) {
             if ((saved && saved.id) !== (state.saved && state.saved.id)) {
                 state.detail = null;
-                state.fuelPage = 0;
-                state.coverage = { fuel: false, gears: false };
+                state.fuelPage = 0; state.gearPage = 0;
+                state.tableMode = { fuel: 'mpg', gears: 'mpg' };
             }
             if (page !== 'history') state.selection = null;
             state.page = page;
@@ -367,11 +368,16 @@ mgu.run({
                 const pages = Math.ceil((bands.length + 2) / BAND_ROWS);
                 state.fuelPage = Math.min(state.fuelPage, pages - 1);
                 tools.push(...pageTools(state.fuelPage, pages, (value) => { state.fuelPage = value; }));
+            } else if (state.page === 'gears') {
+                const pages = pageCount(V.gearNames(trip && trip.stats), GEAR_ROWS);
+                state.gearPage = Math.min(state.gearPage, pages - 1);
+                tools.push(...pageTools(state.gearPage, pages, (value) => { state.gearPage = value; }));
             }
             if (state.page === 'fuel' || state.page === 'gears') {
                 const page = state.page;
-                tools.push(action('coverage', state.coverage[page] ? 'Show totals' : 'Show coverage', () => {
-                    state.coverage[page] = !state.coverage[page];
+                const next = { mpg: 'totals', totals: 'coverage', coverage: 'mpg' }[state.tableMode[page]];
+                tools.push(action('coverage', { mpg: 'Show MPG', totals: 'Show totals', coverage: 'Show coverage' }[next], () => {
+                    state.tableMode[page] = next;
                     invalidate();
                 }, { width: 185 }));
             }
@@ -608,7 +614,8 @@ mgu.run({
                 tabs: TABS, selectedTab: state.page === 'edit' ? 0 : PAGES.indexOf(state.page), page: state.page,
                 trip, saved, demo: !!demo, recording: !!recorder.active, modal: state.modal, draft: state.draft,
                 notice: toast || recorder.notice(), toast, record, activate: (item) => activate(item, revision), bandRows: BAND_ROWS,
-                tablePage: state.fuelPage, tableCoverage: state.coverage[state.page], smoothing: recorder.settings.smoothing,
+                tablePage: state.page === 'gears' ? state.gearPage : state.fuelPage, gearRows: GEAR_ROWS,
+                tableMode: state.tableMode[state.page], smoothing: recorder.settings.smoothing,
                 live: !saved && state.page === 'trip' ? liveSnapshot(now) : null,
                 projection: saved ? detail && detail.projection : demo ? demo.projection : model.projection,
                 graphLoading: saved && detail && detail.loading, graphError: saved && detail && detail.error,

@@ -2,7 +2,7 @@
   "id": "sol",
   "title": "Sol",
   "description": "Whole-cabin RGB, iDrive presets, driving-mode colors and interior and exterior lighting effects",
-  "version": "1.2.2",
+  "version": "1.4.1",
   "vendor": "custom",
   "loggingId": "OA9S",
   "iconGlyph": "ambient",
@@ -46,15 +46,6 @@
     "de.bmw.body.DoorsWindowsRoofMirrors": {
       "_optional": "open-door glow",
       "CentralLockingSystemAndPanelStatus": "s"
-    },
-    "de.bmw.body.drivinglight.LightswitchOperation": {
-      "_optional": "factory exterior light switch",
-      "mainLightswitchState": "rs",
-      "lightswitchButtonAvailability": "rs",
-      "foglightFront": "rws",
-      "foglightRear": "rws",
-      "_methods": ["pushButtonAuto", "pushButtonDrivingLight", "pushButtonPositionLight", "pushButtonParkinglightLeft", "pushButtonParkinglightRight", "pushButtonLightOff"],
-      "_broadcasts": ["showLightswitchOperationFeedback"]
     }
   },
   "screens": [

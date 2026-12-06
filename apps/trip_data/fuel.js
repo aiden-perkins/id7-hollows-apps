@@ -1,9 +1,9 @@
 'use strict';
+const { FuelMeasurements, COUNTER_SOURCE, FRESH_MS, REQUEST_MS } = require('./fuel_intervals');
 const GALLON_LITRES = 3.785411784;
-const FRESH_MS = 3000, REQUEST_MS = 1500, POLL_MS = 1000;
+const POLL_MS = 1000;
 const REPROBE_MS = 30000, RETRY_WITHOUT_FUEL_MS = 5000;
 const CALIBRATION_WINDOW_MS = 60000;
-const COUNTER_SOURCE = 'CDS2/injectionVolumeFuelEngine/calibrated';
 // Master indexes for N63TU_R0, S63TU_R0, DME8FF_R and DME98_R in the upstream SGBD catalog.
 const TWIN_DME = new Set(['0F1A10', '0F1A20', '0F2422', '0F2424', '0F2426', '0F2427', '0F2428', '0F2429',
     '0F242A', '0F242C', '0F242E', '0F2460', '0F25A0', '0F25A2', '0F26B4',
@@ -27,11 +27,14 @@ class FuelSource {
         this.running = false; this.closed = false; this.link = null; this.pending = null; this.timer = null;
         this.generation = 0; this.epoch = 0; this.source = null; this.identity = null;
         this.diagnostic = null; this.last = null; this.rate = null; this.acc = 0; this.accMs = 0;
-        this.factor = null; this.ratios = []; this.spread = null; this.lastRateMono = null;
+        this.factor = null; this.calibratedSince = null; this.ratios = []; this.spread = null; this.lastRateMono = null;
         this.note = 'Fuel acquisition stopped';
         this.firstBank = null; this.probeIdentityAt = 0; this.probeBanksAt = 0; this.obdChoice = OBD;
         this.lastState = 'unavailable';
+        this.measurements = null;
     }
+    beginRecording(origin) { this.measurements = new FuelMeasurements(origin); }
+    endRecording() { this.measurements = null; }
     _live(link) { return this.running && !this.closed && this.link === link && !link.closed; }
     _current(op) { return this._live(op.link) && this.pending === op && op.generation === this.generation; }
     _shutdown(proxy) {
@@ -49,9 +52,10 @@ class FuelSource {
     _clearCounterWindow() {
         this.last = null; this.rate = null; this.acc = 0; this.accMs = 0;
         this.ratios = []; this.spread = null;
+        if (this.measurements) this.measurements.breakCounter();
     }
     _clearCalibration() {
-        this.factor = null; this.lastRateMono = null;
+        this.factor = null; this.calibratedSince = null; this.lastRateMono = null;
         this._clearCounterWindow();
     }
     interruptCounter() {
@@ -64,6 +68,7 @@ class FuelSource {
     }
     _resetProvider(note) {
         this.generation++; this.identity = null; this.diagnostic = null;
+        if (this.measurements) this.measurements.breakDiagnostic();
         this.firstBank = null; this.probeIdentityAt = 0; this.probeBanksAt = 0; this.obdChoice = OBD;
         this._clearCalibration(); this.note = note;
     }
@@ -158,15 +163,19 @@ class FuelSource {
             sent: false, dispatched: false, accepted: false, settled: false, done: false, answer: null, timer: null };
         this.pending = op;
         op.frame = (frame) => {
-            if (!this._current(op) || !op.dispatched || op.done || mono() >= op.expires || frame.ecu !== choice.ecu) return;
+            const receivedMono = mono();
+            if (!this._current(op) || !op.dispatched || op.done || op.answer || receivedMono >= op.expires || frame.ecu !== choice.ecu) return;
             const u = frame.uds;
             if (!Array.isArray(u) || !u.every(byte)) return;
             const negative = u[0] === 0x7F && u[1] === choice.sid;
             const positive = u[0] === choice.sid + 0x40 && choice.params.every((v, i) => u[i + 1] === v);
             if (!negative && !positive) return;
-            if (negative && u[2] === 0x78) return; // hard deadline is never extended
-            op.answer = { uds: u.slice(), valid: positive && u.length === 1 + choice.params.length + choice.bytes };
-            if (op.accepted) this._finish(op, op.answer, 'DME refused or malformed fuel response');
+            if (negative && u.length === 3 && u[2] === 0x78) return; // hard deadline is never extended
+            const valid = positive && u.length === 1 + choice.params.length + choice.bytes;
+            const reason = negative && u.length === 3 ? 'DME refusal (NRC 0x' + u[2].toString(16) + ')' :
+                valid ? null : 'Malformed DME reply (' + u.length + ' bytes)';
+            op.answer = { uds: u.slice(), valid, reason, receivedMono, receivedAt: Date.now() };
+            if (op.accepted) this._finish(op, op.answer, reason);
         };
         op.error = (error) => {
             if (!this._current(op) || !op.dispatched || op.done) return;
@@ -196,7 +205,7 @@ class FuelSource {
                 this._finish(op, null, 'Fuel transport refused: ' + verdict); return;
             }
             op.accepted = true;
-            if (op.answer) this._finish(op, op.answer, 'DME refused or malformed fuel response');
+            if (op.answer) this._finish(op, op.answer, op.answer.reason);
         }, (error) => {
             op.settled = true;
             if (op.done) this._release(op);
@@ -214,7 +223,7 @@ class FuelSource {
             if (choice === IDENTITY) {
                 if (answer && answer.valid) {
                     this.identity = answer.uds.slice(3).map((v) => v.toString(16).toUpperCase().padStart(2, '0')).join('');
-                }
+                } else this._failure(choice, now, note, answer);
                 this.probeIdentityAt = now + REPROBE_MS;
                 op.nextPollMs = 0;
             } else this._acceptFlow(op, answer, now, note);
@@ -222,14 +231,22 @@ class FuelSource {
         }
         if (op.settled) this._release(op);
     }
+    _failure(choice, now, reason, answer) {
+        this.note = 'ECU 0x' + choice.ecu.toString(16) + ' / ' +
+            choice.params.map((n) => n.toString(16).padStart(2, '0')).join('') + ' / ' + reason;
+        if (this.measurements) this.measurements.failures.push({ atMs: now - this.measurements.origin,
+            ecu: choice.ecu, sid: choice.sid, params: choice.params.slice(), reason, reply: answer ? answer.uds : null });
+    }
     _acceptFlow(op, answer, now, note) {
         const choice = op.choice, first = this.firstBank;
         this.firstBank = null;
         const base = 1 + choice.params.length;
         const value = answer && answer.valid ? answer.uds[base] * 256 + answer.uds[base + 1] : null;
-        const pairExpired = choice === BANK_2 && (!first || now - first.receivedMono > REQUEST_MS);
+        const pairExpired = choice === BANK_2 && (!first || answer && answer.receivedMono - first.receivedMono > REQUEST_MS);
         if (value === null || value === 0xFFFF || pairExpired) {
-            this.note = value === null ? note : value === 0xFFFF ? 'Invalid fuel rate' : 'Fuel bank readings are too far apart';
+            this._failure(choice, now, value === null ? note : value === 0xFFFF ? 'Invalid fuel rate (0xffff)' :
+                'Fuel bank readings are too far apart', answer);
+            if (this.measurements) this.measurements.breakDiagnostic();
             if (choice === BANK_1 || choice === BANK_2) {
                 this.probeBanksAt = now + REPROBE_MS;
                 op.nextPollMs = 0;
@@ -242,20 +259,23 @@ class FuelSource {
             }
             return;
         }
-        const reading = { lph: value * choice.factor, receivedMono: now, receivedAt: Date.now(),
-            raw: { ecu: choice.ecu, sid: choice.sid, params: choice.params.slice(), uds: answer.uds, value } };
+        const { receivedMono, receivedAt } = answer;
+        const reading = { lph: value * choice.factor, receivedMono, receivedAt,
+            raw: { ecu: choice.ecu, sid: choice.sid, params: choice.params.slice(), uds: answer.uds, value, receivedMono, receivedAt } };
         if (choice === BANK_1) {
             this.firstBank = reading;
             op.nextPollMs = 0;
             return;
         }
+        reading.source = choice === BANK_2 ? 'DME0x12+0x13/5656' : choice === OBD_UDS ? 'DME0x12/F45E' : 'DME0x12/OBD01/5E';
+        if (this.measurements) this.measurements.diagnostic(reading.source,
+            (choice === BANK_2 ? [first, reading] : [reading]).map((bank) => ({ at: bank.receivedMono, gph: bank.lph / GALLON_LITRES })));
         if (choice === BANK_2) {
             reading.lph += first.lph;
             reading.receivedMono = first.receivedMono;
             reading.receivedAt = first.receivedAt;
             reading.raw = { banks: [first.raw, reading.raw] };
         }
-        reading.source = choice === BANK_2 ? 'DME0x12+0x13/5656' : choice === OBD_UDS ? 'DME0x12/F45E' : 'DME0x12/OBD01/5E';
         if (this.diagnostic && this.diagnostic.source !== reading.source) {
             this._clearCalibration();
         }
@@ -288,6 +308,8 @@ class FuelSource {
                     this.lastRateMono = monotonicMs;
                     this.acc = 0; this.accMs = 0;
                 }
+                if (this.measurements && this.factor && this.last.t >= this.calibratedSince) this.measurements.counter(this.last.t, monotonicMs,
+                    delta * 1000 / dt * this.factor / GALLON_LITRES, this.rate !== null);
             }
         }
         this.last = { raw: rawCounter, t: monotonicMs, wall: wallMs };
@@ -304,7 +326,10 @@ class FuelSource {
         const sorted = this.ratios.map((entry) => entry.value).sort((a, b) => a - b);
         const q1 = sorted[Math.floor(sorted.length / 4)], q3 = sorted[Math.floor(sorted.length * 3 / 4)];
         this.spread = q3 / q1;
-        if (this.spread <= 1.3) this.factor = sorted[Math.floor(sorted.length / 2)];
+        if (this.spread <= 1.3) {
+            if (this.factor === null) this.calibratedSince = now;
+            this.factor = sorted[Math.floor(sorted.length / 2)];
+        }
     }
     sample(monotonicMs) {
         const now = Number.isFinite(monotonicMs) ? monotonicMs : mono();
