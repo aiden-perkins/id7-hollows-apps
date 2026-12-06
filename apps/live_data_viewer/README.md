@@ -23,10 +23,10 @@
 | Tire Pressure                        | psi                       | N/A | N/A             | 5s                                 | done                                           |
 | Front Wheel Steering Angle           | degrees                   | N/A | N/A             | instant/AFAP                       | done                                           |
 | Rear Wheel Steering Angle            | degrees                   | N/A | N/A             | instant/AFAP                       | too slow                                       |
-| Front Sway Bar Torque                | nm                        | -?  | ?               | instant/AFAP                       | need to check                                  |
-| Rear Sway Bar Torque                 | nm                        | -?  | ?               | instant/AFAP                       | need to check                                  |
-| Damper Compression Current (Comp)    | Amps                      | 0   | ?               | instant/AFAP                       | need to check                                  |
-| Damper Rebound Current (Reb)         | Amps                      | 0   | ?               | instant/AFAP                       | need to check                                  |
+| Front Sway Bar Torque                | nm                        | -?  | ?               | instant/AFAP                       | too slow                                       |
+| Rear Sway Bar Torque                 | nm                        | -?  | ?               | instant/AFAP                       | too slow                                       |
+| Damper Compression Current (Comp)    | Amps                      | 0   | ?               | instant/AFAP                       | too slow                                       |
+| Damper Rebound Current (Reb)         | Amps                      | 0   | ?               | instant/AFAP                       | too slow                                       |
 | Transfer Case Power Distribution     | % / estimated hp          | 0%  | 100%            | instant/AFAP                       | need to check                                  |
 | Rear Differential Power Distribution | hp/lb-ft/%                | ?   | ?               | instant/AFAP                       | need to check                                  |
 | Front Automatic Differential Brake   | ?                         | ?   | ?               | instant/AFAP                       | needs datasource                               |
@@ -60,23 +60,23 @@ Edit the thresholds and rebuild Live Data Viewer to apply them. `≥` includes t
 
 #### data
 
-| Data                          | Units   | need to be fast? | notes                                    | upstream? |
-| ----------------------------- | ------- | ---------------- | ---------------------------------------- | --------- |
-| Oil Temperature               | °F      | 1s               | done                                     | yes       |
-| Coolant Temperature           | °F      | 1s               | done                                     | yes       |
-| Transmission Temperature      | °F      | 1s               | done                                     | yes       |
-| Rear Differential Temperature | °F      | 1s               | confirm it is correct/doesn't disconnect | no        |
-| Charge Air Temperature        | °F      | 1s               | done                                     | yes       |
-| Internal Air Temperature      | °F      | 1s               | confirm it is correct/doesn't disconnect | not both  |
-| HPFP Target Pressure          | PSI     | instant/AFAP     | confirm it is correct/doesn't disconnect | yes       |
-| HPFP Actual Pressure          | PSI     | instant/AFAP     | confirm it is correct/doesn't disconnect | yes       |
-| Boost Target Pressure         | PSI     | instant/AFAP     | confirm it is correct/fast               | yes       |
-| Boost Actual Pressure         | PSI     | instant/AFAP     | confirm it is correct/fast               | yes       |
-| Oil Pressure                  | PSI     | instant/AFAP     | done                                     | yes       |
-| Misfires                      | #       | same as bm3      | done                                     | yes       |
-| Knocks Detected               | #       | same as bm3      | done                                     | yes       |
-| Max Timing Correction         | Degrees | same as bm3      | bm3 RAM channels currently broken        | no        |
-| Outside Temperature           | °F      | 1s               | confirm it is correct/doesn't disconnect | yes       |
+| Data                          | Units   | need to be fast? | notes                             | upstream? |
+| ----------------------------- | ------- | ---------------- | --------------------------------- | --------- |
+| Oil Temperature               | °F      | 1s               | done                              | yes       |
+| Coolant Temperature           | °F      | 1s               | done                              | yes       |
+| Transmission Temperature      | °F      | 1s               | done                              | yes       |
+| Rear Differential Temperature | °F      | 1s               | done                              | no        |
+| Charge Air Temperature        | °F      | 1s               | done                              | yes       |
+| Internal Air Temperature      | °F      | 1s               | done                              | not both  |
+| HPFP Target Pressure          | PSI     | instant/AFAP     | confirm it is fast                | yes       |
+| HPFP Actual Pressure          | PSI     | instant/AFAP     | confirm it is fast                | yes       |
+| Boost Target Pressure         | PSI     | instant/AFAP     | confirm it is fast                | yes       |
+| Boost Actual Pressure         | PSI     | instant/AFAP     | confirm it is fast                | yes       |
+| Oil Pressure                  | PSI     | instant/AFAP     | done                              | yes       |
+| Misfires                      | #       | same as bm3      | done                              | yes       |
+| Knocks Detected               | #       | same as bm3      | done                              | yes       |
+| Max Timing Correction         | Degrees | same as bm3      | bm3 RAM channels currently broken | no        |
+| Outside Temperature           | °F      | 1s               | done                              | yes       |
 
 #### ideas
 

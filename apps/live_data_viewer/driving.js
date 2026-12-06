@@ -141,14 +141,9 @@ function ethanolReadout(cv, t, percent, x, cy, width) {
 }
 function exhaustControls(cv, t, vm, barBox, cy) {
     const h = 56, by = cy - h / 2;
-    const outputW = Math.min(108, barBox.w / 4), outputX = barBox.x + outputW / 2;
-    const output = get(vm, 'exhaust'), live = output.state === 'live' && !output.retained;
-    text(cv, 'DME OUTPUT', outputX, cy - 5, outputW, 14, t.dim, { align: 'center' });
-    text(cv, live ? output.value : '--', outputX, cy + 18, outputW, 20, live ? t.text : t.dim,
-        { font: 'bold', align: 'center' });
-    const w = (barBox.w - outputW - GAUGE_GAP * EXHAUST_BUTTONS.length) / EXHAUST_BUTTONS.length;
+    const w = (barBox.w - GAUGE_GAP * (EXHAUST_BUTTONS.length - 1)) / EXHAUST_BUTTONS.length;
     EXHAUST_BUTTONS.forEach(({ mode, key }, index) => {
-        const bx = barBox.x + outputW + GAUGE_GAP + index * (w + GAUGE_GAP);
+        const bx = barBox.x + index * (w + GAUGE_GAP);
         const selected = vm.exhaustMode === mode;
         const button = layer(['driving-exhaust', t.name, vm.instrumentLayout, mode, selected, w].join('|'), w + 4, h + 4, (back) => {
             const inverted = selected && !vm.instrumentLayout;

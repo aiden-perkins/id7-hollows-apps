@@ -2,7 +2,7 @@
   "id": "trip_data",
   "title": "Trip Data",
   "description": "Vehicle trip recording with a driving dashboard and trip history",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "vendor": "custom",
   "loggingId": "OA9F",
   "iconGlyph": "TRIP",

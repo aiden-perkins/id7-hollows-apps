@@ -228,7 +228,7 @@ class Interior extends EventEmitter {
             else this.lights.carColour();
         }
         const byMode = !!presetFor(this.activeModeColor());
-        vehicle.updateAmbientPreset(preset ? preset[0] : null, byMode, exteriorBusy || !!this.cabinBlocked());
+        vehicle.updateAmbientPreset(preset ? preset.menu : null, byMode, exteriorBusy || !!this.cabinBlocked());
 
         const hazard = canWrite && state.hazardRed && vehicle.turn === 'both';
         const turn = canWrite && state.turnGlow && !hazard ? vehicle.turn : null;
@@ -272,9 +272,9 @@ class Interior extends EventEmitter {
         if (!state.effect && preset) {
             if (!this.vehicle.ambientAvailable()) return 'iDrive preset control unavailable';
             if (this.vehicle.ambientError) return 'iDrive preset request failed';
-            if (this.vehicle.ambientSlot === preset[0]) return 'iDrive reports ' + preset[1];
-            if (this.vehicle.ambientSentAt && Date.now() - this.vehicle.ambientSentAt > 4000) return 'iDrive has not confirmed ' + preset[1];
-            return 'Requesting ' + preset[1];
+            if (this.vehicle.ambientMenu === preset.menu) return 'iDrive reports ' + preset.label;
+            if (this.vehicle.ambientSentAt && Date.now() - this.vehicle.ambientSentAt > 4000) return 'iDrive has not confirmed ' + preset.label;
+            return 'Requesting ' + preset.label;
         }
         if (!Array.isArray(target) && !state.effect && !this.lights.scene) return 'iDrive controls cabin lighting';
         if (!this.diag.available) return 'Diagnostic link unavailable';

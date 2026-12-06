@@ -69,18 +69,27 @@ function decode(d, raw) {
         const displayUnit = unit === 'MILES' || unit === 2 ? 'mi' : unit === 'KILOMETERS' || unit === 1 ? 'km' : null;
         return distance(trip.counterDistance, displayUnit);
     }
-    return consumption(trip.consumptionCombustionAverageDigit, v3 ? units.averageConsumptionCombustion : units.consumption);
+    const average = consumption(trip.consumptionCombustionAverageDigit, v3 ? units.averageConsumptionCombustion : units.consumption);
+    if (!v3) {
+        // The same BCDataAll2 report identifies the active trip even when its MPG is invalid.
+        average.activeRefuel = Number.isInteger(raw.availableResetLogic) && refuel(raw.activeResetLogic);
+    }
+    return average;
 }
 
 function historyDistance(model, ids) {
-    const [period, unit, count] = ids.map((id) => model.state(model.definitions[id]));
-    if (period.state === 'live' && period.value !== 'REFUEL') {
-        return { state: 'unavailable', note: 'Trip distance is for a different reset period' };
+    const [period, unit, count, selection] = ids.map((id) => model.state(model.definitions[id]));
+    // With REFUEL active in ResetLogic2, this car reported DEFAULT, MLS and 1464
+    // on ConsumptionHistory2 while iDrive showed 146.4 mi since refuelling.
+    const useSelection = period.value === 'DEFAULT' && selection && selection.activeRefuel === true;
+    if (period.state === 'live' && period.value !== 'REFUEL' && !useSelection) {
+        return { state: 'unavailable', note: 'Trip distance has no confirmed since-refuel period' };
     }
     const missing = [period, unit, count].find((s) => s.state !== 'live');
     if (missing) return { state: missing.state, note: missing.note };
-    const [periodReading, unitReading, countReading] = ids.map((id) => model.readings[id]);
-    if (countReading.samples <= Math.max(periodReading.countAtChange, unitReading.countAtChange)) {
+    const [periodReading, unitReading, countReading, selectionReading] = ids.map((id) => model.readings[id]);
+    const countAtChange = Math.max(periodReading.countAtChange, unitReading.countAtChange, useSelection ? selectionReading.countAtChange : 0);
+    if (countReading.samples <= countAtChange) {
         return { state: 'waiting', note: 'Waiting for distance in the current trip period and unit' };
     }
     return distance(count.value, unit.value);

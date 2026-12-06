@@ -1,6 +1,6 @@
 'use strict';
 const { physical } = require('./dynamics');
-const { fmt, get, text } = require('./instruments');
+const { fmt, text } = require('./instruments');
 const { drawDivider } = require('./appearance');
 const { CAPACITY_GAL, FUEL_DECIMALS, sliders, gallons, tankPercent, planFill } = require('./fuel_math');
 
@@ -53,13 +53,6 @@ function vehicle(cv, t, vm, x, y, w, h) {
         const value = physical(vm, id, unit);
         const bx = x + 24 + (i % 2) * w / 2, cy = y + (Math.floor(i / 2) + 0.5) * h / 2;
         text(cv, label, bx, cy - 8, w / 2 - 40, 20, t.dim);
-        if (id === 'refuelDistance' && !value.live) {
-            const periods = ['historyReset3', 'historyReset2'].map((key) => get(vm, key)).filter((s) => s.state === 'live');
-            if (periods.length && periods.every((period) => period.value !== 'REFUEL')) {
-                text(cv, 'Select “Since refuel” in iDrive', bx, cy + 24, w / 2 - 40, 19, t.dim);
-                return;
-            }
-        }
         const amount = id === 'odometer' && value.live ? Math.floor(value.value) : value.value;
         text(cv, fmt(value.live ? amount : null, places) + ' ' + unit, bx, cy + 29, w / 2 - 40, 32,
             value.live ? t.text : t.dim, number);

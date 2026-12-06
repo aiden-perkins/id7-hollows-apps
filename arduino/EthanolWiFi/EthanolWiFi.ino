@@ -23,10 +23,17 @@
   There is no blocking wait for a USB monitor. Station mode has no static IP.
   The DHCP hostname is a hint, not an mDNS/.local service.
 
-  Signal periods are captured in an interrupt and sampled every 250 ms.
-  No pulse for 500 ms invalidates the reading. The latest freshness is
-  checked again for every response. All HTTP buffers and request waits
-  are bounded. WiFiNINA itself has synchronous calls which can briefly
+  D2 CHANGE interrupts capture both sides of an active-low pulse. Every
+  250 ms the API publishes raw falling-edge statistics for that interval
+  and a robust frequency from 750 ms of recent qualified periods (at least
+  five intervals are needed, including for slower fault-frequency signals).
+  min_period_us/max_period_us describe the qualified history before outlier
+  rejection. raw_min_period_us/raw_max_period_us include electrical glitches.
+  Counts are cumulative since boot. A rejected event is a short level reversal
+  or a low pulse outside the width limits. signal_age_ms dates a frequency to
+  its last contributing fall; without a frequency it dates the last qualified
+  fall. Loss for 500 ms invalidates each response. HTTP buffers and request
+  waits are bounded. WiFiNINA itself has synchronous calls which can briefly
   wait on network faults; the display client must also time out requests.
 */
 
@@ -56,11 +63,10 @@ uint64_t lastEdgeUptimeMs = 0;
 uint32_t lastClockMs = 0;
 uint32_t lastSampleMs = 0;
 uint32_t sequence = 0;
-uint32_t measuredEpoch = 0;
-uint32_t measuredHundredths = 0;
-uint32_t observedEdgeCounter = 0;
-bool haveMeasurement = false;
-bool haveObservedEdge = false;
+ethanol::PulseSnapshot sampled{};
+ethanol::Estimate filtered;
+uint32_t rawHundredths = 0;
+uint64_t observedPulses = 0;
 
 uint32_t lastWifiPollMs = 0;
 uint32_t lastWifiAttemptMs = 0;
@@ -76,7 +82,9 @@ int wifiStatus = WL_IDLE_STATUS;
 IPAddress advertisedIP(0, 0, 0, 0);
 
 void onSensorEdge() {
-  pulses.onEdge(micros(), millis());
+  const uint32_t us = micros();
+  const bool low = digitalRead(SENSOR_PIN) == LOW;
+  pulses.onEdge(us, millis(), low);
 }
 
 void updateClock() {
@@ -85,37 +93,72 @@ void updateClock() {
   lastClockMs = now;
 }
 
-ethanol::PulseSnapshot capture(bool consume) {
+ethanol::PulseSnapshot capture(bool consumeRaw) {
   noInterrupts();
   // Read the clock after masking interrupts, so it cannot predate the captured
   // edge by one millisecond and make unsigned signal-age subtraction wrap.
   updateClock();
-  const ethanol::PulseSnapshot snapshot = pulses.snapshot(micros(), consume);
+  const ethanol::PulseSnapshot snapshot = pulses.snapshot(micros(), lastClockMs, consumeRaw);
   interrupts();
+  if (observedPulses != snapshot.accepted) {
+    const uint32_t age = lastClockMs - snapshot.lastFallMs;
+    lastEdgeUptimeMs = uptimeMs >= age ? uptimeMs - age : 0;
+    observedPulses = snapshot.accepted;
+  }
   return snapshot;
 }
 
-void observeEdge(const ethanol::PulseSnapshot& snapshot) {
-  if (snapshot.everSeen && (!haveObservedEdge || snapshot.edgeCounter != observedEdgeCounter)) {
-    const uint32_t age = lastClockMs - snapshot.lastEdgeMs;
-    lastEdgeUptimeMs = uptimeMs >= age ? uptimeMs - age : 0;
-    observedEdgeCounter = snapshot.edgeCounter;
-    haveObservedEdge = true;
+ethanol::Estimate estimateHistory(const ethanol::PulseSnapshot& snapshot) {
+  uint32_t periods[ethanol::HISTORY_CAPACITY];
+  uint32_t ageUs = snapshot.nowUs - snapshot.lastFallUs;
+  size_t count = 0;
+  while (count < snapshot.available) {
+    const uint32_t period = pulses.periodBefore(snapshot.writes, count);
+    ageUs += period;
+    // Retain enough consecutive intervals to identify a slow fault frequency.
+    if (ageUs > ethanol::HISTORY_US && count >= ethanol::MIN_PERIODS) break;
+    periods[count++] = period;
   }
+  noInterrupts();
+  const bool intact = pulses.historyIntact(snapshot);
+  interrupts();
+  if (intact) return ethanol::estimatePeriods(periods, count);
+  ethanol::Estimate result;
+  result.quality = "unreliable";
+  return result;
 }
 
 void updateMeasurement() {
   if (static_cast<uint32_t>(lastClockMs - lastSampleMs) < ethanol::SAMPLE_INTERVAL_MS) return;
   lastSampleMs = lastClockMs;
-  ++sequence; // Advances for every new sampling window, even if Hz is unchanged.
-  const ethanol::PulseSnapshot snapshot = capture(true);
-  observeEdge(snapshot);
-  if (!snapshot.fresh || snapshot.epoch != measuredEpoch) haveMeasurement = false;
-  measuredEpoch = snapshot.epoch;
-  if (snapshot.fresh && snapshot.periods > 0 && snapshot.sumUs > 0) {
-    measuredHundredths = static_cast<uint32_t>(
-      (static_cast<uint64_t>(snapshot.periods) * 100000000ULL + snapshot.sumUs / 2) / snapshot.sumUs);
-    haveMeasurement = true;
+  const uint64_t previousPulses = sampled.accepted;
+  const uint64_t previousRejects = sampled.rejected;
+  sampled = capture(true);
+  rawHundredths = sampled.raw.hundredthsHz();
+  if (!sampled.fresh) {
+    ++sequence;
+    filtered = ethanol::Estimate{};
+    return;
+  }
+  // A repeated numeric value from new pulses is a new measurement. Holding a
+  // value while only raw glitches arrive must not create another iDrive sample.
+  if (sampled.accepted != previousPulses) {
+    ++sequence;
+    filtered = estimateHistory(sampled);
+  }
+  if (filtered.hundredths && sampled.rejected != previousRejects) {
+    filtered.quality = "filtered";
+    // If the raw periods themselves agree on a different rate, qualified
+    // pulses could be a subharmonic (e.g. every other fault pulse survived).
+    // Report the ambiguity instead of converting the slower train to ethanol.
+    const ethanol::PeriodStats& raw = sampled.raw;
+    const uint32_t difference = rawHundredths > filtered.hundredths
+      ? rawHundredths - filtered.hundredths : filtered.hundredths - rawHundredths;
+    if (raw.count >= ethanol::MIN_PERIODS && raw.maxUs - raw.minUs <= ethanol::agreementMargin(raw.minUs) &&
+        difference > ethanol::agreementMargin(filtered.hundredths)) {
+      filtered.hundredths = 0;
+      filtered.quality = "unreliable";
+    }
   }
 }
 
@@ -123,12 +166,24 @@ ethanol::Reading currentReading() {
   updateClock();
   updateMeasurement();
   const ethanol::PulseSnapshot snapshot = capture(false);
-  observeEdge(snapshot);
-  const bool present = haveMeasurement && snapshot.fresh && snapshot.epoch == measuredEpoch;
-  const bool valid = present && measuredHundredths >= 5000 && measuredHundredths <= 15000;
+  const uint64_t lastPulseAge = observedPulses ? uptimeMs - lastEdgeUptimeMs : 0;
+  const bool fresh = snapshot.fresh && lastPulseAge < ethanol::SIGNAL_TIMEOUT_US / 1000;
+  const uint32_t sampleAge = lastClockMs - sampled.lastFallMs;
+  // New activity cannot revive a result computed before a loss, or extend
+  // the result beyond the lifetime of its last contributing measurement.
+  const bool current = fresh && sampled.fresh && sampleAge < ethanol::SIGNAL_TIMEOUT_US / 1000 &&
+    snapshot.epoch == sampled.epoch &&
+    !ethanol::expired(snapshot.nowUs, lastClockMs, sampled.lastFallUs, sampled.lastFallMs);
+  const bool rawCurrent = snapshot.rawFresh && snapshot.rawEpoch == sampled.rawEpoch;
+  const uint32_t hz = current ? filtered.hundredths : 0;
+  const char* quality = fresh ? "acquiring" : (snapshot.rawFresh ? "noise_only" : "no_signal");
+  if (current) quality = filtered.quality;
   const ethanol::Reading result = {
-    uptimeMs, haveObservedEdge ? uptimeMs - lastEdgeUptimeMs : 0,
-    sequence, measuredHundredths, present, haveObservedEdge, valid
+    uptimeMs, hz ? sampleAge : lastPulseAge, snapshot.accepted, snapshot.rejected,
+    sequence, hz, rawCurrent ? rawHundredths : 0,
+    current ? filtered.minUs : 0, current ? filtered.maxUs : 0,
+    rawCurrent ? sampled.raw.minUs : 0, rawCurrent ? sampled.raw.maxUs : 0,
+    quality, observedPulses != 0, hz != 0 && ethanol::frequencyBand(hz) == 0
   };
   return result;
 }
@@ -235,7 +290,7 @@ void serviceWifi() {
 }
 
 void sendResponse(int code, const char* reason, const char* type, const char* body) {
-  char response[768];
+  char response[ethanol::JSON_CAPACITY + 256]; // bounded body plus HTTP headers
   const size_t bodyLength = strlen(body);
   const int headerLength = snprintf(response, sizeof(response),
     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
@@ -263,7 +318,7 @@ void handleRequest() {
   if (query) *query = '\0';
 
   if (strcmp(path, "/api/ethanol") == 0) {
-    char json[384];
+    char json[ethanol::JSON_CAPACITY];
     const ethanol::Reading reading = currentReading();
     if (!ethanol::makeJson(reading, json, sizeof(json))) {
       sendResponse(500, "Internal Server Error", "text/plain", "Response too large.\n");
@@ -324,7 +379,8 @@ void serviceHttp() {
 void setup() {
   Serial.begin(115200);
   pinMode(SENSOR_PIN, INPUT); // External pull-up to 3.3 V, never to 5 V/12 V.
-  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), onSensorEdge, FALLING);
+  pulses.begin(digitalRead(SENSOR_PIN) == LOW);
+  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), onSensorEdge, CHANGE);
   credentialsReady = haveCredentials();
   lastClockMs = millis();
   lastSampleMs = lastClockMs;
@@ -345,7 +401,7 @@ void loop() {
   if (static_cast<uint32_t>(now - lastReadingLogMs) >= 1000) {
     lastReadingLogMs = now;
     if (Serial) {
-      char json[384];
+      char json[ethanol::JSON_CAPACITY];
       if (ethanol::makeJson(currentReading(), json, sizeof(json))) Serial.println(json);
     }
   }

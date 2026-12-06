@@ -120,10 +120,12 @@ class Model {
             const r = this.readings[d.id];
             if (r.at && at - r.at > d.staleMs) this.gap(r);
             const decoded = validated && validated.definition.id === d.id ? validated.decoded : D.decode(d, raw);
-            if (d.tripCountId && (r.transport || now - r.at > d.staleMs ||
-                r.decoded.state !== decoded.state || r.decoded.value !== decoded.value)) {
-                // A cached count from the previous scope or unit cannot describe the new one.
-                r.countAtChange = this.readings[d.tripCountId].samples;
+            if (d.tripCountId) {
+                const key = d.tripContextKey || 'value';
+                if (r.transport || now - r.at > d.staleMs || r.decoded[key] !== decoded[key]) {
+                    // Wait for a new counter after the period, selected trip or unit changes.
+                    r.countAtChange = this.readings[d.tripCountId].samples;
+                }
             }
             r.raw = raw; r.at = at; r.samples++;
             r.arrivalKind = arrivalKind; r.transport = null; r.decoded = decoded;

@@ -170,7 +170,7 @@ diagnostic('rearAxle', 'Rear axle actual steering angle', 'sources', 'Driver inp
     diag: { minBytes: 11, validAt: 2, validValues: [1] },
     notes: 'ISTA HSR_G11 RES_0XDB33_D: actual rear-actuator angle BE16 * 0.002747 - 90 degrees, qualifier at byte 2 must equal 1 (valid); 8 initializing and 6 invalid are not angles. Not individually measured wheel toe.' });
 candidate('acceleratorNative', 'Accelerator pedal position (vehicle signal)', 'driving', 'Driver inputs', 'pedal', 'AngleAcceleratorPedal',
-    'actualValueAngleAcceleratorPedal', null, 'Live Data Signals: latest broadcast angle times 0.025 percent, accepted from -2 through 102 percent.',
+    'actualValueAngleAcceleratorPedal', null, 'The 12-bit MGU pedal field carries the low four count bits in its high nibble. Each count is 0.025 percent.',
     { read: false, decoder: 'acceleratorPedal', numeric: true, unit: '%', staleMs: Infinity });
 candidate('accelerator', 'Accelerator pedal position', 'sources', 'Driver inputs', 'diagnostic', 'acceleratorPosition', 'value', null,
     'ISTA DME8FF_R for DME-88T0 N63TU3: IFPWG, UDS 22 480B, normalized pedal position; big-endian signed 16-bit * 0.01220703 percent. Only the physical 0-100 percent range is displayed.',
@@ -405,7 +405,8 @@ function tripField(id, name, source, field, member, unit, options) {
 for (const version of [3, 2]) {
     const source = 'resetLogic' + version;
     tripField('odometer' + version, 'Odometer', source, 'gwsz', 'drivenDistance', 'mi');
-    tripField('refuelMpg' + version, 'Average MPG since refuel', source, 'bcDataAll', 'consumptionCombustionAverageDigit', 'MPG');
+    tripField('refuelMpg' + version, 'Average MPG since refuel', source, 'bcDataAll', 'consumptionCombustionAverageDigit', 'MPG',
+        version === 2 ? { tripCountId: 'historyDistanceCount2', tripContextKey: 'activeRefuel' } : undefined);
 }
 tripField('refuelDistance3', 'Distance since refuel', 'resetLogic3', 'bcDataAll', 'counterDistance', 'mi');
 for (const [version, id] of [[3, 'refuelDistanceHistory3'], [2, 'refuelDistance2']]) {
@@ -414,9 +415,11 @@ for (const [version, id] of [[3, 'refuelDistanceHistory3'], [2, 'refuelDistance2
     tripField(period, 'Trip distance period', source, 'resetOption', null, '', { tripCountId: count });
     tripField(unit, 'Trip distance unit', source, 'unitDistance', null, '', { tripCountId: count });
     tripField(count, 'Trip distance counter', source, 'counterDistance', null, 'raw');
+    const inputs = [period, unit, count];
+    if (version === 2) inputs.push('refuelMpg2'); // BCDataAll2 also carries the selected period.
     add(id, 'ConsumptionHistory' + version + ' distance since refuel', 'fuel', 'Trip computer', {
-        kind: 'derived', numeric: true, unit: 'mi', historyDistance: true, dependsOn: [period, unit, count],
-        notes: 'Use this history counter only during its REFUEL period and in its reported distance unit.' });
+        kind: 'derived', numeric: true, unit: 'mi', historyDistance: true, dependsOn: inputs,
+        notes: 'Distance in the reported unit for REFUEL, or for the confirmed active refuel trip on ConsumptionHistory2.' });
 }
 for (const [id, name, unit, inputs] of [
     ['odometer', 'Odometer', 'mi', ['odometer3', 'odometer2']],
@@ -516,7 +519,6 @@ function decode(d, raw) {
     }
     let value = raw[d.member];
     if (d.decoder === 'acceleratorPedal') {
-        // apps/live_data/signals.js reads this member directly, including digit strings from the binding.
         if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
         if (value === null || value === undefined) return { state: 'invalid', note: 'Missing pedal angle' };
         if (typeof value === 'string') {
@@ -524,8 +526,11 @@ function decode(d, raw) {
             return { state: 'live', value: words.charAt(0).toUpperCase() + words.slice(1) };
         }
         if (typeof value !== 'number') return { state: 'live', value: JSON.stringify(value) };
-        const percent = value * 0.025;
-        if (!Number.isFinite(percent) || percent < -2 || percent > 102) return { state: 'invalid', note: 'Pedal angle outside the Signals range' };
+        if (!Number.isInteger(value) || value < 0 || value > 0xFFF) return { state: 'invalid', note: 'Expected a 12-bit pedal angle' };
+        // At full pedal the MGU reports 0x0FA, which unpacks to 0xFA0 (4000 counts).
+        const counts = ((value & 0xFF) << 4) | (value >>> 8);
+        const percent = counts * 0.025;
+        if (percent > 102) return { state: 'invalid', note: 'Pedal angle outside the Signals range' };
         return { state: 'live', value: percent, unit: '%' };
     }
     const qualifier = d.qualifier ? raw[d.qualifier] : undefined;

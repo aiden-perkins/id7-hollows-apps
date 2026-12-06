@@ -138,12 +138,15 @@ class Sources {
         if (this.timer.unref) this.timer.unref();
     }
     alive(c) { return !this.closed && this.enabled && !c.closed && this.connections[c.key] === c; }
-    state(key, state, note) {
+    state(key, state, note, providerChanged = false) {
         const old = this.values[key];
         this.values[key] = Object.assign({}, old, { state, note, epoch: old.epoch + 1,
             coordinateEpoch: (old.coordinateEpoch || 0) + 1 });
         if (key === 'gps') { this.lastFix = null; this.gpsFixes = []; }
-        if (key === 'fuelCounter') this.fuel.resetCounter();
+        if (key === 'fuelCounter') {
+            if (providerChanged) this.fuel.resetCounter();
+            else this.fuel.interruptCounter();
+        }
         this.changed();
     }
     position(decoded, old, now, wall) {
@@ -181,13 +184,13 @@ class Sources {
         if (key === 'rpm' && decoded.state === 'live' && this.mode === 'full') this.rpmPeak = Math.max(this.rpmPeak || 0, decoded.value);
         if (key === 'fuelCounter') {
             if (decoded.state === 'live') this.fuel.feed(decoded.value, now, wall);
-            else this.fuel.resetCounter();
+            else this.fuel.interruptCounter();
         }
         this.changed();
     }
     takeRpmPeak() { const peak = this.rpmPeak; this.rpmPeak = null; return peak; }
     fuelDelivery(sample) { this.values.fuel = sample; this.changed(); }
-    transport(c, state, note) { c.definitions.forEach((d) => this.state(d.key, state, note)); }
+    transport(c, state, note) { c.definitions.forEach((d) => this.state(d.key, state, note, true)); }
     async open(def) {
         const c = { key: def.key, iface: def.iface, instance: def.instance, definitions: def.definitions,
             proxy: null, available: false, availabilityKnown: false,
@@ -290,7 +293,7 @@ class Sources {
             const c = this.connections[key];
             if (wanted[key] && !c.closed && c.definitions.length === wanted[key].definitions.length) return;
             this.dispose(c); delete this.connections[key];
-            c.definitions.forEach((d) => this.state(d.key, 'waiting', 'Waiting for vehicle data'));
+            this.transport(c, 'waiting', 'Waiting for vehicle data');
         });
         Object.keys(wanted).forEach((key) => { if (!this.connections[key]) this.open(wanted[key]); });
     }

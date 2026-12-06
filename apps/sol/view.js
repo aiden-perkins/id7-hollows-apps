@@ -83,10 +83,10 @@ function colors(cv, data, tracks) {
     }
 
     text(cv, 'iDrive presets', 1025, 107, 31, C.text, { font: 'bold' });
-    PRESETS.forEach(([slot, label, primary, secondary], i) => {
+    PRESETS.forEach(({ id, label, primary, secondary }, i) => {
         const x = 1025 + i % 2 * 264, y = 124 + Math.floor(i / 2) * 51;
-        const selected = selection === slot;
-        button(cv, x, y, 252, 45, label, data.act(() => data.selectColor(slot)), 'preset-' + slot, { selected, size: 19 });
+        const selected = selection === id;
+        button(cv, x, y, 252, 45, label, data.act(() => data.selectColor(id)), 'preset-' + id, { selected, size: 19 });
         cv.roundRect(x + 11, y + 13, 16, 19, 4, primary);
         if (secondary) cv.fillRect(x + 19, y + 14, 7, 17, secondary);
     });
@@ -105,9 +105,9 @@ function modes(cv, data) {
         panel(cv, x, 124, w, 322, active);
         text(cv, label, x + 27, 184, 41, C.text, { font: 'bold' });
         if (active) text(cv, 'Current', x + w - 27, 183, 23, C.accent, { align: 'right' });
-        cv.roundRect(x + 28, 209, 448, 83, 12, preset ? preset[2] : color || C.soft);
-        if (preset && preset[3]) cv.roundRect(x + 252, 209, 224, 83, 12, preset[3]);
-        const description = preset ? preset[1] : color ? hex(color).toUpperCase() : 'Cabin default';
+        cv.roundRect(x + 28, 209, 448, 83, 12, preset ? preset.primary : color || C.soft);
+        if (preset && preset.secondary) cv.roundRect(x + 252, 209, 224, 83, 12, preset.secondary);
+        const description = preset ? preset.label : color ? hex(color).toUpperCase() : 'Cabin default';
         text(cv, description, x + 29, 326, 23, C.muted, { font: color && !preset ? 'num' : 'label' });
         button(cv, x + 27, 359, 216, 61, 'Set color', data.act(() => data.editMode(mode)), 'mode-edit-' + mode);
         button(cv, x + 254, 359, 223, 61, 'Use default', data.act(() => interior.setColor(null, mode)), 'mode-clear-' + mode, { disabled: !color });

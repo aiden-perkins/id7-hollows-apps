@@ -2,6 +2,7 @@
 const { accept, create, rpmPeak, verticalSpeed, SAMPLE_MS } = require('./calculations');
 const { STALE_FINISH, chunkSequence } = require('./storage');
 const finite = (v) => Number.isFinite(v);
+const MIN_COVERAGE = 0.95;
 function number(v, unit) { return finite(v) ? v.toFixed(3) + (unit ? ' ' + unit : '') : 'Unavailable'; }
 function date(at) {
     if (!finite(at) || !finite(new Date(at).getTime())) return 'Unknown';
@@ -22,6 +23,18 @@ function tripStatus(trip, pending) {
 function coverage(ms, duration) { return duration > 0 ? number(ms / duration * 100, '%') : 'No observed interval yet'; }
 function mpg(miles, gallons, covered) {
     return !covered ? 'Unavailable' : gallons > 0 ? number(miles / gallons, 'US MPG') : miles > 0 ? 'Coasting / zero matched fuel' : 'Undefined (zero matched distance and fuel)';
+}
+function coverageDuration(trip) {
+    if (!trip || !trip.stats) return 0;
+    const missing = finite(trip.missingWallMs) ? Math.max(0, trip.missingWallMs) : 0;
+    return trip.stats.durationMs + missing;
+}
+function tripMpgCovered(trip) {
+    const duration = coverageDuration(trip);
+    if (!(duration > 0)) return false;
+    const a = trip.stats;
+    return finite(a.matchedMs) && a.matchedMs >= duration * MIN_COVERAGE &&
+        finite(a.distanceMiles) && finite(a.matchedMiles) && a.matchedMiles >= a.distanceMiles * MIN_COVERAGE;
 }
 function distanceCoverage(summary) {
     if (!summary || !summary.stats || !summary.policy) return 0;
@@ -70,16 +83,15 @@ function records(history) {
     return definitions.map((d) => {
         let winner = null;
         trips.forEach((s) => {
-            if (d.full && !complete(s) || d.fuel && (!s.policy.capabilities || s.policy.capabilities.fuel !== true)) return;
-            const value = d.value(s), covered = d.covered(s), missing = finite(s.missingWallMs) ? Math.max(0, s.missingWallMs) : 0;
-            const durationMs = s.stats.durationMs + missing;
-            if (!finite(value) || d.unit !== 'ft' && value < 0 || !finite(covered) || covered < durationMs * 0.95) return;
+            if (d.full && !complete(s) || d.fuel && (!s.policy.capabilities || s.policy.capabilities.fuel !== true || !tripMpgCovered(s))) return;
+            const value = d.value(s), covered = d.covered(s), durationMs = coverageDuration(s);
+            if (!finite(value) || d.unit !== 'ft' && value < 0 || !finite(covered) || covered < durationMs * MIN_COVERAGE) return;
             if (!winner || (d.high ? value > winner.value : value < winner.value)) {
                 winner = { id: d.id, label: d.label, value, unit: d.unit, trip: s, coverageMs: covered, durationMs, detail: d.detail(s) };
             }
         });
         return winner || { id: d.id, label: d.label, value: null, unit: d.unit, trip: null, coverageMs: 0, durationMs: 0,
-            detail: d.fuel ? 'No eligible trip with validated consumption and 95% matched coverage' :
+            detail: d.fuel ? 'Requires matched fuel and speed for 95% of trip time and distance' :
                 'Requires a finished real trip with at least 95% relevant coverage' };
     });
 }
@@ -243,5 +255,5 @@ function duration(ms) {
     const seconds = Math.floor(ms / 1000), h = Math.floor(seconds / 3600);
     return String(h).padStart(2, '0') + ':' + String(Math.floor(seconds / 60) % 60).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
 }
-module.exports = { number, date, tripTitle, tripStatus, coverage, mpg, duration, distanceCoverage, movingDistanceCoverage, distanceSource, records,
+module.exports = { number, date, tripTitle, tripStatus, coverage, coverageDuration, mpg, tripMpgCovered, duration, distanceCoverage, movingDistanceCoverage, distanceSource, records,
     Projection, load, unit, windowPoints, selectedPoint, moveCursor };

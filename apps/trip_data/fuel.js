@@ -2,6 +2,7 @@
 const GALLON_LITRES = 3.785411784;
 const FRESH_MS = 3000, REQUEST_MS = 1500, POLL_MS = 1000;
 const REPROBE_MS = 30000, RETRY_WITHOUT_FUEL_MS = 5000;
+const CALIBRATION_WINDOW_MS = 60000;
 const COUNTER_SOURCE = 'CDS2/injectionVolumeFuelEngine/calibrated';
 // Master indexes for N63TU_R0, S63TU_R0, DME8FF_R and DME98_R in the upstream SGBD catalog.
 const TWIN_DME = new Set(['0F1A10', '0F1A20', '0F2422', '0F2424', '0F2426', '0F2427', '0F2428', '0F2429',
@@ -26,7 +27,8 @@ class FuelSource {
         this.running = false; this.closed = false; this.link = null; this.pending = null; this.timer = null;
         this.generation = 0; this.epoch = 0; this.source = null; this.identity = null;
         this.diagnostic = null; this.last = null; this.rate = null; this.acc = 0; this.accMs = 0;
-        this.factor = null; this.ratios = []; this.spread = null; this.note = 'Fuel acquisition stopped';
+        this.factor = null; this.ratios = []; this.spread = null; this.lastRateMono = null;
+        this.note = 'Fuel acquisition stopped';
         this.firstBank = null; this.probeIdentityAt = 0; this.probeBanksAt = 0; this.obdChoice = OBD;
         this.lastState = 'unavailable';
     }
@@ -44,18 +46,26 @@ class FuelSource {
         this._shutdown(link.proxy); link.proxy = null;
         if (this.link === link) this.link = null;
     }
-    _clearCounter() {
+    _clearCounterWindow() {
         this.last = null; this.rate = null; this.acc = 0; this.accMs = 0;
-        this.factor = null; this.ratios = []; this.spread = null;
+        this.ratios = []; this.spread = null;
+    }
+    _clearCalibration() {
+        this.factor = null; this.lastRateMono = null;
+        this._clearCounterWindow();
+    }
+    interruptCounter() {
+        this._clearCounterWindow();
+        this._emit(mono());
     }
     resetCounter() {
-        this._clearCounter();
+        this._clearCalibration();
         this._emit(mono());
     }
     _resetProvider(note) {
         this.generation++; this.identity = null; this.diagnostic = null;
         this.firstBank = null; this.probeIdentityAt = 0; this.probeBanksAt = 0; this.obdChoice = OBD;
-        this.ratios = []; this.spread = null; this.note = note;
+        this._clearCalibration(); this.note = note;
     }
     start() {
         if (this.closed || this.running) return;
@@ -66,7 +76,6 @@ class FuelSource {
         if (!this.running) return;
         this.running = false; clearTimeout(this.timer); this.timer = null;
         this._resetProvider('Fuel acquisition stopped');
-        this._clearCounter();
         if (this.pending) this._finish(this.pending, null, 'Fuel acquisition stopped');
         this._dispose(this.link); this._emit(mono());
     }
@@ -248,7 +257,7 @@ class FuelSource {
         }
         reading.source = choice === BANK_2 ? 'DME0x12+0x13/5656' : choice === OBD_UDS ? 'DME0x12/F45E' : 'DME0x12/OBD01/5E';
         if (this.diagnostic && this.diagnostic.source !== reading.source) {
-            this.ratios = []; this.spread = null;
+            this._clearCalibration();
         }
         if (this.diagnostic && this.source === reading.source && reading.receivedMono - this.diagnostic.receivedMono > FRESH_MS) this.epoch++;
         this.diagnostic = reading;
@@ -263,16 +272,20 @@ class FuelSource {
     feed(rawCounter, monotonicMs, wallMs) {
         if (!this.running || this.closed) return;
         if (!Number.isInteger(rawCounter) || rawCounter < 0 || rawCounter > 65535 ||
-            !Number.isFinite(monotonicMs) || !Number.isFinite(wallMs)) { this.resetCounter(); return; }
+            !Number.isFinite(monotonicMs) || !Number.isFinite(wallMs)) { this.interruptCounter(); return; }
+        // A short delivery glitch breaks the measured interval. The learned volume per
+        // count still applies to the next clean window from this provider and session.
+        if (this.lastRateMono !== null && monotonicMs - this.lastRateMono > CALIBRATION_WINDOW_MS) this._clearCalibration();
         if (this.last) {
             const dt = monotonicMs - this.last.t, delta = (rawCounter - this.last.raw + 65536) % 65536;
-            // Like upstream Flow, reject large jumps rather than interpreting a reset as fuel.
-            if (dt <= 0 || dt > FRESH_MS || delta > 40000 || delta / dt * 1000 > 40000) {
-                this._clearCounter();
+            if (dt <= 0) { this.interruptCounter(); return; }
+            if (dt > FRESH_MS || delta > 40000 || delta / dt * 1000 > 40000) {
+                this._clearCounterWindow();
             } else {
                 this.acc += delta; this.accMs += dt;
                 if (this.accMs >= 1000) {
                     this.rate = { value: this.acc / this.accMs * 1000, t: monotonicMs, wall: wallMs };
+                    this.lastRateMono = monotonicMs;
                     this.acc = 0; this.accMs = 0;
                 }
             }
@@ -284,7 +297,7 @@ class FuelSource {
         const d = this.diagnostic, r = this.rate;
         if (!d || !r || !(d.lph > 0.5) || !(r.value > 0) || now < r.t || now - r.t > 1500 ||
             now - d.receivedMono > 1500) return;
-        this.ratios = this.ratios.filter((entry) => now - entry.t <= 60000);
+        this.ratios = this.ratios.filter((entry) => now - entry.t <= CALIBRATION_WINDOW_MS);
         this.ratios.push({ value: d.lph / r.value, t: now });
         if (this.ratios.length > 30) this.ratios.shift();
         if (this.ratios.length < 10) return;

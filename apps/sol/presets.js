@@ -1,21 +1,22 @@
 'use strict';
 
-// The eleven entries in the downloaded ID7 HMI's Color menu, in its menu order.
-// The swatches are illustrative. The vehicle supplies its programmed colors for each slot.
+// id is saved in solProfile. menu follows the eleven-color CDevCarInteriorLight
+// table in MGU O18_22w40.3-1-9. Numbers denote FARBAUSWAHL_n on ComfortFunctionIuK.
+// The SDK names value 13 INDIVIDUALMODUS. The car supplies each slot's colors.
 const PRESETS = [
-    [1, 'Bronze', '#b97637'],
-    [2, 'Bronze and white', '#b97637', '#eaf1ff'],
-    [3, 'Orange', '#f56c28'],
-    [4, 'Orange and white', '#f56c28', '#eaf1ff'],
-    [5, 'White', '#eaf1ff'],
-    [6, 'Blue', '#397ef6'],
-    [7, 'Blue and white', '#397ef6', '#eaf1ff'],
-    [8, 'Green', '#32cc79'],
-    [9, 'Green and white', '#32cc79', '#eaf1ff'],
-    [10, 'Lilac', '#b179f4'],
-    [11, 'Lilac and white', '#b179f4', '#eaf1ff'],
+    { id: 1, menu: 3, label: 'Bronze', primary: '#b97637' },
+    { id: 2, menu: 4, label: 'Bronze and white', primary: '#b97637', secondary: '#eaf1ff' },
+    { id: 3, menu: 5, label: 'Orange', primary: '#f56c28' },
+    { id: 4, menu: 6, label: 'Orange and white', primary: '#f56c28', secondary: '#eaf1ff' },
+    { id: 5, menu: 7, label: 'White', primary: '#eaf1ff' },
+    { id: 6, menu: 8, label: 'Blue', primary: '#397ef6' },
+    { id: 7, menu: 9, label: 'Blue and white', primary: '#397ef6', secondary: '#eaf1ff' },
+    { id: 8, menu: 10, label: 'Green', primary: '#32cc79' },
+    { id: 9, menu: 11, label: 'Green and white', primary: '#32cc79', secondary: '#eaf1ff' },
+    { id: 10, menu: 12, label: 'Lilac', primary: '#b179f4' },
+    { id: 11, menu: 'INDIVIDUALMODUS', label: 'Lilac and white', primary: '#b179f4', secondary: '#eaf1ff' },
 ];
 
-function presetFor(slot) { return PRESETS.find(([id]) => id === slot); }
+function presetFor(id) { return PRESETS.find((preset) => preset.id === id); }
 
 module.exports = { PRESETS, presetFor };

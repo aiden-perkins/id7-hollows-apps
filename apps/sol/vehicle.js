@@ -39,8 +39,8 @@ function directionOf(value) {
 }
 
 function ambientMenuOf(value) {
-    if (value === 13 || value === 'INDIVIDUALMODUS') return 'INDIVIDUALMODUS';
-    if (value === 14 || value === 'KOPPLUNG_AN_FES') return 'KOPPLUNG_AN_FES';
+    if (value === 13 || value === '13' || value === 'INDIVIDUALMODUS') return 'INDIVIDUALMODUS';
+    if (value === 14 || value === '14' || value === 'KOPPLUNG_AN_FES') return 'KOPPLUNG_AN_FES';
     return slotOf(value);
 }
 
@@ -59,7 +59,6 @@ class Vehicle extends EventEmitter {
         this.visible = false;
         this.lastUse = 0;
         this.factoryAmbient = null;
-        this.ambientSlot = null;
         this.ambientMenu = null;
         this.ambientRestore = ambientMenuOf(this.settings.get('solFactoryRestore'));
         this.ambientTarget = { menu: null, byMode: false };
@@ -140,10 +139,10 @@ class Vehicle extends EventEmitter {
             statusAmbientLightInteriorColour: (value) => {
                 const mode = value && value.statusModeAmbientePanoramicRoofInteriorLighting;
                 const slot = value && value.statusMenuAmbientePanoramicRoofInteriorLighting;
+                const menu = ambientMenuOf(slot);
                 if (mode === 0 || mode === 'AUS' || slot === 0 || slot === 'AMBIENTEBELEUCHTUNG_AUS') this.put('factoryAmbient', false);
-                else if (mode === 1 || mode === 'EIN' || (slot >= 1 && slot <= 14) || /^FARBAUSWAHL_/.test(slot)) this.put('factoryAmbient', true);
-                this.ambientMenu = ambientMenuOf(slot);
-                this.put('ambientSlot', slotOf(slot));
+                else if (mode === 1 || mode === 'EIN' || menu !== null) this.put('factoryAmbient', true);
+                this.put('ambientMenu', menu);
             },
         }, { pollMs: 2000 }).then((watch) => this.put('ambientConnection', watch));
         this.watch('de.bmw.infotainment.drivingexcitement.FES', {
@@ -185,9 +184,9 @@ class Vehicle extends EventEmitter {
         this.settings.set('solFactoryRestore', menu);
     }
 
-    updateAmbientPreset(slot, byMode, paused) {
+    updateAmbientPreset(presetMenu, byMode, paused) {
         this.ambientPaused = paused;
-        const menu = slot || this.ambientRestore;
+        const menu = presetMenu || this.ambientRestore;
         if (this.ambientTarget.menu !== menu || this.ambientTarget.byMode !== byMode) {
             this.ambientTarget = { menu, byMode };
             this.ambientSentAt = 0;
@@ -218,7 +217,7 @@ class Vehicle extends EventEmitter {
             this.ambientSentAt = this.ambientLastDispatch = Date.now();
             return connection.proxy.setValue(field, value, timeout);
         } };
-        // The original menu may be a reported BMW mode, as well as a numbered preset.
+        // Preserve BMW's enum name for menus outside the numbered FARBAUSWAHL slots.
         const payload = typeof menu === 'number' ? presetRequest(menu) :
             Object.assign(presetRequest(1), { controlMenuAmbientePanoramicRoofInteriorLighting: menu });
         this.ambientBusy = true;

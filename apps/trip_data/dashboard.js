@@ -169,7 +169,7 @@ function trip(cv, t, vm) {
         ['Elapsed', V.duration(a && a.durationMs)],
         ['Altitude', numeric(altitude) ? V.number(altitude, 'ft') : '--'],
         ['Top speed / mph', amount(a && a.topSpeed)],
-        ['Fuel used / US gal', a && a.fuelMs ? amount(a.fuelGallons) : 'Unavailable'],
+        ['Observed fuel / US gal', a && a.fuelMs ? amount(a.fuelGallons) : 'Unavailable'],
         ['Moving time', a && a.speedMs ? V.duration(a.movingMs) : '--:--:--'],
     ];
     cells.forEach((cell, i) => {
@@ -183,7 +183,7 @@ function trip(cv, t, vm) {
         summary: (s && s.policy.calculationVersion === 2 ? 'GPS' : 'Speed') + '-covered avg ' + averageSpeed +
             ' mph / Moving-covered ' + movingSpeed + ' mph' }, 'speed', 'time', false);
     chart(cv, t, vm, { x: 540, y: top + half + 12, w: 512, h: half, compact: true,
-        summary: 'Avg ' + economy }, 'mpg', 'time', false);
+        summary: (a && a.matchedMs && !V.tripMpgCovered(s) ? 'Partial avg ' : 'Trip avg ') + economy }, 'mpg', 'time', false);
     chart(cv, t, vm, { x: 1064, y: top + half + 12, w: 512, h: half, compact: true }, 'altitude', 'time', false);
 }
 function elevation(cv, t, vm) {
@@ -226,16 +226,18 @@ function fuel(cv, t, vm) {
     const s = vm.trip, a = s && s.stats;
     const top = vm.contentTop, h = vm.contentBottom - top;
     panel(cv, t, 24, top, 304, h, 'FUEL SUMMARY');
-    label(cv, 'Fuel used / US gal', 44, top + 77, 264, 21, t.dim);
+    label(cv, 'Observed fuel / US gal', 44, top + 77, 264, 21, t.dim);
     const fuelCovered = a && a.fuelMs;
     label(cv, fuelCovered ? amount(a.fuelGallons) : 'Unavailable', 44, top + 129, 264, 42, blue, { font: fuelCovered ? 'num' : 'label' });
-    label(cv, 'Matched average / US MPG', 44, top + h * 0.50, 264, 20, t.dim);
+    const partial = a && a.matchedMs && !V.tripMpgCovered(s);
+    label(cv, partial ? 'Partial average / US MPG' : 'Matched average / US MPG', 44, top + h * 0.50, 264, 20, t.dim);
     const hasMpg = a && a.matchedMs && a.matchedGallons > 0;
     const economy = hasMpg ? amount(a.matchedMiles / a.matchedGallons) :
         a && a.matchedMs && a.matchedMiles > 0 ? 'Coasting' : 'Unavailable';
     label(cv, economy, 44, top + h * 0.50 + 51, 264, 42, green, { font: hasMpg ? 'num' : 'label' });
-    coverageBar(cv, t, 44, top + h - 58, 264, 'Matched coverage', a ? a.matchedMs : 0, a ? a.durationMs : 0);
-    label(cv, 'Rolling graph / 60-second MPG', 44, top + h - 16, 264, 16, t.dim);
+    coverageBar(cv, t, 44, top + h - 58, 264, 'Matched time', a ? a.matchedMs : 0, V.coverageDuration(s));
+    if (a && a.matchedMs) label(cv, 'MPG uses ' + amount(a.matchedMiles) + ' mi / ' + amount(a.matchedGallons) + ' gal',
+        44, top + h - 16, 264, 16, t.dim);
     chart(cv, t, vm, { x: 344, y: top, w: 532, h }, 'mpg', 'time', false);
     panel(cv, t, 892, top, 684, h);
     const bands = vm.bands;
@@ -304,16 +306,29 @@ function gears(cv, t, vm) {
 }
 function history(cv, t, vm) {
     const top = vm.contentTop, h = vm.contentBottom - top;
+    const visibleRows = 4, gap = 10;
+    const step = (h + gap) / visibleRows, rowHeight = step - gap;
+    const scroll = vm.scroll;
+    scroll.max = Math.max(0, (vm.rows.length - visibleRows) * step);
+    scroll.y = G.clamp(scroll.y, 0, scroll.max);
     if (!vm.rows.length) {
         empty(cv, t, 24, top, 1552, h, 'No saved trips', 'Ended trips appear here.');
         return;
     }
-    const rowHeight = (h - 30) / 4;
-    vm.rows.forEach(({ trip: s, action, checked, status }, i) => {
-        const x = 24, y = top + i * (rowHeight + 10), w = 1552;
+    const first = Math.floor(scroll.y / step);
+    // Software playback uses whole rows. Its Browse sheet navigates the full list.
+    const offset = cv.own ? scroll.y : first * step;
+    const x = 24, w = RIGHT - x;
+    cv.clip(x, top, w, h);
+    for (let i = first; i < vm.rows.length; i++) {
+        const y = top + (i * step - offset);
+        if (y >= vm.contentBottom) break;
+        const hitTop = Math.max(top, y), hitBottom = Math.min(vm.contentBottom, y + rowHeight);
+        if (hitBottom <= hitTop) continue;
+        const { trip: s, action, checked, status } = vm.rows[i];
         panel(cv, t, x, y, w, rowHeight);
         if (checked) cv.strokeRoundRect(x, y, w, rowHeight, 8, 2, blue);
-        target(cv, vm, action, x, y, w, rowHeight);
+        target(cv, vm, action, x, hitTop, w, hitBottom - hitTop);
         const titleY = y + rowHeight * 0.43, detailY = y + rowHeight * 0.75;
         const date = action.label === V.date(s.startedAt) ? '' : V.date(s.startedAt);
         const detail = [date, status, s.favorite ? 'Favorite' : ''].filter(Boolean).join('  /  ');
@@ -325,7 +340,7 @@ function history(cv, t, vm) {
             RIGHT - 74, titleY, 655, 26, t.text, { align: 'right', font: 'num' });
         label(cv, V.distanceSource(s) + '  /  ' + V.coverage(distanceMs, s.stats.durationMs),
             RIGHT - 74, detailY, 655, 17, t.dim, { align: 'right' });
-        if (!cv.own) return;
+        if (!cv.own) continue;
         const cx = RIGHT - 33, cy = y + rowHeight / 2;
         if (!vm.selection) {
             cv.line(cx - 5, cy - 8, cx + 3, cy, 2.5, t.dim);
@@ -337,7 +352,14 @@ function history(cv, t, vm) {
                 cv.line(cx - 1, cy + 4, cx + 6, cy - 5, 2.5, blue);
             }
         }
-    });
+    }
+    cv.noclip();
+    if (cv.own && scroll.max > 0 && !vm.modal) {
+        const barHeight = Math.max(40, h * h / (h + scroll.max));
+        const bar = { x: RIGHT - 10, y: top + (h - barHeight) * scroll.y / scroll.max, w: 6, h: barHeight };
+        cv.roundRect(bar.x, bar.y, bar.w, bar.h, 3, G.withAlpha(t.text, 0.3));
+        cv.scroll = { y: top, bar };
+    }
 }
 function records(cv, t, vm) {
     const top = vm.contentTop, width = 768, height = (vm.contentBottom - top - 14) / 2;

@@ -12,7 +12,7 @@ const Demo = require('./demo');
 const PAGES = ['trip', 'elevation', 'fuel', 'gears', 'history', 'records'];
 const TABS = ['Trip', 'Elevation', 'Fuel', 'Gears', 'History', 'Records'];
 const DATA_PAGES = PAGES.slice(0, 4);
-const HISTORY_ROWS = 4, RECORDS_ROWS = 4, BAND_ROWS = 8;
+const RECORDS_ROWS = 4, BAND_ROWS = 8;
 const MENU_INPUT = {
     BTN_MENU_PREV: (sheet) => sheet.move(-1),
     BTN_MENU_NEXT: (sheet) => sheet.move(1),
@@ -76,11 +76,13 @@ mgu.run({
         const initial = ctx.settings.get('section');
         const state = {
             page: PAGES.includes(initial) ? initial : 'trip', saved: null, backPage: null, detail: null,
-            history: [], records: [], historyPage: 0, recordsPage: 0, selection: null,
+            history: [], records: [], recordsPage: 0, selection: null,
             fuelPage: 0, coverage: { fuel: false, gears: false }, modal: null, draft: null,
             notice: '', noticeUntil: 0, revision: 0,
         };
         let loop, demo = null, dirty = true, historyDirty = true;
+        const historyScroll = { y: 0, max: 0 };
+        let historyControls = null, historyScrolled = false;
         let lastDraw = -Infinity, lastRecord = -Infinity, fallbackRecord = null, liveError = '';
         let menu = null, browseDetails = false, recordLabel = '';
         let barInMenu = null;
@@ -96,6 +98,7 @@ mgu.run({
         }
         function invalidate() {
             state.revision++;
+            historyControls = null;
             dirty = true;
         }
         function route(page, saved = state.saved) {
@@ -119,7 +122,6 @@ mgu.run({
             historyDirty = false;
             state.history = demo ? [demo.saved] : recorder.history();
             state.records = V.records(state.history.filter((trip) => !recorder.pending.has(trip.id)));
-            state.historyPage = Math.min(state.historyPage, pageCount(state.history, HISTORY_ROWS) - 1);
             state.recordsPage = Math.min(state.recordsPage, pageCount(state.records, RECORDS_ROWS) - 1);
             if (state.selection) {
                 state.selection = new Set(state.history.filter((trip) => bulkDeletable(trip) && state.selection.has(trip.id)).map((trip) => trip.id));
@@ -290,9 +292,10 @@ mgu.run({
             ];
         }
         function historyView() {
-            const count = state.history.length, page = state.historyPage, total = pageCount(state.history, HISTORY_ROWS);
+            if (historyControls) return historyControls;
+            const count = state.history.length;
             const selection = state.selection;
-            const tools = pageTools(page, total, (value) => { state.historyPage = value; });
+            const tools = [];
             const eligible = demo ? [] : state.history.filter(bulkDeletable);
             if (selection) {
                 const selected = eligible.filter((trip) => selection.has(trip.id));
@@ -304,7 +307,7 @@ mgu.run({
                 tools.push(action('delete-unfavorited', 'Delete unfavorited',
                     () => confirmDelete(eligible, true, 'Delete unfavorited trips?'), { width: 230 }));
             }
-            const rows = state.history.slice(page * HISTORY_ROWS, (page + 1) * HISTORY_ROWS).map((trip) => ({
+            const rows = state.history.map((trip) => ({
                 trip, checked: !!selection && selection.has(trip.id), status: V.tripStatus(trip, recorder.pending.has(trip.id)),
                 action: action('trip:' + trip.id, V.tripTitle(trip), () => {
                     if (!selection) openSaved(trip, 'history');
@@ -315,11 +318,11 @@ mgu.run({
                     }
                 }, { disabled: !!selection && !bulkDeletable(trip) }),
             }));
-            return {
+            historyControls = {
                 title: selection ? selection.size + ' selected' : count + (count === 1 ? ' trip' : ' trips'),
-                subtitle: total > 1 ? 'Page ' + (page + 1) + ' of ' + total : '',
-                tools, rows, selection: !!selection,
+                tools, rows, selection: !!selection, scroll: historyScroll,
             };
+            return historyControls;
         }
         function recordsView() {
             const page = state.recordsPage, total = pageCount(state.records, RECORDS_ROWS);
@@ -484,7 +487,7 @@ mgu.run({
             try { demo = on ? new Demo(recorder.settings) : null; }
             catch (error) { report(error); return false; }
             recorder.setVehicleEnabled(!demo && !ctx.preview);
-            state.historyPage = 0;
+            historyScroll.y = 0;
             state.recordsPage = 0;
             state.selection = null;
             state.modal = null;
@@ -531,6 +534,14 @@ mgu.run({
             if (menu) closeMenu();
             openPage(PAGES[index]);
         });
+        if (ctx.onScroll) ctx.onScroll((dy) => {
+            if (state.page !== 'history' || menu || state.modal) return false;
+            const y = Math.max(0, Math.min(historyScroll.max, historyScroll.y + dy));
+            if (y === historyScroll.y) return false;
+            historyScroll.y = y;
+            historyScrolled = true;
+            return true;
+        });
         ui.onVisible((name, visible) => {
             if (name === 'MAIN' && !visible) closeMenu();
             dirty = true;
@@ -571,7 +582,8 @@ mgu.run({
                 ctx.display.closeSheet();
                 current.onClose = onClose;
             }
-            if (elapsed < (ctx.display.own() ? 100 : 200) || (!dirty && !demo && elapsed < 900)) return;
+            if (!historyScrolled && (elapsed < (ctx.display.own() ? 100 : 200) || (!dirty && !demo && elapsed < 900))) return;
+            historyScrolled = false;
             if (menu) {
                 const current = menu, frame = ctx.canvas(1600, 520);
                 if (!frame.own) current.controller = true;
