@@ -24,7 +24,8 @@ UPSTREAM_URL = 'https://codeload.github.com/cauliflowermossgrape/idrive7-apps/ta
 
 
 def fetch_upstream(work, app, viewer=False):
-    commit, checksum = (AUTOSTART_COMMIT, AUTOSTART_SHA256) if app in ('sol', 'trip_data') else (UPSTREAM_COMMIT, UPSTREAM_SHA256)
+    newer_runtime = app in ('sol', 'trip_data', 'coding_inspector')
+    commit, checksum = (AUTOSTART_COMMIT, AUTOSTART_SHA256) if newer_runtime else (UPSTREAM_COMMIT, UPSTREAM_SHA256)
     archive = work / 'upstream.tar.gz'
     digest = hashlib.sha256()
     request = Request(UPSTREAM_URL + commit, headers={'User-Agent': 'id7-hollows-apps-store-build'})
@@ -98,7 +99,8 @@ def main():
         parser.error('App ID must match its directory name')
 
     with tempfile.TemporaryDirectory(prefix='mgu-store-upstream-') as temporary:
-        tooling = fetch_upstream(Path(temporary), args.app, viewer=spec.get('loggingId') == 'OA9E')
+        tooling_app = 'coding_inspector' if spec.get('loggingId') == 'OACI' else args.app
+        tooling = fetch_upstream(Path(temporary), tooling_app, viewer=spec.get('loggingId') == 'OA9E')
         upstream.build(argparse.Namespace(root=root, upstream=tooling, node=node, app=args.app))
         package = root / 'dist' / (args.app + '@' + spec['version'] + '.tgz')
         shutil.copyfile(package, output / package.name)

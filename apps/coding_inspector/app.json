@@ -1,0 +1,35 @@
+{
+  "id": "coding_inspector",
+  "title": "Coding Inspector",
+  "description": "Read and save the vehicle’s MGU settings and ECU inventory, compare local NCDs, and plan mapped setting changes",
+  "version": "0.3.0",
+  "vendor": "custom",
+  "loggingId": "OACI",
+  "config": { "settingsPreferencesOnly": true },
+  "iconGlyph": "CI",
+  "maxDiskUsage": 134217728,
+  "signals": {
+    "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
+      "_optional": "On-demand control unit identification",
+      "_instances": "SystemFunctionsInternalTasuInst1",
+      "_methods": ["sendTasuRequest"],
+      "_broadcasts": ["sendTasuResponse"]
+    }
+  },
+  "screens": [
+    {
+      "name": "MAIN", "kind": "canvas", "title": "Coding Inspector", "graphic": "MAIN_GFX",
+      "settings": true,
+      "buttons": [
+        ["BTN_UP", "Up"], ["BTN_DOWN", "Down"], ["BTN_SELECT", "Select"],
+        ["BTN_BACK", "Back"], ["BTN_SETTINGS", "Settings"]
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "key": "rowsPerPage", "label": "Rows per browser page", "type": "choice", "default": 48,
+      "options": [[24, "24 rows"], [48, "48 rows"], [96, "96 rows"]]
+    }
+  ]
+}

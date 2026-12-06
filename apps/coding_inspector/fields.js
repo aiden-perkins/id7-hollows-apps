@@ -1,0 +1,83 @@
+'use strict';
+const N = require('./ncd');
+
+function integer(value, max, what) {
+    if (typeof value === 'string' && /^(?:0x[0-9a-f]+|[0-9]+)$/i.test(value)) value = Number(value);
+    if (!Number.isSafeInteger(value) || value < 0 || value > max) throw new Error('Invalid ' + what);
+    return value;
+}
+
+function label(value, what) {
+    if (typeof value !== 'string' || !value.trim() || value.length > 96 || /[\x00-\x1f\x7f]/.test(value))
+        throw new Error('Invalid ' + what);
+    return value.trim();
+}
+
+// A map describes only explicitly supplied fields of one exact CAFD revision.
+// Addresses refer to S-record addresses. Unknown container offsets have no field semantics.
+function parseMap(data) {
+    const doc = JSON.parse(data.toString('utf8').replace(/^\uFEFF/, ''));
+    if (!doc || doc.schema !== 1 || typeof doc.cafd !== 'string' ||
+        !/^CAFD_[0-9a-f]{8}_\d{3}_\d{3}_\d{3}$/i.test(doc.cafd))
+        throw new Error('Map needs schema 1 and an exact CAFD identifier and revision.');
+    if (!Array.isArray(doc.fields) || !doc.fields.length || doc.fields.length > 1024)
+        throw new Error('A map must define 1 to 1,024 fields.');
+    const names = new Set();
+    const fields = doc.fields.map((item, index) => {
+        if (!item || typeof item !== 'object') throw new Error('Invalid field ' + (index + 1));
+        const name = label(item.name, 'field name'), group = item.group === undefined ? '' : label(item.group, 'group');
+        const key = group + '\n' + name;
+        if (names.has(key)) throw new Error('Duplicate field ' + name);
+        names.add(key);
+        const width = integer(item.width === undefined ? 1 : item.width, 4, name + ' width');
+        if (!width) throw new Error('Zero width for ' + name);
+        const at = integer(item.address, 0x100000000 - width, name + ' address');
+        const max = Math.pow(256, width) - 1;
+        const mask = integer(item.mask === undefined ? max : item.mask, max, name + ' mask');
+        if (!mask) throw new Error('Empty mask for ' + name);
+        let divisor = 1;
+        while ((mask / divisor) % 2 === 0) divisor *= 2;
+        const maxValue = mask / divisor;
+        if (!Number.isInteger(Math.log2(maxValue + 1))) throw new Error('A field mask must be contiguous: ' + name);
+        const order = item.order === undefined ? 'big' : item.order;
+        if (order !== 'big' && order !== 'little') throw new Error('Invalid byte order for ' + name);
+        const values = Object.create(null);
+        if (item.values !== undefined) {
+            if (!item.values || Array.isArray(item.values) || typeof item.values !== 'object') throw new Error('Invalid value labels for ' + name);
+            Object.keys(item.values).forEach((k) => {
+                const n = integer(k, maxValue, name + ' value');
+                if (values[n] !== undefined) throw new Error('Duplicate value for ' + name);
+                values[n] = label(item.values[k], 'value label');
+            });
+        }
+        return { name, group, at, width, order, mask, divisor, values };
+    });
+    return { cafd: doc.cafd.toUpperCase(), fields };
+}
+
+function describe(field, number) {
+    const raw = '0x' + N.hex(number);
+    return field.values[number] === undefined ? raw : field.values[number] + ' (' + raw + ')';
+}
+
+function value(image, field) {
+    const bytes = N.read(image, field.at, field.width);
+    if (bytes.every((v) => v === null)) return { number: null, text: 'Absent' };
+    if (bytes.some((v) => v === null)) return { number: null, text: 'Incomplete' };
+    if (field.order === 'little') bytes.reverse();
+    const word = bytes.reduce((n, b) => n * 256 + b, 0);
+    const number = ((word & field.mask) >>> 0) / field.divisor;
+    return { number, text: describe(field, number) };
+}
+
+function changes(map, a, b) {
+    if (!map || a.format !== 'srecord' || b.format !== 'srecord' || a.cafd !== b.cafd || a.cafd !== map.cafd) return [];
+    const result = [];
+    for (const field of map.fields) {
+        const before = value(a, field), after = value(b, field);
+        if (before.number !== after.number || before.text !== after.text) result.push({ field, before, after });
+    }
+    return result;
+}
+
+module.exports = { parseMap, describe, value, changes };

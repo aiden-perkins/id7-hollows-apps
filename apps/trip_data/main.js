@@ -6,13 +6,19 @@ const { Sources, mono } = require('./sources');
 const { Recorder } = require('./recorder');
 const V = require('./view');
 const Dashboard = require('./dashboard');
+const Menus = require('./menus');
 const Demo = require('./demo');
 
 const PAGES = ['trip', 'elevation', 'fuel', 'gears', 'history', 'records'];
 const TABS = ['Trip', 'Elevation', 'Fuel', 'Gears', 'History', 'Records'];
 const DATA_PAGES = PAGES.slice(0, 4);
-const HISTORY_ROWS = 4, RECORDS_ROWS = 4, BAND_ROWS = 8, NATIVE_ROWS = 10;
-const PREF_ROWS = ['PREF_AUTO', 'PREF_SMOOTH', 'PREF_SECTION', 'PREF_DEMO', 'PREF_RETRY', 'PREF_STORAGE', 'PREF_NOTICE'];
+const HISTORY_ROWS = 4, RECORDS_ROWS = 4, BAND_ROWS = 8;
+const MENU_INPUT = {
+    BTN_MENU_PREV: (sheet) => sheet.move(-1),
+    BTN_MENU_NEXT: (sheet) => sheet.move(1),
+    BTN_MENU_SELECT: (sheet) => sheet.press(),
+    BTN_MENU_BACK: (sheet) => sheet.back(),
+};
 const action = (id, label, run, options) => Object.assign({ id, label, run }, options);
 const pageCount = (items, size) => Math.max(1, Math.ceil(items.length / size));
 
@@ -76,8 +82,8 @@ mgu.run({
         };
         let loop, demo = null, dirty = true, historyDirty = true;
         let lastDraw = -Infinity, lastRecord = -Infinity, fallbackRecord = null, liveError = '';
-        let nativeOpen = false, nativePage = false, nativeItems = [], nativeRender = 0;
-        let storageUsage = 'Unavailable';
+        let menu = null, browseDetails = false, recordLabel = '';
+        let barInMenu = null;
 
         function tell(message) {
             state.notice = message;
@@ -107,11 +113,6 @@ mgu.run({
         function markHistoryDirty() {
             historyDirty = true;
             dirty = true;
-            if (nativeOpen && nativePage) {
-                setImmediate(() => {
-                    if (nativeOpen && !model.closed && !state.modal) renderNativeMenu().catch(report);
-                });
-            }
         }
         function refreshHistory() {
             if (!historyDirty) return;
@@ -165,6 +166,7 @@ mgu.run({
             if (!event) return;
             if (event.type === 'closed') {
                 if (loop) loop.stop();
+                if (menu) closeMenu();
             } else if (event.type === 'start') {
                 if (DATA_PAGES.includes(state.page) && !state.backPage && !state.modal) route(state.page, null);
                 state.noticeUntil = 0;
@@ -373,34 +375,31 @@ mgu.run({
             return { title, subtitle, tools, bands };
         }
 
-        const labels = {};
-        function nativeText(name, value) {
-            if (labels[name] === value) return Promise.resolve();
-            labels[name] = value;
-            return Promise.resolve().then(() => ui.text(name, value)).catch((error) => {
-                if (labels[name] === value) delete labels[name];
-                log.warn(error);
-            });
-        }
-        function nativeView() {
+        function browseView() {
             const notice = state.noticeUntil > mono() ? state.notice : '';
-            if (state.modal) return { title: state.modal.title + '\n' + (notice || state.modal.message), items: state.modal.actions };
-            if (!nativePage || !state.saved && !['history', 'records'].includes(state.page)) {
+            if (state.modal) return {
+                group: state.modal, title: state.modal.title,
+                detail: notice || state.modal.message + '  ' + state.modal.detail, items: state.modal.actions,
+            };
+            if (!browseDetails || !state.saved && !['history', 'records'].includes(state.page)) {
                 const items = PAGES.map((page, i) => action('view:' + page, TABS[i], () => {
                     openPage(page);
-                    if (page === 'history' || page === 'records') nativePage = true;
-                    else return ui.close('SETTINGS');
+                    if (page === 'history' || page === 'records') browseDetails = true;
+                    else return closeMenu();
                 }));
-                items.push(action('settings', 'Settings', () => showNative(false)));
-                if (state.saved && state.page === 'trip') items.unshift(action('manage-trip', 'Saved trip options', () => { nativePage = true; }));
+                items.push(action('settings', 'Settings', openPreferences));
+                if (state.saved && state.page === 'trip') items.unshift(action('manage-trip', 'Saved trip options', () => { browseDetails = true; invalidate(); }));
                 if (state.page === 'fuel' || state.page === 'gears') items.unshift(...pageView().tools.filter((item) => item.id !== 'back-to-list'));
-                return { title: notice || 'Choose a page', items };
+                return { group: 'pages', title: 'Browse Trip Data', detail: notice, items };
             }
             if (state.page === 'history' || state.page === 'records') refreshHistory();
-            const view = pageView(), items = [action('browse', 'All pages', () => { nativePage = false; })];
+            const view = pageView(), items = [action('browse', 'All pages', () => { browseDetails = false; invalidate(); })];
             if (state.saved) {
-                items.push(action('show-trip', 'View trip', () => ui.close('SETTINGS')));
-                items.push(...view.tools.filter((item) => item.id !== 'edit'));
+                items.push(action('show-trip', 'View trip', closeMenu));
+                for (const item of view.tools) {
+                    if (item.id !== 'edit') items.push(item);
+                    else if (ctx.display.own()) items.push(action(item.id, item.label, () => { closeMenu(); edit(); }));
+                }
             } else {
                 items.push(...view.tools);
                 view.rows.forEach((row) => {
@@ -410,53 +409,70 @@ mgu.run({
                     items.push(Object.assign({}, row.action, { label }));
                 });
             }
-            return { title: [view.title, notice || view.subtitle].filter(Boolean).join(' / '), items };
+            return { group: state.saved || state.page, title: view.title, detail: notice || view.subtitle, items };
         }
-        async function renderNativeMenu() {
-            const render = ++nativeRender, { title, items } = nativeView(), revision = state.revision;
-            nativeItems = [];
-            const updates = [nativeText('BROWSE_INFO', title)];
-            for (let i = 0; i < NATIVE_ROWS; i++) {
-                const name = 'BROWSE_' + i, item = items[i];
-                updates.push(ui.visible(name, !!item));
-                if (item) updates.push(nativeText(name, item.label), ui.enabled(name, !item.disabled));
+        function updateBar() {
+            if (barInMenu === !!menu) return;
+            barInMenu = !!menu;
+            // Fixed button positions also match the kit's slim bar on older renderers.
+            Object.keys(MENU_INPUT).forEach((id) => ui.enabled(id, barInMenu));
+            ui.enabled('BTN_RECORD', !barInMenu);
+        }
+        function closeMenu() {
+            const previous = menu;
+            menu = null;
+            if (previous && ctx.display.sheet === previous) ctx.display.closeSheet();
+            closeModal();
+            dirty = true;
+            updateBar();
+            if (loop) loop.kick();
+        }
+        function openMenu(sheet) {
+            menu = sheet;
+            sheet.onClose = () => { if (menu === sheet) closeMenu(); };
+            // A sheet needs a submitted canvas frame. On cold entry the draw
+            // loop supplies that first frame before handing it to the display.
+            if (Number.isFinite(lastDraw)) ctx.sheet(sheet);
+            dirty = true;
+            updateBar();
+            if (loop) loop.kick();
+        }
+        function openBrowse() {
+            browseDetails = false;
+            const sheet = Menus.browse(browseView, () => state.revision, (item, revision) => {
+                if (menu === sheet) return activate(item, revision);
+            }, () => {
+                if (state.modal) closeModal();
+                else if (browseDetails) { browseDetails = false; invalidate(); }
+                else return 'close';
+            });
+            openMenu(sheet);
+        }
+        function openPreferences() {
+            let usage = 'Unavailable';
+            try {
+                usage = (storage.usage() / 1048576).toFixed(3) + ' MiB' + (storage.usageIncomplete ? ' (partial)' : '');
+            } catch (error) { log.warn(error); }
+            function status() {
+                const notice = state.noticeUntil > mono() ? state.notice : '';
+                const vehicle = sources.lifecycle(mono());
+                const provider = vehicle.driveState === null && !demo ? 'Waiting for drive-readiness data. Engine status is the auto-start fallback.' :
+                    'Trips end when drive readiness ends.';
+                return recorder.settingsError || recorder.notice() || notice || recorder.historyError || storage.historyErrors[0] || storage.errors[0] || provider;
             }
-            await Promise.all(updates);
-            if (render === nativeRender) nativeItems = items.map((item) => ({ item, revision }));
-        }
-        async function showNative(browse) {
-            nativeOpen = browse;
-            nativePage = false;
-            const updates = PREF_ROWS.map((name) => ui.visible(name, !browse));
-            updates.push(ui.visible('BROWSE_INFO', browse), nativeText('SETTINGS_TITLE', browse ? 'Browse Trip Data' : 'Trip Data settings'));
-            if (browse) {
-                updates.push(renderNativeMenu());
-            } else {
-                nativeItems = [];
-                ++nativeRender;
-                for (let i = 0; i < NATIVE_ROWS; i++) updates.push(ui.visible('BROWSE_' + i, false));
-                try {
-                    storageUsage = (storage.usage() / 1048576).toFixed(3) + ' MiB' + (storage.usageIncomplete ? ' (partial)' : '');
-                } catch (error) {
-                    log.warn(error);
-                    storageUsage = 'Unavailable';
-                }
-                refreshSettings();
-            }
-            await Promise.all(updates);
-        }
-        function refreshSettings() {
-            const notice = state.noticeUntil > mono() ? state.notice : '';
-            const vehicle = sources.lifecycle(mono());
-            const provider = vehicle.driveState === null && !demo ? 'Waiting for drive-readiness data. Engine status is the auto-start fallback.' :
-                'Trips end when drive readiness ends.';
-            const status = recorder.settingsError || recorder.notice() || notice || recorder.historyError || storage.historyErrors[0] || storage.errors[0] || provider;
-            nativeText('PREF_AUTO', 'Auto-start trips  /  ' + recorder.automaticStatus());
-            nativeText('PREF_SMOOTH', 'Smooth graphs  /  ' + (recorder.settings.smoothing ? 'On' : 'Off'));
-            nativeText('PREF_DEMO', 'Demo data  /  ' + (demo ? 'On' : 'Off'));
-            nativeText('PREF_SECTION', 'Startup page  /  ' + (TABS[PAGES.indexOf(ctx.settings.get('section'))] || 'Trip'));
-            nativeText('PREF_STORAGE', 'Trip storage  /  ' + storageUsage);
-            nativeText('PREF_NOTICE', status);
+            const get = (key) => {
+                if (key === 'section') return ctx.settings.get(key) || 'trip';
+                if (key === 'demo') return !!demo;
+                return recorder.settings[key];
+            };
+            const set = (key, value) => { if (key === 'demo') chooseDemo(value); else configure(key, value); };
+            openMenu(Menus.preferences(TABS, PAGES, get, set, () => [
+                { label: 'Browse Trip Data', open: openBrowse },
+                { label: 'Reconnect vehicle data', open: () => { recorder.retrySources(); tell('Reconnecting to vehicle data'); } },
+                Menus.infoRow('Auto-start status', () => recorder.automaticStatus()),
+                Menus.infoRow('Trip storage', () => usage),
+                Menus.infoRow('Recording status', status),
+            ]));
         }
         function configure(key, value) {
             recorder.configure(key, value);
@@ -486,56 +502,43 @@ mgu.run({
         });
         if (ctx.display.hideButton) ctx.display.hideButton('BTN_RECORD');
         bind('BTN_RECORD', () => {
-            if (ctx.display.own() || state.modal || state.page === 'edit') return;
+            if (ctx.display.own() || menu || state.modal || state.page === 'edit') return;
             return activate(fallbackRecord || (!recorder.active ? recordAction() : null));
         });
-        bind('BTN_SETTINGS', async () => {
+        bind('BTN_SETTINGS', () => {
             if (state.modal || state.page === 'edit') return;
-            // The kit suppresses its canvas and controller capture while the native SETTINGS state is open.
-            await showNative(!ctx.display.own());
-            await ui.open('SETTINGS');
+            if (ctx.display.own()) openPreferences(); else openBrowse();
         });
-        for (let i = 0; i < NATIVE_ROWS; i++) {
-            bind('BROWSE_' + i, async () => {
-                const selected = nativeItems[i];
-                if (!selected || !nativeOpen) return;
-                await activate(selected.item, selected.revision);
-                if (nativeOpen) await renderNativeMenu();
+        Object.keys(MENU_INPUT).forEach((id) => {
+            ctx.hideButton(id);
+            bind(id, async () => {
+                if (!menu || ctx.display.own()) return;
+                const current = menu;
+                if (await MENU_INPUT[id](current) === 'close' && menu === current) closeMenu();
+                dirty = true;
+                if (loop) loop.kick();
             });
-        }
-        bind('PREF_AUTO', () => { configure('automatic', !recorder.settings.automatic); refreshSettings(); });
-        bind('PREF_SMOOTH', () => { configure('smoothing', !recorder.settings.smoothing); refreshSettings(); });
-        bind('PREF_RETRY', () => { recorder.retrySources(); tell('Reconnecting to vehicle data'); refreshSettings(); });
-        bind('PREF_SECTION', () => {
-            const index = PAGES.indexOf(ctx.settings.get('section'));
-            configure('section', PAGES[(index + 1) % PAGES.length]);
-            refreshSettings();
         });
-        bind('PREF_DEMO', () => { chooseDemo(!demo); refreshSettings(); });
+        updateBar();
         ctx.settings.onChange((key) => {
             if (key === 'demo') {
                 if (!setDemo(ctx.settings.get('demo') === 'on')) ctx.settings.values.demo = demo ? 'on' : 'off';
                 recorder.settings.demo = ctx.settings.get('demo');
-                if (ui.isVisible('SETTINGS') && !nativeOpen) refreshSettings();
             } else if (key === 'section') recorder.settings.section = ctx.settings.get('section');
         });
         if (ctx.onTab) ctx.onTab((index) => {
-            if (!state.modal && state.page !== 'edit' && PAGES[index]) openPage(PAGES[index]);
+            if (state.modal || state.page === 'edit' || !PAGES[index]) return;
+            if (menu) closeMenu();
+            openPage(PAGES[index]);
         });
         ui.onVisible((name, visible) => {
-            if (name === 'MAIN' && !visible && !nativeOpen) closeModal();
-            if (name === 'SETTINGS' && !visible) {
-                nativeOpen = false;
-                nativeItems = [];
-                ++nativeRender;
-                closeModal();
-            }
+            if (name === 'MAIN' && !visible) closeMenu();
             dirty = true;
         });
         if (ctx.onLayout) ctx.onLayout(() => {
-            if (!ctx.display.own() && !nativeOpen) {
+            if (!ctx.display.own()) {
                 if (state.page === 'edit') finishEdit();
-                closeModal();
+                if (!menu) closeModal();
             }
             dirty = true;
         });
@@ -561,7 +564,25 @@ mgu.run({
         loop = ctx.loop('MAIN', 8, async () => {
             if (model.closed) return;
             const now = mono(), elapsed = now - lastDraw;
+            if (menu && ctx.display.sheet === menu && ctx.display.canSheet()) return;
+            if (menu && !ctx.display.own() && ctx.display.sheet === menu) {
+                const current = menu, onClose = current.onClose;
+                current.onClose = null;
+                ctx.display.closeSheet();
+                current.onClose = onClose;
+            }
             if (elapsed < (ctx.display.own() ? 100 : 200) || (!dirty && !demo && elapsed < 900)) return;
+            if (menu) {
+                const current = menu, frame = ctx.canvas(1600, 520);
+                if (!frame.own) current.controller = true;
+                current.draw(frame, ctx.theme());
+                if (frame.chrome) frame.chrome.tabs = { tabs: TABS, sel: PAGES.indexOf(state.page) };
+                dirty = false;
+                lastDraw = now;
+                await ui.image('MAIN_GFX', frame);
+                if (menu === current && !ctx.display.sheet) ctx.sheet(current);
+                return;
+            }
             if (demo) demo.advance(Math.min(Date.now(), demo.at + 1000));
             if (state.page === 'history' || state.page === 'records') refreshHistory();
 
@@ -583,7 +604,10 @@ mgu.run({
             }));
             if (!frame.own) {
                 fallbackRecord = record;
-                nativeText('BTN_RECORD', record.label);
+                if (recordLabel !== record.label) {
+                    recordLabel = record.label;
+                    ui.text('BTN_RECORD', recordLabel);
+                }
             } else fallbackRecord = null;
             await ui.image('MAIN_GFX', frame);
         });

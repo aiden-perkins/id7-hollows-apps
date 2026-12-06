@@ -2,7 +2,7 @@
   "id": "trip_data",
   "title": "Trip Data",
   "description": "Vehicle trip recording with a driving dashboard and trip history",
-  "version": "1.9.2",
+  "version": "1.10.0",
   "vendor": "custom",
   "loggingId": "OA9F",
   "iconGlyph": "TRIP",
@@ -55,33 +55,11 @@
       "graphic": "MAIN_GFX",
       "buttons": [
         ["BTN_RECORD", "Start trip"],
-        ["BTN_SETTINGS", "Browse"]
-      ]
-    },
-    {
-      "name": "SETTINGS",
-      "kind": "list",
-      "title": "Trip Data settings",
-      "parent": "MAIN",
-      "items": [
-        ["text3", "BROWSE_INFO", "Choose a page"],
-        ["button", "BROWSE_0", ""],
-        ["button", "BROWSE_1", ""],
-        ["button", "BROWSE_2", ""],
-        ["button", "BROWSE_3", ""],
-        ["button", "BROWSE_4", ""],
-        ["button", "BROWSE_5", ""],
-        ["button", "BROWSE_6", ""],
-        ["button", "BROWSE_7", ""],
-        ["button", "BROWSE_8", ""],
-        ["button", "BROWSE_9", ""],
-        ["button", "PREF_AUTO", "Auto-start trips"],
-        ["button", "PREF_SMOOTH", "Smooth graphs"],
-        ["button", "PREF_SECTION", "Startup page"],
-        ["button", "PREF_DEMO", "Demo data"],
-        ["button", "PREF_RETRY", "Reconnect vehicle data"],
-        ["text", "PREF_STORAGE", "Trip storage"],
-        ["text3", "PREF_NOTICE", "Trips end when drive readiness ends."]
+        ["BTN_SETTINGS", "Browse"],
+        ["BTN_MENU_PREV", "Previous"],
+        ["BTN_MENU_NEXT", "Next"],
+        ["BTN_MENU_SELECT", "Select"],
+        ["BTN_MENU_BACK", "Back"]
       ]
     }
   ]
