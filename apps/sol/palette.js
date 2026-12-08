@@ -1,20 +1,28 @@
 'use strict';
 
 const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
-const Ncd = require('./ncd');
-const { directory, readFile } = require('./local-files');
+const EventEmitter = require('events');
+const { hex, NRC, replyTo } = require('./kit/diag');
+const { BDC } = require('./lin');
 const { PRESETS } = require('./presets');
 
-const INDEX = 0x360a00, LIBRARY = 0x360a20, PROFILES = 0x360d00;
-const RECORD_WIDTH = 5, DASH_STRIP = 0x01;
+const PROFILES = 0x360d, COLOR_LIBRARY = 0x360a;
+const RECORD_COUNT_OFFSET = 0x20, RECORD_WIDTH = 5, DASH_STRIP = 0x01;
 const CACHE_KEY = 'solBdcPalette';
+const FIRST_RETRY_MS = 2000, MAX_RETRY_MS = 60000;
 
-function block(image, address, length) {
-    const values = Ncd.read(image, address, length);
-    if (values.includes(null)) throw new Error('Missing BDC coding at ' + Ncd.address(address));
-    return Buffer.from(values);
+// Both 51DD groups are read individually on Sol's existing diagnostic connection.
+async function readGroup(diag, did) {
+    const id = [did >> 8, did & 0xff];
+    const reply = await diag.physical(BDC, 0x22, id, 2000, replyTo(0x22, id),
+        { maxRetries: 0, callTimeoutMs: 2000, pendingTimeoutMs: 2000, hardTimeoutMs: 4000 });
+    if (!reply) throw new Error('No reply to BDC ' + hex(did));
+    if (reply[0] === 0x7f) {
+        const reason = reply.length > 2 ? hex(reply[2]) + ' ' + (NRC[reply[2]] || 'refused') : 'incomplete refusal';
+        throw new Error('BDC ' + hex(did) + ': ' + reason);
+    }
+    return Buffer.from(reply.slice(3));
 }
 
 // Index entries locate groups of five-byte [lamp type, R, G, B, control] records.
@@ -31,33 +39,25 @@ function stripColor(records, first, count) {
     return rgb;
 }
 
-function decodePalette(raw, name) {
-    const image = Ncd.decode(raw);
-    if (image.format !== 'srecord') throw new Error('Expected an addressed E-Sys NCD');
-    if (!bdcExport(name) || image.headerCafd !== Ncd.identity(name))
-        throw new Error('BDC 51DD export header and filename must match');
-    const header = block(image, PROFILES, 3);
-    // Recognize the 51DD eleven-profile, two-zone layout before interpreting any rows.
-    if (header[0] !== PRESETS.length || header[1] !== 2 || header[2] !== 3)
+function decodePalette(profiles, library) {
+    // 360D has a three-byte header followed by a lower/upper index pair per iDrive slot.
+    if (profiles.length < 3 + 2 * PRESETS.length || profiles[0] !== PRESETS.length || profiles[1] !== 2 || profiles[2] !== 3)
         throw new Error('Unsupported BDC preset layout');
-    const slots = block(image, PROFILES + 3, header[0] * 2);
-    const entries = block(image, INDEX, 2).readUInt16BE(0);
-    const count = block(image, LIBRARY, 2).readUInt16BE(0);
-    if (!entries || INDEX + 2 + entries * 2 > LIBRARY || !count || LIBRARY + 2 + count * RECORD_WIDTH > 0x360b00)
+    if (library.length < RECORD_COUNT_OFFSET + 2) throw new Error('Incomplete BDC color library');
+    const entries = library.readUInt16BE(0);
+    const count = library.readUInt16BE(RECORD_COUNT_OFFSET);
+    const end = RECORD_COUNT_OFFSET + 2 + count * RECORD_WIDTH;
+    if (!entries || 2 + entries * 2 > RECORD_COUNT_OFFSET || !count || end > library.length || end > 0x100)
         throw new Error('Unsupported BDC color library size');
-    const index = block(image, INDEX + 2, entries * 2);
-    const records = block(image, LIBRARY + 2, count * RECORD_WIDTH);
+    const records = library.slice(RECORD_COUNT_OFFSET + 2, end);
     const strips = [];
-    for (let i = 0; i < index.length; i += 2) strips.push(stripColor(records, index[i], index[i + 1]));
-    const rows = [];
-    for (let i = 0; i < slots.length; i += 2)
-        rows.push({ lower: strips[slots[i]] || null, upper: strips[slots[i + 1]] || null });
-    return rows;
-}
-
-function bdcExport(name) {
-    return typeof name === 'string' && name[0] !== '.' && !/[/\\\x00-\x1f]/.test(name) && /\.ncd$/i.test(name) &&
-        /^CAFD_000051DD_/.test(Ncd.identity(name));
+    for (let i = 2; i < 2 + entries * 2; i += 2) strips.push(stripColor(records, library[i], library[i + 1]));
+    return PRESETS.map((preset) => {
+        const at = 3 + (preset.id - 1) * 2;
+        const lower = strips[profiles[at]], upper = strips[profiles[at + 1]];
+        if (!lower || !upper) throw new Error('Missing BDC strip color for ' + preset.label);
+        return { lower, upper };
+    });
 }
 
 // Restoring Sol's settings on another head unit must not restore that car's swatches.
@@ -66,62 +66,74 @@ function headUnitKey() {
         const id = fs.readFileSync('/etc/machine-id', 'utf8').trim().toLowerCase();
         if (/^[0-9a-f]{32}$/.test(id) && !/^0+$/.test(id))
             return crypto.createHash('sha256').update('sol-palette/' + id).digest('hex');
-    } catch (error) { /* The inbox still works when the platform identity is unavailable. */ }
+    } catch (error) { /* Live colors still work without a persistent identity. */ }
     return null;
 }
 
-const isColor = (value) => value === null || typeof value === 'string' && /^#[0-9A-F]{6}$/.test(value);
+const isColor = (value) => typeof value === 'string' && /^#[0-9A-F]{6}$/.test(value);
 function validCache(value, unit) {
-    return unit && value && value.version === 1 && value.unit === unit && bdcExport(value.name) && /^[0-9a-f]{64}$/.test(value.hash) &&
+    // Version 1 stored file imports. Only reuse a complete palette read from this unit.
+    return unit && value && value.version === 2 && value.unit === unit &&
         Array.isArray(value.rows) && value.rows.length === PRESETS.length &&
         value.rows.every((row) => row && isColor(row.lower) && isColor(row.upper));
 }
 
-class PresetPalette {
-    constructor(ctx) {
-        this.inbox = path.join(ctx.dataDir, 'inbox');
+class PresetPalette extends EventEmitter {
+    constructor(ctx, diag, canRead) {
+        super();
+        this.diag = diag;
+        this.canRead = canRead;
+        this.log = ctx.log;
         this.settings = ctx.settings;
         this.unit = headUnitKey();
         const saved = ctx.settings.get(CACHE_KEY);
-        this.saved = validCache(saved, this.unit) ? saved : null;
-        this.current = this.saved;
-        this.files = [];
-        this.notice = '';
+        this.rows = validCache(saved, this.unit) ? saved.rows : null;
+        this.session = null;
+        this.reading = false;
+        this.notice = 'Waiting for vehicle colors';
     }
 
-    // Only called on screen entry or explicit import. The inbox and settings belong to
-    // this installation of Sol. A saved import is bound to the local head unit.
-    refresh(name) {
-        this.current = null;
-        this.files = [];
+    // One refresh per screen visit or reconnect. Sol's existing tick handles wake-up retries.
+    update(active) {
+        if (!active) {
+            this.session = null;
+            this.notice = 'Waiting for vehicle colors';
+            return;
+        }
+        if (!this.session) this.session = { next: 0, delay: FIRST_RETRY_MS };
+        if (!this.reading && Date.now() >= this.session.next && this.canRead()) this.read(this.session);
+    }
+
+    async read(session) {
+        this.reading = true;
+        this.notice = 'Reading vehicle colors…';
+        this.emit('change');
         try {
-            const dir = directory(this.inbox, true);
-            this.files = fs.readdirSync(dir).filter(bdcExport).sort();
-            if (!name && !this.files.length) {
-                this.current = this.saved;
-                this.notice = this.saved ? 'Using the last import' : 'Copy this car’s BDC 51DD .ncd to Sol’s data/inbox';
-                return;
+            const profiles = await readGroup(this.diag, PROFILES);
+            if (session !== this.session || !this.canRead()) return;
+            const library = await readGroup(this.diag, COLOR_LIBRARY);
+            if (session !== this.session) return;
+            const rows = decodePalette(profiles, library);
+            const changed = !this.rows || rows.some((row, i) => row.lower !== this.rows[i].lower || row.upper !== this.rows[i].upper);
+            this.rows = rows;
+            this.notice = '';
+            session.next = Infinity;
+            if (changed && this.unit) this.settings.set(CACHE_KEY, { version: 2, unit: this.unit, rows });
+            this.log.info('Sol preset colors: read all ' + rows.length + ' slots from BDC');
+        } catch (error) {
+            if (session === this.session) {
+                this.notice = 'Vehicle colors unavailable';
+                session.next = Date.now() + session.delay;
+                session.delay = Math.min(session.delay * 2, MAX_RETRY_MS);
+                this.log.warn('Sol preset colors: ' + error.message);
             }
-            if (!name) name = this.files.length === 1 ? this.files[0] : this.saved && this.saved.name;
-            if (!this.files.includes(name)) {
-                this.notice = 'Choose this car’s current export below';
-                return;
-            }
-            const raw = readFile(path.join(dir, name), Ncd.MAX_FILE);
-            const hash = crypto.createHash('sha256').update(raw).digest('hex');
-            if (!this.saved || name !== this.saved.name || hash !== this.saved.hash) {
-                const rows = decodePalette(raw, name);
-                if (!rows.some((row) => row.lower || row.upper)) throw new Error('No dash-strip colors in this export');
-                const palette = { version: 1, unit: this.unit, name, hash, rows };
-                if (this.unit) this.settings.set(CACHE_KEY, palette);
-                this.saved = palette;
-            }
-            this.current = this.saved;
-            this.notice = 'Using ' + name;
-        } catch (error) { this.notice = error.message; }
+        } finally {
+            this.reading = false;
+            this.emit('change');
+        }
     }
 
-    colors(preset) { return this.current && preset ? this.current.rows[preset.id - 1] : null; }
+    colors(preset) { return this.rows && preset ? this.rows[preset.id - 1] : null; }
 }
 
 module.exports = { PresetPalette, decodePalette };

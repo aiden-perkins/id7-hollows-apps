@@ -2,7 +2,6 @@
 
 const mgu = require('./kit/mgu');
 const { Diag } = require('./kit/diag');
-const { listSheet } = require('./kit/sheet');
 const { Vehicle } = require('./vehicle');
 const { Interior } = require('./interior');
 const { PresetPalette } = require('./palette');
@@ -19,14 +18,20 @@ function background(ctx) {
     const vehicle = new Vehicle(ctx);
     const interior = new Interior(ctx, diag, vehicle);
     const exterior = new Exterior(ctx, diag, vehicle, interior);
-    const checkExterior = () => exterior.stopIfBlocked();
-    vehicle.on('change', checkExterior);
-    diag.on('available', checkExterior);
+    const palette = new PresetPalette(ctx, diag, () => !exterior.busy && !interior.scan);
     let closed = false;
+    const refreshPalette = () => palette.update(!closed && vehicle.visible && vehicle.occupied() && diag.available);
+    const onVehicleChange = () => {
+        exterior.stopIfBlocked();
+        refreshPalette();
+    };
+    vehicle.on('change', onVehicleChange);
+    diag.on('available', onVehicleChange);
     const refresh = () => {
         if (closed) return;
         exterior.tick();
         interior.refresh(exterior.busy);
+        refreshPalette();
     };
 
     // The emulator can feed vehicle signals without providing a diagnostic transport or app lifecycle.
@@ -36,43 +41,28 @@ function background(ctx) {
     if (native) diag.init().then(refresh).catch((e) => ctx.log.warn('Sol diagnostic link: ' + e));
     const shutdown = () => {
         closed = true;
+        refreshPalette();
         clearInterval(timer);
-        vehicle.removeListener('change', checkExterior);
-        diag.removeListener('available', checkExterior);
+        vehicle.removeListener('change', onVehicleChange);
+        diag.removeListener('available', onVehicleChange);
         exterior.closed = true;
         if (exterior.active || exterior.busy) exterior.stop();
         interior.stop();
         vehicle.stop();
     };
     if (ctx.app && typeof ctx.app.on === 'function') ctx.app.on('shutdown', shutdown);
-    return { vehicle, interior, exterior };
+    return { vehicle, interior, exterior, palette };
 }
 
 mgu.run({
     background,
     async start(ctx) {
         const { ui, settings } = ctx;
-        const { vehicle, interior, exterior } = ctx.background || background(ctx);
-        const palette = new PresetPalette(ctx);
+        const { vehicle, interior, exterior, palette } = ctx.background || background(ctx);
         const state = { page: 0, editMode: null, draft: null, exterior: 'functions', lamps: { functions: null, outputs: null }, sequencePage: false };
         let loop = null, dirty = true, tracks = [], drag = null, previousDraw = 0;
         const shown = () => ui.isVisible('MAIN') && (!ui.hasFocus || ui.hasFocus('MAIN')) && !(ctx.display && ctx.display.sheet);
         const changed = () => { dirty = true; if (loop) loop.kick(); };
-        const refreshPalette = (name) => { palette.refresh(name); changed(); };
-        if (ctx.settingsRow) ctx.settingsRow({
-            label: 'iDrive preset colors',
-            value: () => palette.current ? palette.current.name : 'Color unavailable',
-            open: () => {
-                refreshPalette();
-                return listSheet({ schema: [] }, 'iDrive preset colors', { extra: () => [
-                    { label: 'Reload data/inbox', value: palette.notice, open: () => refreshPalette() },
-                    ...palette.files.map((name) => ({
-                        label: name, value: palette.current && name === palette.current.name ? 'Imported' : 'Import',
-                        open: () => refreshPalette(name),
-                    })),
-                ] });
-            },
-        });
         const act = (run) => {
             const page = state.page, exteriorPage = state.exterior, sequencePage = state.sequencePage;
             return () => {
@@ -162,17 +152,16 @@ mgu.run({
         ui.onVisible((name, visible) => {
             if (name !== 'MAIN') return;
             vehicle.setVisible(visible);
-            if (visible) palette.refresh();
-            else { drag = null; interior.save(); }
+            if (!visible) { drag = null; interior.save(); }
             changed();
         });
         vehicle.setVisible(ui.isVisible('MAIN'));
-        if (ui.isVisible('MAIN')) palette.refresh();
         ctx.onLayout(changed);
         settings.onChange(changed);
         vehicle.on('change', changed);
         interior.on('change', changed);
         exterior.on('change', changed);
+        palette.on('change', changed);
         loop = ctx.loop('MAIN', 8, () => {
             if (dirty || Date.now() - previousDraw >= 300) return render();
             return null;

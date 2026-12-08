@@ -160,9 +160,6 @@ def build(args):
             shutil.copy2(args.upstream / 'apps' / 'car_vitals' / 'demo.js', app / 'vitals_demo.js')
             write_readiness_table(app)
         if local and args.app == 'sol':
-            inspector = args.root / 'apps' / 'coding_inspector'
-            for name in ('ncd.js', 'local-files.js'):
-                shutil.copy2(inspector / name, app / name)
             ambient = args.upstream / 'apps' / 'ambient_config'
             for name in SOL_UPSTREAM_FILES:
                 shutil.copy2(ambient / name, app / name)

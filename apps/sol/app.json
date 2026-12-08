@@ -2,7 +2,7 @@
   "id": "sol",
   "title": "Sol",
   "description": "Whole-cabin RGB, iDrive presets, driving-mode colors and interior and exterior lighting effects",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "vendor": "custom",
   "loggingId": "OA9S",
   "iconGlyph": "ambient",
@@ -11,7 +11,7 @@
   "autostart": true,
   "signals": {
     "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
-      "_optional": "cabin RGB and exterior lamp tests",
+      "_optional": "iDrive preset colors, cabin RGB and exterior lamp tests",
       "_instances": "SystemFunctionsInternalTasuInst1",
       "_methods": ["sendTasuRequest"],
       "_broadcasts": ["sendTasuResponse"]

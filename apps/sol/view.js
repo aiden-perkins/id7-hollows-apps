@@ -80,10 +80,10 @@ function presetSwatch(cv, x, y, w, h, colors) {
     cv.strokeRoundRect(x, y, w, h, 1, 1, C.muted);
 }
 
-function presetText(preset, colors) {
-    if (!colors || (!colors.upper && !colors.lower)) return preset.label + ' · Color unavailable';
+function presetText(preset, colors, notice) {
+    if (!colors) return preset.label + ' · ' + notice;
     if (colors.upper === colors.lower) return preset.label + ' · ' + colors.upper;
-    return preset.label + ' · Lower ' + (colors.lower || 'unavailable') + ' / Upper ' + (colors.upper || 'unavailable');
+    return preset.label + ' · Lower ' + colors.lower + ' / Upper ' + colors.upper;
 }
 
 function colors(cv, data, tracks) {
@@ -115,9 +115,9 @@ function colors(cv, data, tracks) {
     }
 
     text(cv, 'iDrive presets', 1025, 86, 29, C.text, { font: 'bold' });
-    const caption = selectedPreset ? presetText(selectedPreset, palette.colors(selectedPreset)) :
+    const caption = selectedPreset ? presetText(selectedPreset, palette.colors(selectedPreset), palette.notice) :
         editing ? (Array.isArray(selection) ? 'Custom RGB' : 'Cabin default') :
-        vehicle.factoryAmbient === false ? 'Ambient lighting off' : 'Waiting for iDrive selection';
+        vehicle.factoryAmbient === false ? 'Ambient lighting off' : palette.rows ? 'Waiting for iDrive selection' : palette.notice;
     text(cv, caption, 1025, 112, 19, C.muted);
     PRESETS.forEach((preset, i) => {
         const x = 1025 + i % 2 * 264, y = 124 + Math.floor(i / 2) * 51;
@@ -143,7 +143,7 @@ function modes(cv, data) {
         const coded = data.palette.colors(preset);
         if (preset) presetSwatch(cv, x + 28, 209, 448, 83, coded);
         else cv.roundRect(x + 28, 209, 448, 83, 12, color || C.soft);
-        const description = preset ? presetText(preset, coded) : color ? hex(color).toUpperCase() : 'Cabin default';
+        const description = preset ? presetText(preset, coded, data.palette.notice) : color ? hex(color).toUpperCase() : 'Cabin default';
         text(cv, description, x + 29, 326, preset ? 18 : 23, C.muted, { font: color && !preset ? 'num' : 'label' });
         button(cv, x + 27, 359, 216, 61, 'Set color', data.act(() => data.editMode(mode)), 'mode-edit-' + mode);
         button(cv, x + 254, 359, 223, 61, 'Use default', data.act(() => interior.setColor(null, mode)), 'mode-clear-' + mode, { disabled: !color });
