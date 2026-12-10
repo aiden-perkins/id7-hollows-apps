@@ -23,7 +23,7 @@ const action = (id, label, run, options) => Object.assign({ id, label, run }, op
 const pageCount = (items, size) => Math.max(1, Math.ceil(items.length / size));
 
 function background(ctx) {
-    const storage = new Storage(ctx.dataDir);
+    const storage = new Storage(ctx.dataDir, ctx.spec && ctx.spec.version);
     const model = { storage, projection: null, onChange: null, closed: false };
     let graphGap = false;
     function changed(event) {

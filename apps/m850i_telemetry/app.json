@@ -2,12 +2,11 @@
   "id": "m850i_telemetry",
   "title": "M850i Telemetry",
   "description": "Live boost, ignition correction and engine channels from both M850i DMEs",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "vendor": "custom",
   "mguInternet": true,
   "config": { "settingsPreferencesOnly": true },
   "loggingId": "OA9T",
-  "iconGlyph": "dyno",
   "signals": {
     "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
       "_instances": "SystemFunctionsInternalTasuInst1",

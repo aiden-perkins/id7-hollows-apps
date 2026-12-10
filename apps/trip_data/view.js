@@ -54,7 +54,7 @@ function distanceSource(summary) {
 }
 function records(history) {
     const trips = (history || []).filter((s) => s && !s.demo && s.status === 'finished' && s.finishReason !== STALE_FINISH && s.stats && s.policy &&
-        [1, 2, 3, 4, 5].includes(s.policy.calculationVersion) && finite(s.stats.durationMs) && s.stats.durationMs > 0)
+        [1, 2, 3, 4, 5, 6].includes(s.policy.calculationVersion) && finite(s.stats.durationMs) && s.stats.durationMs > 0)
         .slice().sort((a, b) => a.startedAt - b.startedAt || String(a.id).localeCompare(String(b.id)));
     const complete = (s) => !s.missingWallMs && !s.samplesOmitted && !(s.gaps && s.gaps.length) && !s.interruptionReason &&
         !/interrupt|recover/i.test(s.finishReason || '');
@@ -86,7 +86,7 @@ function records(history) {
         trips.forEach((s) => {
             if (d.full && !complete(s) || d.fuel && (!s.policy.capabilities || s.policy.capabilities.fuel !== true || !tripMpgCovered(s))) return;
             if (d.fuel && (!(s.stats.matchedMiles > 0) ||
-                !(s.policy.calculationVersion === 5 ? s.stats.matchedMovement : s.stats.movingMiles > 0))) return;
+                !(s.policy.calculationVersion >= 5 ? s.stats.matchedMovement : s.stats.movingMiles > 0))) return;
             const value = d.value(s), covered = d.covered(s), durationMs = coverageDuration(s);
             if (!finite(value) || d.unit !== 'ft' && value < 0 || !finite(covered) || covered < durationMs * MIN_COVERAGE) return;
             if (!winner || (d.high ? value > winner.value : value < winner.value)) {
@@ -181,7 +181,7 @@ class Projection {
         this.policy = policy;
         this.byTime = new GraphSeries();
         this.byDistance = new GraphSeries();
-        this.byFuel = policy && policy.calculationVersion === 5 ? new GraphSeries() : null;
+        this.byFuel = policy && policy.calculationVersion >= 5 ? new GraphSeries() : null;
         this.fuelWindowMs = 0; this.lastFuel = null; this.legacyFuelInputs = null;
         this.lastPoint = null; this.lastDistance = null;
         this.rpmMax = null; this.heightFixes = []; this.verticalFpm = null;
@@ -252,19 +252,19 @@ async function load(storage, trip, pending, cancelled) {
     const names = pending.onDisk ? storage.chunkNames(trip.id) : [];
     const hasLaterChunk = names.length && chunkSequence(names[names.length - 1]) > (trip.sequence || 0);
     const incomplete = trip.finishReason === STALE_FINISH && hasLaterChunk;
-    const v5 = trip.policy.calculationVersion === 5;
-    const recoverStats = incomplete && !trip.samplesOmitted && [2, 3, 4, 5].includes(trip.policy.calculationVersion);
-    let stats = v5 || recoverStats ? create(trip.policy) : null;
+    const intervalFuel = trip.policy.calculationVersion >= 5;
+    const recoverStats = incomplete && !trip.samplesOmitted && [2, 3, 4, 5, 6].includes(trip.policy.calculationVersion);
+    let stats = intervalFuel || recoverStats ? create(trip.policy) : null;
     let calculationFailed = false;
     const add = (row) => {
         let points;
         if (stats) {
             try { points = accept(stats, last, row, trip.policy).fuelPoints; }
             catch (error) {
-                stats = v5 ? create(trip.policy) : null;
+                stats = intervalFuel ? create(trip.policy) : null;
                 calculationFailed = true;
                 projection.add(row, true);
-                if (v5) projection.addFuel([{ recordedMs: row.recordedMs, elapsedMs: row.elapsedMs, distance: null, windowMs: 0, mpg: null }]);
+                if (intervalFuel) projection.addFuel([{ recordedMs: row.recordedMs, elapsedMs: row.elapsedMs, distance: null, windowMs: 0, mpg: null }]);
                 last = null;
                 return;
             }
@@ -275,7 +275,7 @@ async function load(storage, trip, pending, cancelled) {
     if (pending.onDisk) skipped = await storage.samples(trip.id, add, names, cancelled);
     if (!cancelled()) {
         pending.rows.forEach(add);
-        if (v5 && stats) projection.addFuel(finishFuel(stats, trip.policy));
+        if (intervalFuel && stats) projection.addFuel(finishFuel(stats, trip.policy));
         if (incomplete && last && last.recordedMs >= trip.stats.durationMs) {
             restored = { endedAt: last.wallAt, lastWallAt: last.wallAt, timelineMs: last.elapsedMs };
             if (stats && !skipped && !calculationFailed && !trip.samplesOmitted) restored.stats = stats;

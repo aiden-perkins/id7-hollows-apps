@@ -63,8 +63,9 @@ function ended(summary) {
 }
 
 class Storage {
-    constructor(dir) {
+    constructor(dir, appVersion) {
         this.dir = dir;
+        this.appVersion = appVersion;
         this.trips = path.join(dir, 'trips');
         this.reserveFile = path.join(dir, '.trip-summary-reserve');
         this.canStoreSamples = null;
@@ -152,7 +153,7 @@ class Storage {
         const info = fs.lstatSync(file);
         if (!info.isFile() || info.size > CHUNK_LIMIT) throw new Error('Unsupported trip summary file');
         const s = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (!s || ![1, 2].includes(s.schemaVersion) || s.id !== id || !s.policy || ![1, 2, 3, 4, 5].includes(s.policy.calculationVersion) ||
+        if (!s || ![1, 2].includes(s.schemaVersion) || s.id !== id || !s.policy || ![1, 2, 3, 4, 5, 6].includes(s.policy.calculationVersion) ||
             !s.stats || !Number.isFinite(s.stats.durationMs) || s.stats.durationMs < 0 ||
             !['recording', 'finished', 'interrupted'].includes(s.status) || typeof s.name !== 'string' ||
             s.favorite !== undefined && typeof s.favorite !== 'boolean' ||
@@ -161,11 +162,11 @@ class Storage {
             !Number.isFinite(s.stats.movingDistanceMs) || s.stats.movingDistanceMs < 0 ||
             !['gpsMaxGapMs', 'gpsMaxMph', 'gpsSpeedToleranceMph', 'gpsJumpSlackMeters'].every((k) => Number.isFinite(s.policy[k]) && s.policy[k] > 0) ||
             !Array.isArray(s.policy.speedBands))) throw new Error('Invalid GPS calculation policy; preserved');
-        if ([3, 4, 5].includes(s.policy.calculationVersion) && (!Number.isFinite(s.stats.distanceMs) || s.stats.distanceMs < 0 ||
+        if (s.policy.calculationVersion >= 3 && (!Number.isFinite(s.stats.distanceMs) || s.stats.distanceMs < 0 ||
             !Number.isFinite(s.stats.movingDistanceMs) || s.stats.movingDistanceMs < 0 ||
             !Number.isFinite(s.policy.maxIntervalMs) || s.policy.maxIntervalMs <= 0 ||
             !Array.isArray(s.policy.speedBands))) throw new Error('Invalid vehicle-speed calculation policy; preserved');
-        if (s.policy.calculationVersion === 5 && (!(s.policy.fuelSettleMs > 0) || !Number.isFinite(s.policy.fuelSettleMs) ||
+        if (s.policy.calculationVersion >= 5 && (!(s.policy.fuelSettleMs > 0) || !Number.isFinite(s.policy.fuelSettleMs) ||
             s.policy.rollingMpgSeconds !== 60)) throw new Error('Invalid fuel calculation policy; preserved');
         return s;
     }
@@ -220,6 +221,7 @@ class Storage {
             policy: C.policy(settings), gaps: [], missingWallMs: 0, lastWallAt: null, timelineMs: 0,
             sources: require('./sources').DEFINITIONS, sourceNotes: require('./sources').NOTES };
         summary.stats = C.create(summary.policy);
+        if (this.appVersion) summary.appVersion = this.appVersion;
         return summary;
     }
     save(summary) {
@@ -227,7 +229,7 @@ class Storage {
         const file = path.join(this.directory(summary.id), 'summary.json');
         const saved = Object.assign({}, summary, { updatedAt });
         // The rolling MPG window is scratch space for the active calculation.
-        if (saved.policy.calculationVersion === 5) saved.stats = fuelSnapshot(saved.stats);
+        if (saved.policy.calculationVersion >= 5) saved.stats = fuelSnapshot(saved.stats);
         else if (saved.stats.economyWindow) saved.stats = Object.assign({}, saved.stats, { economyWindow: [] });
         this.writeMetadata(() => atomic(file, JSON.stringify(saved) + '\n'));
         summary.updatedAt = updatedAt;

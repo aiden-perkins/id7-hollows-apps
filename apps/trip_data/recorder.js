@@ -295,7 +295,7 @@ class Recorder {
         clearInterval(this.timer);
         this.timer = null;
         const measurements = this.sources.fuel.measurements;
-        if (takeSample || measurements.ready.length || measurements.failures.length) this.tick(false);
+        if (takeSample || measurements.ready.length || measurements.readings.length || measurements.failures.length) this.tick(false);
         this.sources.fuel.endRecording();
 
         const s = session.summary;

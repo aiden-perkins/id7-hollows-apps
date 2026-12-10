@@ -269,7 +269,9 @@ class FuelSource {
         }
         reading.source = choice === BANK_2 ? 'DME0x12+0x13/5656' : choice === OBD_UDS ? 'DME0x12/F45E' : 'DME0x12/OBD01/5E';
         if (this.measurements) this.measurements.diagnostic(reading.source,
-            (choice === BANK_2 ? [first, reading] : [reading]).map((bank) => ({ at: bank.receivedMono, gph: bank.lph / GALLON_LITRES })));
+            (choice === BANK_2 ? [first, reading] : [reading]).map((bank) => ({
+                at: bank.receivedMono, gph: bank.lph / GALLON_LITRES, ecu: bank.raw.ecu, raw: bank.raw.value,
+            })), this.identity);
         if (choice === BANK_2) {
             reading.lph += first.lph;
             reading.receivedMono = first.receivedMono;

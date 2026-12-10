@@ -175,12 +175,15 @@ function lampControl(data, id) {
         if (!output) return null;
         const job = exterior.job && exterior.job.kind === 'outputs' ? exterior.job : null;
         const mode = exterior.outputMode(id);
-        const pending = job && mode === undefined && (job.wanted.has(id) || job.owned.has(id) || job.confirmed.has(id));
+        const held = exterior.needsOutputRelease(id);
+        const pending = job && mode === undefined && (job.wanted.has(id) || held || job.confirmed.has(id));
         const reading = exterior.outputReadings.get(id);
-        const hint = reading === 0 || reading === 1 ? 'Last BDC reading · ' + (reading ? 'On' : 'Off') : 'Output state unknown';
+        const hint = reading && (reading.state === 0 || reading.state === 1) ?
+            'Last ' + reading.source + ' reading · ' + (reading.state ? 'On' : 'Off') :
+            (reading ? reading.source + ' output' : 'Output') + ' state unknown';
         return {
             id, label: output[1], mode, pending, hint,
-            releaseUnconfirmed: !pending && exterior.unreleasedOutputs.has(id) && mode === undefined,
+            releaseUnconfirmed: !pending && held && mode === undefined,
             canSet: () => exterior.canSetOutput(id), apply: (mode) => exterior.setOutput(id, mode),
         };
     }

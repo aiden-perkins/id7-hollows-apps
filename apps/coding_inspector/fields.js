@@ -26,7 +26,12 @@ function parseMap(data) {
     const fields = doc.fields.map((item, index) => {
         if (!item || typeof item !== 'object') throw new Error('Invalid field ' + (index + 1));
         const name = label(item.name, 'field name'), group = item.group === undefined ? '' : label(item.group, 'group');
-        const key = group + '\n' + name;
+        // Flat schema-1 maps remain valid. Subgroups preserve deeper FDL folders
+        // without parsing separators out of literal E-Sys group names.
+        const nested = item.subgroups === undefined ? [] : item.subgroups;
+        if (!Array.isArray(nested) || nested.length > 16) throw new Error('Invalid subgroups for ' + name);
+        const path = (group ? [group] : []).concat(nested.map(s => label(s, 'subgroup')));
+        const key = JSON.stringify([path, name]);
         if (names.has(key)) throw new Error('Duplicate field ' + name);
         names.add(key);
         const width = integer(item.width === undefined ? 1 : item.width, 4, name + ' width');
@@ -50,7 +55,7 @@ function parseMap(data) {
                 values[n] = label(item.values[k], 'value label');
             });
         }
-        return { name, group, at, width, order, mask, divisor, values };
+        return { name, group: path.join(' / '), path, at, width, order, mask, divisor, values };
     });
     return { cafd: doc.cafd.toUpperCase(), fields };
 }

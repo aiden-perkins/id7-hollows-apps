@@ -8,6 +8,8 @@ const { Inspection, caption, encoding, count } = require('./inspection');
 const { Planner } = require('./planner');
 const { Inbox } = require('./inbox');
 const { VehicleReads } = require('./vehicle-reads');
+const { ControlUnits } = require('./control-units');
+const { openTree } = require('./coding-tree');
 
 mgu.run({ start(ctx) {
     const nav = new Menus(ctx);
@@ -18,6 +20,10 @@ mgu.run({ start(ctx) {
     const planner = new Planner(nav, output, store);
     const inbox = new Inbox(nav, store, () => { catalog = null; }, snapshot);
     const vehicle = new VehicleReads(ctx, nav, store);
+    const controlUnits = new ControlUnits(ctx, nav, store, (info, source) => {
+        catalog = null;
+        codingTree(store().open(info.id), source);
+    });
 
     function output(name, pieces, extension) {
         nav.work('Saving…', active => store().export(name, pieces(), extension, active), file =>
@@ -45,6 +51,11 @@ mgu.run({ start(ctx) {
         catch (error) { return { map: null, warning: 'Field map unavailable: ' + error.message }; }
     }
 
+    function codingTree(image, source) {
+        const mapping = fieldMap(image);
+        openTree(nav, inspect, image, mapping.map, source, mapping.warning);
+    }
+
     function planSettings() {
         catalog = null;
         const listing = files(), mapped = store().mappedReads(listing.files);
@@ -63,7 +74,7 @@ mgu.run({ start(ctx) {
     }
 
     function comparePair(before, after) {
-        const bothKnown = before.cafd && before.cafd === after.cafd;
+        const bothKnown = before.cafd && before.cafd === after.cafd && (!after.headerCafd || after.headerCafd === after.cafd);
         const mapping = bothKnown ? fieldMap(before) : { map: null, warning: '' };
         inspect.compare(before, after, mapping.map, mapping.warning);
     }
@@ -98,6 +109,7 @@ mgu.run({ start(ctx) {
         };
         nav.push(() => {
             const rows = [
+                row('Browse coding tree', '', () => codingTree(image, 'Saved NCD · ' + info.imported)),
                 row('Compare with another read', '', () => candidates(image)),
                 row('Plan setting changes', 'Draft', () => withMap(map => planner.open(image, map))),
                 row('Browse data ranges', String(image.spans.length), () => inspect.contents(image)),
@@ -135,6 +147,7 @@ mgu.run({ start(ctx) {
     }
 
     nav.push(() => menu('Coding Inspector', '', [
+        row('Control units', 'ECUs and coding data', () => controlUnits.open()),
         row('Read vehicle', 'MGU settings and control units', () => vehicle.read()),
         row('Saved vehicle reads', '', () => vehicle.history()),
         row('Import inbox', 'Local files', () => inbox.open(true)),

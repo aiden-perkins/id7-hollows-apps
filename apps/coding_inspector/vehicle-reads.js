@@ -7,13 +7,17 @@ const { count } = require('./inspection');
 const stamp = at => at.slice(0, 10) + ' ' + at.slice(11, 19) + ' UTC';
 const validDate = at => typeof at === 'string' && Number.isFinite(Date.parse(at));
 
+function validIdentification(id) {
+    return !!id && validDate(id.at) && Array.isArray(id.units) && id.units.length <= 256 && id.units.every(u => u &&
+        Number.isInteger(u.addr) && u.addr >= 0 && u.addr <= 255 && typeof u.name === 'string' && typeof u.sgbd === 'string');
+}
+
 function checkReport(r) {
     const h = r && r.headUnit, id = r && r.identification;
     if (!r || r.kind !== 'vehicle-inventory' || r.schema !== 1 || !h || !validDate(h.at) ||
         !Array.isArray(h.values) || !h.values.every(f => f && typeof f.label === 'string' &&
             typeof f.getter === 'string' && typeof f.text === 'string' && (f.value === null || Number.isInteger(f.value))) ||
-        (id !== null && (!id || !validDate(id.at) || !Array.isArray(id.units) || !id.units.every(u => u &&
-            Number.isInteger(u.addr) && u.addr >= 0 && u.addr <= 255 && typeof u.name === 'string' && typeof u.sgbd === 'string'))) ||
+        (id !== null && !validIdentification(id)) ||
         (r.identificationError != null && typeof r.identificationError !== 'string')) throw new Error('Damaged vehicle report.');
     return r;
 }
@@ -108,4 +112,4 @@ class VehicleReads {
     }
 }
 
-module.exports = { VehicleReads };
+module.exports = { VehicleReads, validIdentification, stamp };

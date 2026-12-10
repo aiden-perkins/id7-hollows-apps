@@ -5,7 +5,8 @@ const { Strobe, KINDS, F, statusIndex, MAX_MS, SHOW_MS } = require('./strobe');
 const Patterns = require('./patterns');
 const { FUNCTIONS, LABELS } = Patterns;
 const { cooldownMs, playBeats } = require('./pattern-player');
-const { bytes, exchange, headlightReadout } = require('./output-diagnostics');
+const { bytes, exchange, CHANNEL_STATUS, headlightReadout } = require('./output-diagnostics');
+const { FlmOutputs, RENEW_MS } = require('./flm-outputs');
 
 const BDC = 0x40;
 const FUNCTION_DID = [0xd5, 0x42];
@@ -59,6 +60,7 @@ class Exterior extends EventEmitter {
         this.kind = null;
         this.outputs = [];
         this.outputReadings = new Map();
+        this.flmSides = [new FlmOutputs(this, 0x43, 'Left FLM2'), new FlmOutputs(this, 0x44, 'Right FLM2')];
         this.suggestHeadlightRead = false;
         this.headlightSnapshots = new Map();
         this.unreleasedOutputs = new Set();
@@ -157,7 +159,7 @@ class Exterior extends EventEmitter {
                 if (supported.length) {
                     this.kind = kind;
                     this.outputs = supported;
-                    for (const [id] of supported) this.outputReadings.set(id, answer[3 + statusIndex(kind, id)]);
+                    for (const [id] of supported) this.outputReadings.set(id, { source: 'BDC', state: answer[3 + statusIndex(kind, id)] });
                     break;
                 }
             }
@@ -177,9 +179,9 @@ class Exterior extends EventEmitter {
         });
     }
 
-    async sessionIssue(mode) {
+    async sessionIssue(mode, action) {
         if (this.job && this.job.kind === 'outputs') {
-            const label = mode === 3 ? 'open session for ' + this.job.firstAction : 'cleanup end session';
+            const label = mode === 3 ? 'open session for ' + (action || this.job.firstAction) : 'cleanup end session';
             const result = await exchange(this, BDC, 0x10, [mode], KINDS[this.kind].name + ' ' + label);
             return result.issue;
         }
@@ -231,105 +233,193 @@ class Exterior extends EventEmitter {
             (!job || (job.kind === 'outputs' && !job.cancelled && !job.finishing));
     }
 
+    flmFor(id) { return this.flmSides[id % 2 ? 0 : 1]; }
+
+    needsOutputRelease(id) { return this.unreleasedOutputs.has(id) || this.flmFor(id).held.has(id); }
+
     // true/false are confirmed overrides, null is vehicle control, undefined is unknown or pending.
     outputMode(id) {
         const job = this.job;
         if (job && job.kind === 'outputs') {
             const confirmed = job.confirmed.get(id);
             if (job.wanted.get(id) !== confirmed || (job.applying && job.applying.get(id) !== confirmed)) return undefined;
-            if (confirmed !== undefined) return job.cancelled || job.finishing ? undefined : confirmed;
+            if (confirmed !== undefined) {
+                if (job.flm.has(id)) {
+                    const reading = this.outputReadings.get(id);
+                    if (!this.flmFor(id).holds(id, confirmed) || !reading || reading.state !== Number(confirmed)) return undefined;
+                }
+                return job.cancelled || job.finishing ? undefined : confirmed;
+            }
         } else if (this.active || this.busy) return undefined;
-        return this.unreleasedOutputs.has(id) ? undefined : null;
+        return this.needsOutputRelease(id) ? undefined : null;
     }
 
     setOutput(id, on) {
         if ((on !== null && typeof on !== 'boolean') || !this.canSetOutput(id)) return;
         const job = this.job;
-        if (!job && on === null && !this.unreleasedOutputs.has(id)) return;
+        if (!job && on === null && !this.needsOutputRelease(id)) return;
         const action = outputAction(id, on);
-        this.log.info('Sol output selected ' + action + ' · ' + KINDS[this.kind].name + ' ECU=0x40 DID=' + bytes(KINDS[this.kind].control) + ' element=' + id);
+        const side = this.flmFor(id);
+        const source = (job && job.flm.has(id)) || (on === null && side.held.has(id)) ? side.name :
+            KINDS[this.kind].name + ' ECU=0x40 DID=' + bytes(KINDS[this.kind].control) + ' element=' + id;
+        this.log.info('Sol output selected ' + action + ' · ' + source);
         if (!job) {
             return this.run('outputs', (session) => this.holdOutputs(session), {
                 firstAction: action,
                 wanted: on === null ? new Map() : new Map([[id, on]]), confirmed: new Map(),
-                owned: new Set(on === null ? [id] : []),
+                owned: new Map(on === null && this.unreleasedOutputs.has(id) ? [[id, undefined]] : []), flm: new Set(),
             });
         }
         const wanted = new Map(job.wanted);
         if (on === null) {
             wanted.delete(id);
-            if (this.unreleasedOutputs.has(id)) job.owned.add(id);
+            if (this.unreleasedOutputs.has(id) && !job.owned.has(id)) job.owned.set(id, undefined);
         } else wanted.set(id, on);
+        if (wanted.get(id) !== job.wanted.get(id)) {
+            job.confirmed = new Map(job.confirmed);
+            job.confirmed.delete(id);
+        }
         job.wanted = wanted;
         if (job.wake) job.wake();
         this.changed();
     }
 
-    holdOutputs(job) {
+    async confirmBodyOutputs(job, wanted, targets) {
         const kind = this.kind;
-        const { name, status, control } = KINDS[kind];
-        const owned = job.owned;
-        const write = async (id, on, cleanup = false) => {
-            const action = outputAction(id, on);
-            const data = control.concat([on === null ? 0x00 : 0x03, id, on ? 1 : 0]);
-            const result = await exchange(this, BDC, 0x2f, data, name + (cleanup ? ' cleanup ' : ' ') + action);
-            if (result.issue && !cleanup && !job.cancelled) {
-                this.note = action + ' · ' + result.issue;
-                if (on !== null && result.reply && [0x11, 0x31].includes(result.reply[2])) this.suggestHeadlightRead = true;
+        const { name, status } = KINDS[kind];
+        const label = targets.map(([id, on]) => id + '=' + Number(on)).join(',');
+        const read = await exchange(this, BDC, 0x22, status, name + ' readback ' + label, job.confirmed !== wanted);
+        if (job.cancelled) return false;
+        if (job.wanted !== wanted) return true;
+        if (read.issue) {
+            this.note = 'Output acknowledged · status read · ' + read.issue;
+            return false;
+        }
+        for (const [id] of this.outputs) {
+            if (!job.flm.has(id)) this.outputReadings.set(id, { source: 'BDC', state: read.reply[3 + statusIndex(kind, id)] });
+        }
+        let firstMismatch;
+        for (const [id, on] of targets) {
+            const actual = this.outputReadings.get(id).state;
+            if (actual === Number(on)) continue;
+            const state = actual === 0 ? 'Off' : actual === 1 ? 'On' : actual === undefined ? 'missing' : 'invalid (' + actual + ')';
+            const mismatch = outputAction(id, on) + ' acknowledged · BDC reported ' + state;
+            this.log.warn('Sol ' + name + ' ' + mismatch + ' ECU=0x40 request=' + bytes([0x22].concat(status)) + ' reply=' + bytes(read.reply));
+            if (!firstMismatch) firstMismatch = mismatch;
+            if (actual === 0 || actual === 1) this.suggestHeadlightRead = true;
+        }
+        if (firstMismatch) this.note = firstMismatch;
+        return !firstMismatch;
+    }
+
+    async writeBodyOutput(job, id, on, cleanup = false) {
+        const { name, control } = KINDS[this.kind];
+        const action = outputAction(id, on);
+        const data = control.concat([on === null ? 0x00 : 0x03, id, on ? 1 : 0]);
+        const result = await exchange(this, BDC, 0x2f, data, name + (cleanup ? ' cleanup ' : ' ') + action);
+        if (!result.issue && on === null) {
+            job.owned.delete(id);
+            this.unreleasedOutputs.delete(id);
+        } else if (on !== null && (this.unreleasedOutputs.has(id) || (!result.skipped && result.nrc === undefined))) {
+            // A timeout may have acquired the lamp. A new, explicitly refused write never did.
+            job.owned.set(id, result.issue ? undefined : on);
+            this.unreleasedOutputs.add(id);
+        }
+        if (result.issue && !cleanup && !job.cancelled) {
+            this.note = name + ' · ' + action + ' · ' + result.issue;
+            if (on !== null && [0x11, 0x13, 0x31].includes(result.nrc)) this.suggestHeadlightRead = true;
+        }
+        return result;
+    }
+
+    async updateBodyOutputs(job, wanted) {
+        for (const id of job.owned.keys()) {
+            if (job.wanted !== wanted) return true;
+            if (!wanted.has(id) && (await this.writeBodyOutput(job, id, null)).issue) return false;
+        }
+        for (const [id, on] of wanted) {
+            if (job.cancelled) return false;
+            if (job.wanted !== wanted) return true;
+            if (job.flm.has(id) || job.owned.get(id) === on) continue;
+            if (job.bodyIdle) {
+                // A headlight-only hold can outlast the BDC's extended session.
+                const issue = await this.sessionIssue(0x03, outputAction(id, on));
+                if (issue) { this.note = KINDS[this.kind].name + ' open session · ' + issue; return false; }
+                job.bodyIdle = false;
+                if (job.cancelled || wanted !== job.wanted) return true;
             }
-            return !result.issue;
-        };
-        return this.inSession(job, async () => {
-            while (!job.cancelled && !this.blocked()) {
-                const wanted = job.wanted;
-                job.applying = wanted;
-                for (const id of owned) {
-                    if (wanted.has(id)) continue;
-                    if (!await write(id, null)) return;
-                    owned.delete(id);
-                    this.unreleasedOutputs.delete(id);
-                }
+            const result = await this.writeBodyOutput(job, id, on);
+            if (!result.issue) continue;
+            if (job.cancelled || result.nrc !== 0x13) return false;
+            if (job.wanted.get(id) !== on) { this.note = ''; return true; }
+            if (job.owned.has(id) && (await this.writeBodyOutput(job, id, null)).issue) return false;
+            job.flm.add(id);
+            this.outputReadings.set(id, { source: 'FLM2', state: undefined });
+            this.note = '';
+        }
+        const targets = Array.from(wanted).filter(([id]) => !job.flm.has(id));
+        job.bodyIdle = !targets.length;
+        return job.bodyIdle || this.confirmBodyOutputs(job, wanted, targets);
+    }
+
+    async monitorOutputs(job) {
+        while (!job.cancelled && !this.blocked()) {
+            const wanted = job.wanted;
+            job.applying = wanted;
+            if (!await this.updateBodyOutputs(job, wanted)) return;
+            for (const side of this.flmSides) {
+                if (job.cancelled || wanted !== job.wanted) break;
+                const lamps = [];
                 for (const [id, on] of wanted) {
-                    if (job.cancelled) return;
-                    if (owned.has(id) && job.confirmed.get(id) === on) continue;
-                    // A lost reply may still have applied the override.
-                    owned.add(id);
-                    this.unreleasedOutputs.add(id);
-                    if (!await write(id, on)) return;
+                    if (job.flm.has(id) && this.flmFor(id) === side) lamps.push({ id, on, action: outputAction(id, on) });
                 }
-                if (wanted.size && !job.cancelled) {
-                    // Reading the same output status keeps the session alive and detects a lost override.
-                    const targets = Array.from(wanted, ([id, on]) => id + '=' + Number(on)).join(',');
-                    const read = await exchange(this, BDC, 0x22, status, name + ' readback ' + targets, wanted !== job.confirmed);
-                    if (job.cancelled) return;
-                    if (read.issue) {
-                        this.note = 'Output acknowledged · status read · ' + read.issue;
-                        return;
-                    }
-                    for (const [id] of this.outputs) this.outputReadings.set(id, read.reply[3 + statusIndex(kind, id)]);
-                    let firstMismatch;
-                    for (const [id, on] of wanted) {
-                        const actual = this.outputReadings.get(id);
-                        if (actual === Number(on)) continue;
-                        const state = actual === 0 ? 'Off' : actual === 1 ? 'On' : actual === undefined ? 'missing' : 'invalid (' + actual + ')';
-                        const mismatch = outputAction(id, on) + ' acknowledged · BDC reported ' + state;
-                        this.log.warn('Sol ' + name + ' ' + mismatch + ' ECU=0x40 request=' + bytes([0x22].concat(status)) + ' reply=' + bytes(read.reply));
-                        if (!firstMismatch) firstMismatch = mismatch;
-                        if (actual === 0 || actual === 1) this.suggestHeadlightRead = true;
-                    }
-                    if (firstMismatch) { this.note = firstMismatch; return; }
+                await side.sync(job, wanted, lamps);
+            }
+            if (job.cancelled || this.blocked()) return;
+            if (wanted !== job.wanted) continue;
+            const remaining = Math.min(...this.flmSides.map((side) => side.remaining()));
+            if (remaining <= 0) throw new Error('FLM2 lamp hold expired');
+            for (const id of job.flm) if (!wanted.has(id)) job.flm.delete(id);
+            job.confirmed = wanted;
+            this.changed();
+            if (wanted !== job.wanted) continue;
+            if (!wanted.size) { this.note = 'Lamp control returned to the vehicle'; return; }
+            await this.wait(job, Math.min(OUTPUT_CHECK_MS, remaining - RENEW_MS));
+        }
+    }
+
+    async releaseFlmOutputs() {
+        const issues = [];
+        for (const side of this.flmSides) {
+            const issue = await side.release();
+            if (issue) issues.push(issue);
+        }
+        return issues.join(' · ');
+    }
+
+    async holdOutputs(job) {
+        // Retry an uncertain FLM session before accepting another override, including a BDC one.
+        if (this.flmSides.some((side) => side.open)) {
+            const issue = await this.releaseFlmOutputs();
+            if (issue) { this.note = issue; return; }
+        }
+        if (job.cancelled) return;
+        if (!job.wanted.size && !job.owned.size) { this.note = 'Lamp control returned to the vehicle'; return; }
+        return this.inSession(job, async () => {
+            try {
+                await this.monitorOutputs(job);
+            } catch (error) {
+                if (!job.cancelled) {
+                    this.note = error.message + (job.flm.size ? ' · ' + KINDS[this.kind].name + ' NRC 0x13' : '');
+                    this.log.warn('Sol ' + this.note);
                 }
-                if (job.cancelled) return;
-                job.confirmed = wanted;
-                this.changed();
-                if (wanted !== job.wanted) continue;
-                if (!wanted.size) { this.note = 'Lamp control returned to the vehicle'; return; }
-                await this.wait(job, OUTPUT_CHECK_MS);
+            } finally {
+                job.finishing = true;
+                const issue = await this.releaseFlmOutputs();
+                if (issue) this.note = this.note ? this.note + ' · ' + issue : issue;
             }
         }, async () => {
-            for (const id of owned) {
-                if (await write(id, null, true)) this.unreleasedOutputs.delete(id);
-            }
+            for (const id of job.owned.keys()) await this.writeBodyOutput(job, id, null, true);
         });
     }
 
@@ -340,7 +430,7 @@ class Exterior extends EventEmitter {
             for (const [side, ecu] of [['Left', 0x43], ['Right', 0x44]]) {
                 if (job.cancelled) return;
                 const label = 'FLM02 ' + side;
-                const result = await exchange(this, ecu, 0x22, [0xd6, 0xdb], label);
+                const result = await exchange(this, ecu, 0x22, CHANNEL_STATUS, label);
                 if (job.cancelled) return;
                 const read = result.issue ? { summary: result.issue } : headlightReadout(result.reply, this.headlightSnapshots.get(ecu));
                 if (read.channels) {
@@ -601,7 +691,8 @@ class Exterior extends EventEmitter {
         if (blocked) return blocked;
         if (this.job && this.job.kind === 'outputs') {
             if (this.job.finishing) return 'Returning lamps to the vehicle';
-            return this.job.confirmed === this.job.wanted ? 'Selected lamp states confirmed' : 'Applying lamp settings';
+            const confirmed = this.job.confirmed === this.job.wanted && Array.from(this.job.flm).every((id) => this.outputMode(id) !== undefined);
+            return confirmed ? 'Selected lamp states confirmed' : 'Applying lamp settings';
         }
         if (this.functionJob) {
             const label = LABELS.get(this.job.name);

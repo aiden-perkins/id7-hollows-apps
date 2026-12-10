@@ -474,7 +474,7 @@ test('one press reads both getters, saves partial results, and labels a saved re
     };
     const app = await boot(t, { codings }), { ui, data } = app;
     assert.equal(tcReads, 0);
-    assert.equal(ui.rows()[0].title, 'Read vehicle');
+    assert.equal(ui.rows()[0].title, 'Control units');
     await ui.choose('Read vehicle');
     await waitFor(() => ui.info().includes('Saved in data/reports'), () => ui.info());
     assert.equal(navReads, 0);
@@ -638,4 +638,99 @@ test('saved reads from the earlier release open beside a damaged report without 
     await ui.expect('Saved vehicle read');
     assert.equal(ui.findRow('Navigation variant').detail, 'US (2)');
     assert.match(ui.info(), /identification was not recorded/);
+});
+
+test('Control units reads on selection, preserves Back, and explicitly reopens a saved read', async t => {
+    const { profilesFor } = require(path.join(root, 'coding-profiles'));
+    const { Library } = require(path.join(root, 'library'));
+    const mgu = { addr: 0x63, sgbd: '0F25B0' }, profile = profilesFor(mgu)[0];
+    const sent = [], sizes = new Map(profile.blocks.map(([did, length]) => [did, length]));
+    let short = false, hold = false, release;
+    const signals = {
+        hasNative: () => true, proxy: async () => ({ callMethod: reply, shutdown() {} }),
+        on: async (p, _, fn) => { p.emit = (addr, uds) => fn({ udsResponse: [0, 0, 0, 0, 0, 0, addr, 0, 0, ...uds] }); },
+        onAvailable: async (_, fn) => fn(true), call: (p, ...args) => p.callMethod(...args)
+    };
+    function reply(method, request) {
+        const proxy = this;
+        const addr = request.targetAddress, [hi, lo] = request.udsData, did = hi * 256 + lo;
+        assert.equal(method, 'sendTasuRequest'); assert.equal(request.serviceID, 0x22);
+        sent.push([addr, did]);
+        const respond = () => {
+            if (addr === 0xDF) {
+                assert.equal(did, 0xF150);
+                proxy.emit(0x10, [0x62, hi, lo, 15, 37, 240]);
+                proxy.emit(0x63, [0x62, hi, lo, 15, 37, 176]);
+                return;
+            }
+            assert.equal(addr, mgu.addr); assert.ok(sizes.has(did));
+            const block = did === profile.identityDid ? Buffer.from('0500003e52080a40', 'hex') :
+                Buffer.alloc(short && did === 0x3000 ? 1 : sizes.get(did), 0x17);
+            proxy.emit(addr, [0x62, hi, lo, ...block]);
+        };
+        if (hold && did === 0x3000) release = respond;
+        else setImmediate(respond);
+        return 'NO_ERROR';
+    }
+    const app = await boot(t, { signals }), { ui, data } = app;
+    // The named field and the vehicle values in this test are synthetic.
+    app.seed('', 'test.coding-map.json', JSON.stringify({ schema: 1, cafd: profile.cafd,
+        fields: [{ name: 'Palette', group: 'Display', subgroups: ['Theme'], address: 0x300000,
+            mask: 1, values: { 0: 'Dark', 1: 'Light' } }] }));
+    await importInbox(ui, '1 map');
+    await ui.choose('Control units');
+    await waitFor(() => ui.info().includes('2 control units'), () => ui.info());
+    assert.equal(ui.rows()[0].title, 'Head unit · HU_MGU');
+    await ui.choose('Head unit · HU_MGU');
+    await waitFor(() => ui.rows().some(r => r.title === 'CAFD 00003E52'), () => ui.info());
+    assert.deepEqual(sent, [[0xDF, 0xF150], [0x63, 0x3015]]);
+    await ui.choose('CAFD 00003E52');
+    await ui.expect('Coding data');
+    assert.match(ui.info(), /Vehicle read/);
+    await ui.choose('Display'); await ui.choose('Theme');
+    assert.equal(ui.findRow('Palette').detail, 'Light (0x01)');
+    await ui.choose('Palette');
+    assert.equal(ui.findRow('Dark').detail, '0x00');
+    for (let i = 0; i < 3; i++) await ui.hardwareBack();
+    await ui.choose('Unmapped data');
+    await ui.choose('Coding block 3000');
+    assert.equal(ui.state(), 'Hexadecimal data');
+    await ui.hardwareBack(); await ui.hardwareBack(); await ui.hardwareBack();
+    await ui.expect('Head unit · HU_MGU');
+    const lib = new Library(data), info = lib.list().files[0];
+    assert.equal(info.capture.addr, mgu.addr);
+    assert.equal(lib.open(info.id).headerCafd, profile.cafd);
+    short = true;
+    await ui.choose('CAFD 00003E52');
+    await waitFor(() => ui.info().includes('expected bytes'), () => ui.info());
+    assert.ok(ui.findRow('Retry read'));
+    assert.equal(lib.list().files.length, 1);
+    await ui.choose('Open saved read');
+    assert.match(ui.info(), /Saved vehicle read/);
+    await ui.hardwareBack();
+    short = false; hold = true;
+    await ui.choose('Retry read');
+    await waitFor(() => !!release, () => 'pending block');
+    await ui.hardwareBack();
+    const atCancel = sent.length;
+    release(); await tick(); await tick();
+    await ui.expect('Control units');
+    await ui.choose('BDC gateway');
+    assert.match(ui.info(), /No supported coding layout/);
+    assert.equal(sent.length, atCancel);
+    assert.equal(lib.list().files.length, 1);
+    app.stop();
+    const reopened = await boot(t, { dataDir: data });
+    await reopened.ui.choose('Control units');
+    await waitFor(() => reopened.ui.info().includes('Vehicle diagnostics unavailable'), () => reopened.ui.info());
+    await reopened.ui.choose('Head unit · HU_MGU');
+    await reopened.ui.choose('Open saved read');
+    assert.match(reopened.ui.info(), /Saved vehicle read/);
+    await reopened.ui.hardwareBack();
+    fs.unlinkSync(path.join(data, 'maps', profile.cafd + '.json'));
+    await reopened.ui.choose('Open saved read');
+    assert.match(reopened.ui.info(), /No field definitions/);
+    assert.equal(reopened.ui.findRow('Coding block 3000').detail, '151 bytes');
+    await reopened.ui.choose('Coding block 3000');
+    assert.equal(reopened.ui.findRow('0x300000').detail, '17 17 17');
 });

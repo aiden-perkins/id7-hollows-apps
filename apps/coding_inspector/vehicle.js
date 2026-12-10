@@ -32,7 +32,9 @@ function localCoding(ctx) {
     });
 }
 
-async function discover(ctx, stillOpen, onCancel) {
+// Each visible operation owns its read-only link. Back, loss of focus and the
+// deadline all close the send gate, including native sends still in the kit queue.
+async function withReader(ctx, stillOpen, onCancel, deadlineMs, operation) {
     const base = ctx.signals;
     if (ctx.preview || !base || !base.hasNative()) throw new Error('Vehicle diagnostics unavailable.');
     let closed = false, proxy, timer;
@@ -56,24 +58,21 @@ async function discover(ctx, stillOpen, onCancel) {
         }
     }, method, data, timeout);
     const link = new ReadOnlyDiag(signals, ctx.log);
-    async function scan() {
+    async function run() {
         await link.init();
         if (link.error || !link.ready) throw new Error(link.error || 'Diagnostic provider unavailable.');
         const until = Date.now() + 3500;
         while (isActive() && !link.available && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
         if (!isActive()) throw new Error('Scan closed');
         if (!link.available) throw new Error('The diagnostic provider did not announce availability.');
-        const replies = await link.discover({ idleMs: 1500, maxMs: 10000 });
-        if (!replies || !replies.size) throw new Error('No control units answered the identification request.');
-        return Array.from(replies, ([addr, sgbd]) => ({ addr, name: ECU[addr] || 'Control unit', sgbd }))
-            .sort((a, b) => a.addr - b.addr);
+        return operation(link, isActive);
     }
     try {
         const deadline = new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error('Identification timed out.')), 22000);
+            timer = setTimeout(() => reject(new Error('Vehicle read timed out.')), deadlineMs);
             if (onCancel) onCancel(() => reject(new Error('Scan closed')));
         });
-        return await Promise.race([scan(), deadline]);
+        return await Promise.race([run(), deadline]);
     } finally {
         clearTimeout(timer);
         closed = true;
@@ -82,4 +81,13 @@ async function discover(ctx, stillOpen, onCancel) {
     }
 }
 
-module.exports = { localCoding, discover };
+function discover(ctx, stillOpen, onCancel) {
+    return withReader(ctx, stillOpen, onCancel, 22000, async link => {
+        const replies = await link.discover({ idleMs: 1500, maxMs: 10000 });
+        if (!replies || !replies.size) throw new Error('No control units answered the identification request.');
+        return Array.from(replies, ([addr, sgbd]) => ({ addr, name: ECU[addr] || 'Control unit', sgbd }))
+            .sort((a, b) => a.addr - b.addr);
+    });
+}
+
+module.exports = { localCoding, discover, withReader };

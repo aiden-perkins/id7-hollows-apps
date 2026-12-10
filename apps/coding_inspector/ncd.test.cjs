@@ -277,3 +277,59 @@ test('saved draft selections survive restart and are isolated by both archive an
     lib.remove(first);
     assert.deepEqual(lib.list().files.map(f => f.id), [second]);
 });
+
+test('CAFD lookup verifies multiple candidates independently and a changed identity aborts capture', async () => {
+    const { profilesFor } = require(path.join(root, 'coding-profiles'));
+    const { readableProfiles, readNcd } = require(path.join(root, 'coding-read'));
+    const unit = { addr: 0x40, sgbd: '0F2680' }, candidates = profilesFor(unit);
+    assert(candidates.length > 2);
+    const identities = candidates.map(p => {
+        const [, number, ...version] = p.cafd.split('_');
+        return [5, ...Buffer.from(number, 'hex'), ...version.map(Number)];
+    });
+    const dids = [], link = { silent: () => false, read: async (addr, did) => {
+        assert.equal(addr, unit.addr);
+        dids.push(did);
+        const idx = candidates.findIndex(p => p.identityDid === did);
+        if (idx === 1) return [0x7F, 0x22, 0x31];
+        if (idx === 2) return [0x62, did >> 8, did & 255, 5, 0, 0, 0, 1, 1, 2, 3];
+        return [0x62, did >> 8, did & 255, ...identities[idx]];
+    } };
+    assert.deepEqual(await readableProfiles(link, { addr: unit.addr, sgbd: 'FFFFFF' }, () => true),
+        { matches: [], errors: [] });
+    assert.equal(dids.length, 0);
+    const result = await readableProfiles(link, unit, () => true);
+    assert.deepEqual(result.matches, candidates.filter((_, i) => i !== 1 && i !== 2));
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(dids, candidates.map(p => p.identityDid));
+    const p = candidates[0], sizes = new Map(p.blocks), identity = identities[0];
+    let seen = 0;
+    link.read = async (_, did) => {
+        const bytes = did === p.identityDid ? identity.slice() : Buffer.alloc(sizes.get(did));
+        if (did === p.identityDid && ++seen === 3) bytes[7] ^= 1;
+        return [0x62, did >> 8, did & 255, ...bytes];
+    };
+    await assert.rejects(readNcd(link, unit, p, () => true), /revision changed/);
+});
+
+test('optional NCD blocks may be absent only on an explicit out-of-range reply', async () => {
+    const { profilesFor } = require(path.join(root, 'coding-profiles'));
+    const { readNcd } = require(path.join(root, 'coding-read'));
+    const unit = { addr: 0x63, sgbd: '0F25B0' }, p = profilesFor(unit)[0], sizes = new Map(p.blocks);
+    const optional = p.blocks.find(group => group[2])[0];
+    let omitted = [0x7F, 0x22, 0x31];
+    const link = { read: async (_, did) => {
+        if (did === optional) return omitted;
+        const data = did === p.identityDid ? Buffer.from('0500003e52080a40', 'hex') : Buffer.alloc(sizes.get(did));
+        return [0x62, did >> 8, did & 255, ...data];
+    } };
+    const image = N.decode(await readNcd(link, unit, p, () => true));
+    assert.equal(image.headerCafd, p.cafd);
+    assert.deepEqual(N.read(image, optional * 256, 1), [null]);
+    omitted = null;
+    await assert.rejects(readNcd(link, unit, p, () => true), /timed out/);
+    omitted = [0x7F, 0x22, 0x33];
+    await assert.rejects(readNcd(link, unit, p, () => true), /refused/);
+    omitted = [0x62, 0x30, 0xFF, 0];
+    await assert.rejects(readNcd(link, unit, p, () => true), /unexpected response/);
+});

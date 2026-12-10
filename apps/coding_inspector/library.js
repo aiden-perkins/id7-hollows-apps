@@ -16,6 +16,14 @@ const eligible = (name) => /\.ncd$/i.test(name) || isMap(name);
 const safeName = (name) => typeof name === 'string' && name.length > 0 && name !== '.' &&
     name !== '..' && !/[\/\\\x00-\x1f\x7f]/.test(name);
 
+function captureOrigin(capture) {
+    if (!capture || !Number.isInteger(capture.addr) || capture.addr < 0 || capture.addr > 255 ||
+        typeof capture.sgbd !== 'string' || !/^[0-9A-F]{6}$/.test(capture.sgbd) ||
+        typeof capture.at !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(capture.at) ||
+        !Number.isFinite(Date.parse(capture.at))) throw new Error('Invalid vehicle capture identity.');
+    return 'Vehicle 0x' + N.hex(capture.addr) + ' · ' + capture.sgbd + ' · ' + capture.at;
+}
+
 function writeFile(file, pieces) {
     const fd = fs.openSync(file, 'wx', 0o600);
     try {
@@ -54,6 +62,7 @@ function cleanDirectory(dir) {
 
 class Library {
     constructor(dataDir) {
+        this.dataDir = dataDir;
         this.inbox = path.join(dataDir, 'inbox');
         this.library = path.join(dataDir, 'library');
         this.maps = path.join(dataDir, 'maps');
@@ -98,13 +107,24 @@ class Library {
             } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
             return { map };
         }
-        const image = N.decode(raw), sha256 = digest(raw);
         const origin = ['App inbox', entry.folder].filter(Boolean).join(' / ');
-        const id = digest(JSON.stringify([origin, entry.name, sha256]));
+        return this.archive(entry.name, raw, origin);
+    }
+
+    capture(unit, cafd, bytes) {
+        const capture = { addr: unit.addr, sgbd: unit.sgbd, at: new Date().toISOString() };
+        return this.archive(cafd + '.ncd', bytes, captureOrigin(capture), capture).info;
+    }
+
+    archive(name, raw, origin, capture) {
+        const image = N.decode(raw), sha256 = digest(raw), cafd = N.identity(name);
+        if (capture && (!cafd || image.headerCafd !== cafd)) throw new Error('Vehicle NCD header mismatch.');
+        const id = digest(JSON.stringify([origin, name, sha256]));
         const destination = path.join(this.library, id);
         if (fs.existsSync(destination)) return { info: this.open(id).info, duplicate: true };
-        const info = { id, name: entry.name, origin, sha256, cafd: N.identity(entry.name),
+        const info = { id, name, origin, sha256, cafd,
             imported: new Date().toISOString(), bytes: raw.length, format: image.format, payloadBytes: image.size };
+        if (capture) info.capture = capture;
         const tmp = directory(path.join(this.library, '.import-' + token()), true);
         try {
             writeFile(path.join(tmp, 'original.ncd'), [raw]);
@@ -126,6 +146,7 @@ class Library {
         const info = JSON.parse(readFile(path.join(dir, 'info.json'), 8192).toString('utf8'));
         if (!info || !safeName(info.name) || typeof info.origin !== 'string' || !archiveId.test(info.sha256) ||
             info.id !== id || digest(JSON.stringify([info.origin, info.name, info.sha256])) !== id ||
+            (info.capture !== undefined && (captureOrigin(info.capture) !== info.origin || !info.cafd || info.format !== 'srecord')) ||
             info.cafd !== N.identity(info.name) || !['srecord', 'opaque'].includes(info.format) ||
             !Number.isInteger(info.bytes) || info.bytes < 1 || info.bytes > N.MAX_FILE ||
             !Number.isInteger(info.payloadBytes) || info.payloadBytes < 1 || info.payloadBytes > info.bytes ||
@@ -159,6 +180,8 @@ class Library {
 
     mapFor(image) {
         if (!image.cafd || image.format !== 'srecord') return null;
+        if (image.headerCafd && image.headerCafd !== image.cafd)
+            throw new Error('NCD header and filename identify different CAFDs.');
         try {
             const raw = readFile(path.join(this.maps, image.cafd + '.json'), MAP_LIMIT);
             const map = Fields.parseMap(raw);
@@ -206,6 +229,21 @@ class Library {
 
     vehicleReports() {
         return fs.readdirSync(directory(this.reports)).filter(name => inventoryName.test(name)).sort().reverse();
+    }
+
+    rememberUnits(identification) {
+        const file = path.join(this.dataDir, 'control-units.json');
+        const tmp = path.join(this.dataDir, '.units-' + token());
+        try {
+            writeFile(tmp, [JSON.stringify(identification)]);
+            fs.renameSync(tmp, file);
+            syncDirectory(this.dataDir);
+        } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
+    }
+
+    lastUnits() {
+        try { return JSON.parse(readFile(path.join(this.dataDir, 'control-units.json'), 256 * 1024).toString('utf8')); }
+        catch (error) { if (error.code === 'ENOENT') return null; throw error; }
     }
 
     vehicleReport(name) {

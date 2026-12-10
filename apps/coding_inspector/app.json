@@ -1,8 +1,8 @@
 {
   "id": "coding_inspector",
   "title": "Coding Inspector",
-  "description": "Read and save the vehicle’s MGU settings and ECU inventory, compare local NCDs, and plan mapped setting changes",
-  "version": "0.3.0",
+  "description": "Browse control units, read supported CAFDs and explore their coding data, compare NCDs, and plan mapped setting changes",
+  "version": "0.4.0",
   "vendor": "custom",
   "loggingId": "OACI",
   "config": { "settingsPreferencesOnly": true },
@@ -10,7 +10,7 @@
   "maxDiskUsage": 134217728,
   "signals": {
     "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
-      "_optional": "On-demand control unit identification",
+      "_optional": "On-demand control unit identification and read-only coding data",
       "_instances": "SystemFunctionsInternalTasuInst1",
       "_methods": ["sendTasuRequest"],
       "_broadcasts": ["sendTasuResponse"]

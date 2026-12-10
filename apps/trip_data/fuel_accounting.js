@@ -11,8 +11,8 @@ function valid(span, now) {
         Number.isFinite(span.startGph) && span.startGph >= 0 && Number.isFinite(span.endGph) && span.endGph >= 0;
 }
 
-function newLedger(stats, segmentStartMs) {
-    const state = { parts: [], primary: [], counter: [], window: [], segmentStartMs };
+function newLedger(stats, segmentStartMs, version) {
+    const state = { parts: [], primary: [], counter: [], window: [], segmentStartMs, version };
     ledgers.set(stats, state);
     return state;
 }
@@ -20,7 +20,10 @@ function newLedger(stats, segmentStartMs) {
 function addEvidence(state, row) {
     if (!Array.isArray(row.fuelIntervals)) return;
     for (const span of row.fuelIntervals) {
-        if (!valid(span, row.recordedMs) || span.startMs < state.segmentStartMs) continue;
+        if (!valid(span, row.recordedMs) || span.endMs <= state.segmentStartMs) continue;
+        // v5 dropped the entire measurement if it began before the first recorder tick.
+        // applyPart clips both rates and speed to the actual overlap with this segment.
+        if (state.version === 5 && span.startMs < state.segmentStartMs) continue;
         const list = span.source === COUNTER_SOURCE ? state.counter : state.primary;
         const last = list[list.length - 1];
         if (!last || span.startMs >= last.endMs) list.push(span);
@@ -57,7 +60,11 @@ function applyPart(stats, state, part, rolling) {
         if (!span) { if (rolling) rolling.length = 0; continue; }
         const gphA = rateAt(span, startMs), gphB = rateAt(span, endMs);
         const gallons = (gphA + gphB) * 0.5 * dt / HOUR;
-        if (!stats.fuelBySource[span.source]) stats.fuelBySource[span.source] = { gallons: 0, durationMs: 0 };
+        if (!stats.fuelBySource[span.source]) {
+            const entry = { gallons: 0, durationMs: 0 };
+            if (state.version >= 6) Object.assign(entry, { matchedMiles: 0, matchedGallons: 0, matchedMs: 0 });
+            stats.fuelBySource[span.source] = entry;
+        }
         const source = stats.fuelBySource[span.source];
         source.gallons += gallons; source.durationMs += dt;
         for (const b of targets) { b.fuelGallons += gallons; b.fuelMs += dt; }
@@ -65,6 +72,7 @@ function applyPart(stats, state, part, rolling) {
         const mphA = speedAt(startMs), mphB = speedAt(endMs);
         const miles = (mphA + mphB) * 0.5 * dt / HOUR;
         for (const b of targets) { b.matchedMiles += miles; b.matchedGallons += gallons; b.matchedMs += dt; }
+        if (state.version >= 6) { source.matchedMiles += miles; source.matchedGallons += gallons; source.matchedMs += dt; }
         if (Math.max(mphA, mphB) > part.movingMph) stats.matchedMovement = true;
         if (rolling) {
             const last = rolling[rolling.length - 1];
@@ -119,11 +127,11 @@ function accountFuel(stats, previous, row, policy, part) {
         // break. Never assign the gap itself to speed, fuel or a gear.
         if (state && previous && previous.segment === row.segment && !row.gapBefore) addEvidence(state, row);
         const points = state ? settle(stats, state, Infinity, windowMs) : [];
-        newLedger(stats, row.recordedMs);
+        newLedger(stats, row.recordedMs, policy.calculationVersion);
         points.push({ recordedMs: row.recordedMs, elapsedMs: row.elapsedMs, distance: null, windowMs: 0, mpg: null });
         return points;
     }
-    const current = state || newLedger(stats, part.startMs);
+    const current = state || newLedger(stats, part.startMs, policy.calculationVersion);
     addEvidence(current, row);
     current.parts.push(part);
     return settle(stats, current, row.recordedMs - policy.fuelSettleMs, windowMs);

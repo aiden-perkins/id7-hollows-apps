@@ -229,7 +229,7 @@ function acceptCurrent(stats, previous, row, policy) {
         if (policy.calculationVersion === 4) stats.economyWindow = [];
         if (dt > 0) { stats.gears.unknown.durationMs += dt; stats.bands[stats.bands.length - 1].durationMs += dt; }
         if (policy.calculationVersion === 2) gpsDistance(stats, previous, row, policy, null, false);
-        const fuelPoints = policy.calculationVersion === 5 ? accountFuel(stats, previous, row, policy, null) : null;
+        const fuelPoints = policy.calculationVersion >= 5 ? accountFuel(stats, previous, row, policy, null) : null;
         return { distance: null, fuel: null, fuelPoints, dt, continuous: false, distanceMs: 0, distanceStartMs: null, distanceEndMs: null, distanceIntervals: [] };
     }
     const speedOK = paired(old.speed, values.speed);
@@ -306,7 +306,7 @@ function acceptCurrent(stats, previous, row, policy) {
     }
     let mpg = null;
     let fuelPoints = null;
-    if (policy.calculationVersion === 5) {
+    if (policy.calculationVersion >= 5) {
         const beforeGallons = stats.fuelGallons, beforeMs = stats.fuelMs;
         fuelPoints = accountFuel(stats, previous, row, policy, { startMs: previous.recordedMs, endMs: row.recordedMs,
             elapsedMs: row.elapsedMs, gear, band, speedA: speedOK ? old.speed.value : null,
@@ -336,11 +336,11 @@ function acceptCurrent(stats, previous, row, policy) {
 }
 function accept(stats, previous, row, policy) {
     if (policy.calculationVersion === 1) return acceptLegacy(stats, previous, row, policy);
-    if ([2, 3, 4, 5].includes(policy.calculationVersion)) return acceptCurrent(stats, previous, row, policy);
+    if ([2, 3, 4, 5, 6].includes(policy.calculationVersion)) return acceptCurrent(stats, previous, row, policy);
     throw new Error('Unsupported calculation policy');
 }
 function policy(settings) {
-    return { calculationVersion: 5, sampleMs: SAMPLE_MS, movingMph: 1,
+    return { calculationVersion: 6, sampleMs: SAMPLE_MS, movingMph: 1,
         maxIntervalMs: 5000, altitudeThresholdFt: ALTITUDE_DEADBAND_FT,
         speedBands: settings.speedBands.slice(), rollingMpgSeconds: 60, fuelSettleMs: SETTLE_MS,
         distance: 'Trapezoidal integration of live Vehicle2.statusCarSpeed2 in mph over bounded monotonic sample intervals, as upstream trip computers integrate vehicle speed. GPS is not required for distance.',
@@ -348,7 +348,7 @@ function policy(settings) {
         distanceAllocation: 'Each accepted interval belongs to the previous connected gear and the trapezoidal-mean speed band. Moving distance integrates only the above-1-mph portion of the interval. MPG uses only intervals with both speed distance and measured fuel coverage.',
         speedBandsRule: 'Each bounded app interval uses its trapezoidal-mean vehicle-speed band; unknown speed has its own bucket. Distance and coverage use exactly the same accepted speed intervals.',
         fuel: 'Integrate each bank at its own diagnostic receipt times and sum the overlapping spans, or integrate the whole-engine OBD rate. Apply calibrated injection-counter increments only to uncovered time. Units are US gallons.',
-        fuelTiming: 'Same-source diagnostic readings bracket at most three seconds. Counter deltas require a clean calibrated window. Zero flow counts as coverage. Intervals with neither source have unknown consumption.',
+        fuelTiming: 'Same-source diagnostic readings bracket at most three seconds. Counter deltas require a clean calibrated window. Count only the portion of a measured span inside a continuous recording segment, including measured zero flow. Missing fuel is unknown.',
         fuelAllocation: 'Fuel belongs to the previous connected gear and mean-speed band, or their unknown buckets. Matched miles, gallons and duration require both fuel and speed coverage for the identical interval; unmatched fuel remains in the observed fuel total.',
         fuelEconomy: 'Show rolling MPG after a full continuous minute of matched miles and gallons. Gaps and source or epoch changes restart the window. Speeds and flow are integrated at the exact window boundaries.',
         context: 'First and last live odometer (miles) and tank (US gallons) values retain their sources as optional context only. Neither tank differences nor odometer differences derive consumption or trip distance.',

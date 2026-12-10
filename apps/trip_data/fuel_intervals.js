@@ -15,7 +15,7 @@ function rateAt(span, at) {
 class FuelMeasurements {
     constructor(origin) {
         this.origin = origin;
-        this.ready = []; this.failures = []; this.counterWarmup = [];
+        this.ready = []; this.readings = []; this.failures = []; this.counterWarmup = [];
         this.counterEpoch = 0; this.diagnosticEpoch = 0;
         this.breakDiagnostic();
     }
@@ -25,13 +25,17 @@ class FuelMeasurements {
         this.banks = [[], []];
     }
     breakCounter() { this.counterEpoch++; this.counterWarmup = []; }
-    diagnostic(source, points) {
+    diagnostic(source, points, identity) {
         if (source !== this.diagnosticSource || this.previous && points.some((point, i) => {
             const dt = point.at - this.previous[i].at;
             return dt <= 0 || dt > FRESH_MS;
         })) this.breakDiagnostic();
         const previous = this.previous;
         this.previous = points; this.diagnosticSource = source;
+        // A slow recorder tick may see several accepted replies. Retain each original
+        // count and bank receipt time once so an export can independently decode it.
+        this.readings.push({ source, epoch: this.diagnosticEpoch, identity,
+            points: points.map((p) => ({ ecu: p.ecu, raw: p.raw, atMs: p.at - this.origin })) });
         if (!previous) return;
         const spans = points.map((point, i) => ({
             startMs: previous[i].at - this.origin, endMs: point.at - this.origin,
@@ -63,6 +67,7 @@ class FuelMeasurements {
     drain(row) {
         row.fuelIntervals = this.ready;
         this.ready = [];
+        if (this.readings.length) { row.fuelReadings = this.readings; this.readings = []; }
         if (this.failures.length) { row.fuelFailures = this.failures; this.failures = []; }
     }
 }

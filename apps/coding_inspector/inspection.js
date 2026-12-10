@@ -27,6 +27,7 @@ class Inspection {
             row(title + ' bytes', N.byteText(N.read(image, field.at, field.width))));
         show(before, after ? 'Baseline' : 'Value');
         if (after) show(after, 'Comparison');
+        else for (const number of Object.keys(field.values)) details.push(row(field.values[number], '0x' + N.hex(Number(number))));
         this.nav.push(() => menu(field.name, field.group, details));
     }
 
