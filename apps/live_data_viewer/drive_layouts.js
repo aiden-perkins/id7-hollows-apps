@@ -99,11 +99,7 @@ function wheelReport(cv, t, vm, box) {
     const damperWidth = Math.round(widthsPx[5] - 4), damperHeight = Math.round(step - 12);
     ['Wheel', 'PSI', '°F', 'MPH', 'Steer °'].forEach((value, i) =>
         text(cv, value, centers[i], b.y + 16, widthsPx[i], 17, t.dim, center));
-    let front = physical(vm, 'frontAxleNative', 'deg');
-    if (!front.live) {
-        const diag = physical(vm, 'frontAxle', 'deg');
-        if (diag.live || front.value === null) front = diag;
-    }
+    const front = physical(vm, 'frontAxleNative', 'deg');
     const rear = physical(vm, 'rearAxle', 'deg');
     ['FLH', 'FRH', 'RLH', 'RRH'].forEach((wheel, i) => {
         const y = b.y + 23 + step * (i + 0.5), angle = i < 2 ? front : rear;

@@ -7,14 +7,18 @@ const { M850I_CALIBRATION, matchesSoftware, calibrationIds } = require('./dme_id
 const calibrationFamilies = new Map([
     [M850I_CALIBRATION, 'N63T3'], ['R4C9F4P03', 'B58'], ['F4C9L8R02', 'S58'],
 ]);
-function calibrationFamily(reply) {
-    const families = new Set(calibrationIds(reply).map((id) => calibrationFamilies.get(id)).filter(Boolean));
-    return families.size === 1 ? families.values().next().value : null;
+function calibrationIdentity(reply, allowProfile) {
+    const ids = calibrationIds(reply);
+    const families = new Set(ids.map((id) => calibrationFamilies.get(id)).filter(Boolean));
+    if (families.size !== 1) return null;
+    const rom = allowProfile && ids.includes(M850I_CALIBRATION) ? M850I_CALIBRATION : null;
+    return { family: families.values().next().value, rom };
 }
 const engineIdReads = [
-    { name: 'DME software ID', sid: 0x22, data: [0xF1, 0x01], family: (uds) => matchesSoftware(uds.slice(3)) ? 'N63T3' : null },
-    { name: 'DME calibration ID', sid: 0x09, data: [0x04], family: calibrationFamily },
+    { name: 'DME software ID', sid: 0x22, data: [0xF1, 0x01] },
+    { name: 'DME calibration ID', sid: 0x09, data: [0x04] },
 ];
+const CAL_ID_FALLBACK_NRCS = [0x11, 0x12, 0x31];
 
 // Recovered from Mobile_amd64.dll, SHA-256 recorded in bm3_catalog.js:
 // 18103d2e0: address/size; 181049c20..18104a700: 2C/22; 18103e5a0: RAM endianness.
@@ -97,12 +101,22 @@ function correctionEntries(definitions, allowSixSlots) {
     return LOCAL_CYLINDERS.map((id, index) => ({ id,
         d: Object.assign({}, d, { pid: (start + index * d.bytes).toString(16) }) }));
 }
+function supportsArrayRead(bank, entries) {
+    return bank.rom === M850I_CALIBRATION && entries.length === LOCAL_CYLINDERS.length &&
+        entries[0].d.m.arraySize === 6 && entries.every(({ id }, i) => id === LOCAL_CYLINDERS[i]);
+}
+function sizeRefused(error) {
+    return error.kind === 'budget' || (error.kind === 'nrc' && [0x13, 0x14, 0x31].includes(error.nrc));
+}
+function wrongReplyWidth(error) {
+    return error.kind === 'payload' && error.actualLength !== undefined && error.actualLength !== error.expectedLength;
+}
 
 class StatusTiming {
     constructor(ctx, diagnostic, changed, onValidSample, onEngineFamily) {
         this.ctx = ctx; this.diagnostic = diagnostic; this.changed = changed; this.onValidSample = onValidSample;
         this.onEngineFamily = onEngineFamily;
-        this.run = null; this.task = null; this.timingEngine = null;
+        this.run = null; this.task = null;
         this.identities = new Map(); this.uncertainSlots = new Map();
         this.banks = [0x12, 0x13].map((target) => ({ target, timingPeaks: {}, timingRom: null }));
         this._resetBanks();
@@ -142,10 +156,10 @@ class StatusTiming {
     cylinderTiming(cylinder, now) {
         // Cylinders 1–4 and 5–8 use slots 1–4 on their respective DMEs.
         const bank = this.banks[cylinder <= 4 ? 0 : 1], id = LOCAL_CYLINDERS[(cylinder - 1) % 4];
-        if (!bank.rom || bank.rom !== bank.timingRom) return { peak: null, fresh: false };
+        if (!bank.rom || bank.rom !== bank.timingRom) return { current: null, peak: null, fresh: false };
         const peak = bank.timingPeaks[id], sample = bank.samples[id];
-        const fresh = this.run && this.run.active && timingFresh(sample, now);
-        return { peak: Number.isFinite(peak) ? peak : null, fresh: !!fresh };
+        const fresh = !!(this.run && this.run.active && timingFresh(sample, now));
+        return { current: fresh ? sample.value : null, peak: Number.isFinite(peak) ? peak : null, fresh };
     }
     _issue(bank, key, error, retry) {
         if (!error) {
@@ -264,15 +278,12 @@ class StatusTiming {
             }
         }
     }
-    async _define(session, bank, did, entries, phase, marker = false) {
+    async _define(session, bank, did, ranges, phase, marker = false) {
         const identifier = /^[0-9a-f]{1,8}$/i;
-        if (entries.some(({ d }) => !identifier.test(d.pid))) throw fault('Invalid measurement identifier', 'catalog', phase);
+        if (ranges.some((d) => !identifier.test(d.pid))) throw fault('Invalid measurement identifier', 'catalog', phase);
         const data = [2].concat(word(did), [0x24]);
-        entries.forEach(({ d }) => {
-            const id = parseInt(d.pid, 16);
-            data.push(...address(id), ...word(d.bytes));
-        });
-        if (data.length > 240 || entries.reduce((sum, entry) => sum + entry.d.bytes, 0) > (marker ? ROM_MARKER_BYTES : 96)) {
+        for (const { pid, bytes } of ranges) data.push(...address(parseInt(pid, 16)), ...word(bytes));
+        if (data.length > 240 || ranges.reduce((sum, d) => sum + d.bytes, 0) > (marker ? ROM_MARKER_BYTES : 96)) {
             throw fault('Group exceeds payload budget', 'budget', phase);
         }
         try {
@@ -292,7 +303,7 @@ class StatusTiming {
         const readPhase = 'Read ' + label;
         let dynamicError;
         try {
-            await this._define(session, bank, did, [{ d: { pid, bytes: ROM_MARKER_BYTES } }], 'Define ' + label, true);
+            await this._define(session, bank, did, [{ pid, bytes: ROM_MARKER_BYTES }], 'Define ' + label, true);
             const { uds } = await this._request(session, bank, readPhase, 0x22, word(did), { length: ROM_MARKER_BYTES + 3 });
             return Buffer.from(uds.slice(3)).toString('latin1');
         } catch (error) {
@@ -315,9 +326,9 @@ class StatusTiming {
             bank.issues.delete(label);
         }
     }
-    async _identifyRom(session, bank) {
+    async _identifyRom(session, bank, engine) {
         const cached = this.identities.get(bank.target);
-        if (cached && cached.connection === session.connection && cached.engine === session.engine) return cached.rom;
+        if (cached && cached.connection === session.connection && cached.engine === engine) return cached.rom;
         let rom = customRom(await this._readRomMarker(session, bank, true));
         if (!rom) {
             const stock = await this._readRomMarker(session, bank, false);
@@ -325,7 +336,7 @@ class StatusTiming {
             if (keys.length !== 1) throw fault('No unique supported stock ROM', 'catalog', 'Parse ROM');
             rom = keys[0];
         }
-        if (this._active(session)) this.identities.set(bank.target, { connection: session.connection, engine: session.engine, rom });
+        if (this._active(session)) this.identities.set(bank.target, { connection: session.connection, engine, rom });
         return rom;
     }
     async _setup(session, bank, key, prepare) {
@@ -344,30 +355,33 @@ class StatusTiming {
         }
         return null;
     }
-    async _selectRamGroup(session, bank, candidates, name) {
+    async _selectRamGroup(session, bank, entries, name, arrayFirst = false) {
+        const first = { entries, fullArray: arrayFirst }, candidates = [first];
         while (candidates.length && this._active(session)) {
-            const entries = candidates.shift();
-            const did = await this._vacant(session, bank, RAM_DIDS, 'Find slot for ' + name);
+            const candidate = candidates.shift(), part = candidate.entries;
+            const label = candidate.fullArray ? name + ' array' : name;
+            const did = await this._vacant(session, bank, RAM_DIDS, 'Find slot for ' + label);
             try {
-                return await this._install(session, bank, did, entries, name);
+                return await this._install(session, bank, did, part, label, candidate.fullArray);
             } catch (error) {
                 if (!this._active(session)) return null;
-                // Isolate an entry or a group-size limit after an explicit length/range
-                // refusal. Access denials and ambiguous writes never trigger splitting.
-                if (error.kind !== 'budget' && ![0x13, 0x31].includes(error.nrc)) throw error;
-                this._issue(bank, name, error, false);
-                if (entries.length === 1) this._reason(bank, entries[0].id, 'unsupported', error.message);
+                const tryArray = candidate === first && !candidate.fullArray && supportsArrayRead(bank, part);
+                const wrongReadWidth = error.phase === 'Verify ' + label && wrongReplyWidth(error);
+                if (!sizeRefused(error) && !(wrongReadWidth && (tryArray || candidate.fullArray))) throw error;
+                this._issue(bank, label, error, false);
+                if (tryArray) candidates.unshift({ entries: part, fullArray: true });
+                else if (part.length === 1) this._reason(bank, part[0].id, 'unsupported', error.message);
                 else {
-                    const mid = Math.ceil(entries.length / 2);
-                    candidates.unshift(entries.slice(0, mid), entries.slice(mid));
+                    const mid = Math.ceil(part.length / 2);
+                    candidates.unshift({ entries: part.slice(0, mid) }, { entries: part.slice(mid) });
                 }
             }
         }
         return null;
     }
-    async _ram(session, bank) {
+    async _ram(session, bank, engine, profileRom, arrayFirst = false) {
         const start = await this._setup(session, bank, 'ram', async () => {
-            const rom = await this._identifyRom(session, bank);
+            const rom = profileRom || await this._identifyRom(session, bank, engine);
             if (!this._active(session)) return null;
             if (bank.rom !== rom) {
                 bank.rom = rom;
@@ -378,9 +392,9 @@ class StatusTiming {
                 bank.timingRom = bank.rom; bank.timingPeaks = {};
             }
             const definitions = catalog.roms[rom].map((id) => catalog.definitions[id]);
-            const entries = correctionEntries(definitions, session.engine === 'N63T3');
+            const entries = correctionEntries(definitions, engine === 'N63T3');
             if (!entries.length) throw fault('No verified correction slot layout for this ROM and engine', 'catalog', 'Select timing corrections');
-            const group = await this._selectRamGroup(session, bank, [entries], 'RAM seed');
+            const group = await this._selectRamGroup(session, bank, entries, 'RAM seed', arrayFirst && supportsArrayRead(bank, entries));
             if (!group) throw fault('DME refused the available RAM entries', 'catalog', 'Verify RAM seed');
             const remaining = entries.filter((entry) => !group.entries.includes(entry) &&
                 (!bank.reasons[entry.id] || bank.reasons[entry.id].kind !== 'unsupported'));
@@ -389,11 +403,12 @@ class StatusTiming {
         if (!start) return;
         const poll = this._serve(session, bank, start.group);
         const expand = start.remaining.length ? this._expand(session, bank, start.remaining) : null;
-        await Promise.all([poll, expand]);
+        const [retryArray] = await Promise.all([poll, expand]);
+        return retryArray;
     }
     async _expand(session, bank, entries) {
         const group = await this._setup(session, bank, 'expansion', async () => {
-            const accepted = await this._selectRamGroup(session, bank, [entries], 'RAM expansion');
+            const accepted = await this._selectRamGroup(session, bank, entries, 'RAM expansion');
             if (!accepted) throw fault('DME refused the remaining RAM entries', 'catalog', 'Verify RAM expansion');
             entries.filter((entry) => !accepted.entries.includes(entry) && !bank.reasons[entry.id]).forEach((entry) => {
                 this._reason(bank, entry.id, 'unsupported', 'Group was reduced after rejection; no additional verified slot');
@@ -402,17 +417,21 @@ class StatusTiming {
         });
         if (group) await this._serve(session, bank, group);
     }
-    async _install(session, bank, did, entries, name) {
-        const group = { did, entries, name, bytes: entries.reduce((n, entry) => n + entry.d.bytes, 0),
+    async _install(session, bank, did, entries, name, fullArray = false) {
+        // The Telemetry array occupies six words on the wire. Only its first four
+        // slots have cylinder readings on this bank.
+        const base = entries[0].d;
+        const ranges = fullArray ? [{ pid: base.pid, bytes: base.bytes * base.m.arraySize }] : entries.map(({ d }) => d);
+        const group = { did, entries, name, fullArray, bytes: ranges.reduce((n, range) => n + range.bytes, 0),
             lastAt: 0, failures: 0 };
-        await this._define(session, bank, did, entries, 'Define ' + name);
+        await this._define(session, bank, did, ranges, 'Define ' + name);
         try {
             const reply = await this._readGroup(session, bank, group, 'Verify ' + name, SETUP_DEADLINE_MS);
             if (!this._active(session)) throw fault('Acquisition stopped', 'cancelled', 'Verify ' + name);
             this._publish(bank, group, reply.uds, reply.receivedAt);
             this._issue(bank, name, null);
-            this.ctx.log.info('Car Status DME 0x' + hex(bank.target) + ' / ' + (bank.rom || session.engine) +
-                ' / verified ' + name + ' ' + hex(did, 4) + ' (' + entries.length + ' channels, ' + group.bytes + ' bytes)');
+            this.ctx.log.info('Car Status DME 0x' + hex(bank.target) + ' / ' + bank.rom +
+                ' / verified ' + name + ' ' + hex(did, 4) + ' layout (' + entries.length + ' channels, ' + group.bytes + ' bytes)');
             return group;
         } catch (error) {
             if (error.kind === 'payload') this._quarantine(session, bank, did);
@@ -434,22 +453,20 @@ class StatusTiming {
         let offset = 3, redraw = false;
         for (const { id, d } of group.entries) {
             const value = rawValue(uds, offset, d);
-            const wasFresh = timingFresh(bank.samples[id], now), priorPeak = bank.timingPeaks[id];
+            const previous = bank.samples[id], wasFresh = timingFresh(previous, now);
             offset += d.bytes;
-            if (!Number.isFinite(value)) {
+            if (!Number.isFinite(value) || Math.abs(value) > 90) {
                 delete bank.samples[id];
                 if (wasFresh) redraw = true;
-                this._reason(bank, id, 'unsupported', 'Invalid timing correction conversion');
+                this._reason(bank, id, 'invalid', 'Timing correction outside the valid degree range');
                 continue;
             }
             bank.samples[id] = { value, expiresAt };
             delete bank.reasons[id];
-            if (Math.abs(value) <= 90) {
-                bank.timingPeaks[id] = Math.max(bank.timingPeaks[id] || 0, Math.abs(value));
-                if (this.onValidSample) this.onValidSample('timingCorrection' + (bank.target === 0x12 ? id : id + 4),
-                    now, value, bank, d.pid);
-            }
-            if (priorPeak !== bank.timingPeaks[id] || wasFresh !== timingFresh(bank.samples[id], now)) redraw = true;
+            bank.timingPeaks[id] = Math.max(bank.timingPeaks[id] || 0, Math.abs(value));
+            if (this.onValidSample) this.onValidSample('timingCorrection' + (bank.target === 0x12 ? id : id + 4),
+                now, value, bank, d.pid);
+            if (!wasFresh || previous.value !== value) redraw = true;
         }
         if (redraw) this.changed();
     }
@@ -477,7 +494,8 @@ class StatusTiming {
                         });
                         if (error.kind === 'payload') this._quarantine(session, bank, group.did);
                         this.identities.delete(bank.target);
-                        break;
+                        return !group.fullArray && supportsArrayRead(bank, group.entries) &&
+                            (sizeRefused(error) || wrongReplyWidth(error));
                     }
                     group.retryAt = Date.now() + retryDelay(++group.failures, error);
                 }
@@ -487,34 +505,56 @@ class StatusTiming {
             this.changed();
         }
     }
-    async _detectEngine(session) {
-        const master = this.banks[0];
-        let reads = engineIdReads, delay = 5000;
+    async _detectEngine(session, bank) {
+        let reads = engineIdReads, delay = 5000, calibration = null, allowCalIdProfile = false;
         while (this._active(session)) {
             const retry = [];
             for (const read of reads) {
-                if (!this._active(session)) return null;
+                if (!this._active(session) || (bank !== this.banks[0] && session.singleBank)) return null;
                 try {
-                    const { uds } = await this._request(session, master, read.name, read.sid, read.data,
+                    const { uds } = await this._request(session, bank, read.name, read.sid, read.data,
                         { timeoutMs: POLL_DEADLINE_MS, engineIdentification: true });
                     if (!this._active(session)) return null;
-                    this._issue(master, read.name, null);
-                    const family = read.family(uds);
-                    if (family) return family;
+                    this._issue(bank, read.name, null);
+                    if (read.sid === 0x09) calibration = uds;
+                    else if (matchesSoftware(uds.slice(3))) return { family: 'N63T3', rom: M850I_CALIBRATION };
                 } catch (error) {
                     if (!this._active(session)) return null;
+                    if (read.sid === 0x22) allowCalIdProfile = CAL_ID_FALLBACK_NRCS.includes(error.nrc);
                     const transient = retryable(error) || ['send', 'transport'].includes(error.kind);
-                    this._issue(master, read.name, error, transient);
+                    this._issue(bank, read.name, error, transient);
                     if (transient) retry.push(read);
                 }
             }
-            if (!retry.length) return null;
-            // The DME can still be waking up. Only retry reads that failed transiently.
+            // A CALID can identify an engine family. As in Telemetry it selects the
+            // M850i RAM profile only if this DME explicitly doesn't support F101.
+            const identity = calibration && calibrationIdentity(calibration, allowCalIdProfile);
+            if (!retry.length || (identity && identity.family !== 'N63T3')) return identity;
             reads = retry;
             await this._wait(session.run, delay);
             delay = Math.min(delay * 2, 60000);
         }
         return null;
+    }
+    async _runBank(session, bank, primaryIdentity) {
+        const primary = bank === this.banks[0];
+        const identity = await (primary ? primaryIdentity : this._detectEngine(session, bank));
+        if (!this._active(session)) return;
+        // A matching bank can start sampling while its peer is still identifying.
+        // For other ROMs retain the existing V8 family gate and bank-local marker read.
+        const vehicle = identity || await primaryIdentity;
+        if (!this._active(session)) return;
+        const engine = vehicle && vehicle.family;
+        const supported = /^[NS]63/.test(engine) && Object.prototype.hasOwnProperty.call(catalog.engines, engine);
+        if (primary) {
+            session.singleBank = !!engine && !supported;
+            this.ctx.log.info('Car Status engine family: ' + (engine || 'unrecognized'));
+            this.onEngineFamily(engine);
+        }
+        if (!supported) { bank.timingPeaks = {}; bank.timingRom = null; return; }
+        const profileRom = identity && identity.rom;
+        const retryArray = await this._ram(session, bank, engine, profileRom);
+        if (retryArray && this._active(session)) await this._ram(session, bank, engine, profileRom, true);
     }
     async _run(run) {
         if (this.ctx.preview || !this.ctx.signals.hasNative()) throw new Error('Vehicle diagnostic transport unavailable');
@@ -532,22 +572,11 @@ class StatusTiming {
         try {
             while (run.active) {
                 if (!run.connection) { await this._wait(run, Infinity); continue; }
-                const session = { run, connection: run.connection, owned: new Map() };
+                const session = { run, connection: run.connection, owned: new Map(), singleBank: false };
                 this._resetBanks();
-                session.engine = await this._detectEngine(session);
-                if (!this._active(session)) continue;
-                this.ctx.log.info('Car Status engine family: ' + (session.engine || 'unrecognized'));
-                if (this.timingEngine !== session.engine) {
-                    this.timingEngine = session.engine;
-                    this.banks.forEach((bank) => { bank.timingPeaks = {}; bank.timingRom = null; });
-                }
-                this.onEngineFamily(session.engine);
-                if (!/^[NS]63/.test(session.engine) || !Object.prototype.hasOwnProperty.call(catalog.engines, session.engine)) {
-                    if (this._active(session)) await this._wait(run, Infinity);
-                    continue;
-                }
+                const primaryIdentity = this._detectEngine(session, this.banks[0]);
                 const work = this.banks.map((bank) =>
-                    this._ram(session, bank).catch((error) => this._issue(bank, 'ram', error, false)));
+                    this._runBank(session, bank, primaryIdentity).catch((error) => this._issue(bank, 'ram', error, false)));
                 try {
                     await Promise.all(work);
                 } finally {

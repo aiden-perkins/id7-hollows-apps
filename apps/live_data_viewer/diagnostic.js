@@ -99,7 +99,6 @@ class DiagnosticServices {
                 if (d.batchPressure) group.batchPressure = true;
                 if (d.id === 'statusAmbientPressure') group.reference = true;
                 if (d.refreshPriority) group.refreshPriority = true;
-                if (d.id === 'boostAbsolute' || d.id === 'barometricPressure') group.boost = true;
                 group.entries.push({ d, config: c });
             } catch (error) { this.model.transport(D.sourceKey(d), d.field, 'error', error.message); }
         });
@@ -424,11 +423,10 @@ class DiagnosticServices {
             return;
         }
         if (this.pending.size >= (this.liveGauges ? this.readWindow : 1)) return;
-        const needBoost = this.groups.length && this.model.boostFromDme();
         let nextAt = Infinity;
         const groups = this.groups.filter((group) => {
             if (this.pending.has(group.target)) return false;
-            const wanted = (!group.boost || needBoost) && group.entries.some(({ d }) =>
+            const wanted = group.entries.some(({ d }) =>
                 !d.fallbackFor || this.model.state(this.model.definitions[d.fallbackFor], d.fallbackMaxAgeMs).state !== 'live');
             if (!wanted) {
                 // A primary notification can go quiet. In-flight ECUs have their

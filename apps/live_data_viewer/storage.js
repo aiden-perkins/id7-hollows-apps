@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const boostSources = ['boostFes', 'boostDme'];
+const boostSources = ['boostFes'];
 function normalizeSettings(values) {
     if (values.section !== 'fuel') {
         values.section = ['status', 'temperatures', 'health'].includes(values.section) ? 'status' : 'driving';
@@ -36,8 +36,7 @@ class Storage {
     rememberBoost(id) {
         if (this.blocked) return Promise.reject(new Error(this.error));
         if (!boostSources.includes(id)) return Promise.reject(new Error('Unknown boost source'));
-        // Confirmation is additive. A marker per source avoids rewriting the kit's
-        // shared preferences from a live sample, even when both sources confirm together.
+        // Persist FES confirmation without rewriting the kit's shared preferences from a live sample.
         return new Promise((resolve, reject) => {
             fs.writeFile(path.join(this.dir, id + '.seen'), '', { flag: 'a' }, (error) => error ? reject(error) : resolve());
         });

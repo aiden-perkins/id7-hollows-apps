@@ -3,11 +3,11 @@ const D = require('./definitions');
 const { DiagnosticServices, FAST_POLL_MS } = require('./diagnostic');
 const GET_TIMEOUT_MS = 1200;
 const drivingFast = new Set([
-    'frontAxle', 'rearAxle', 'brakePressure', 'kickdown', 'parkingBrake',
+    'rearAxle', 'brakePressure', 'kickdown', 'parkingBrake',
     'swayFrontMotorActual', 'swayRearMotorActual', 'rearTorqueShare', 'rearDiffLockTorque',
     'damperCompressionFLH', 'damperCompressionFRH', 'damperCompressionRLH', 'damperCompressionRRH',
     'damperReboundFLH', 'damperReboundFRH', 'damperReboundRLH', 'damperReboundRRH',
-    'boostFes', 'boostAbsolute', 'lmvFrontTorque', 'gearboxOutputRpm',
+    'boostFes', 'lmvFrontTorque', 'gearboxOutputRpm',
     'rpm', 'torque', 'gLat', 'gLong', 'horsepower', 'frontPower', 'rearPower', 'gForce',
 ]);
 function tyreField(d) {

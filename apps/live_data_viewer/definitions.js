@@ -161,10 +161,6 @@ candidate('frontAxleNative', 'Front axle effective steering angle (vehicle signa
     'The packed word matches the centered XView front axle value after swapping bytes. Uses the ISTA effective front axle angle scale.',
     { read: false, decoder: 'frontAxleAngle', swapBytes: true, staleMs: 1500, qualifier: 'qualifierSteeringAngleFrontAxleEffective',
         validQualifiers: Object.assign({ 9: 'SIGNALWERT_IST_GUELTIG_UND_ABGESICHERT__ZUSTAND_S_STATUS_TEMPORAER' }, validSignal) });
-diagnostic('frontAxle', 'Front axle effective steering angle', 'sources', 'Driver inputs', 0x12, 0x58C6, 0, 2, {
-    unit: 'deg', scale: converters.frontAxleAngle.factor, offset: converters.frontAxleAngle.offset, pollMs: 100,
-    pages: ['driving'], fallbackFor: 'frontAxleNative',
-    notes: 'ISTA DME8FF_R SG_FUNKTIONEN STG_STATUS_LENKWV_IST: actual front-axle steering angle, unsigned BE16 * 0.00274658 - 89.99725342 degrees. No qualifier or reserved raw range is documented in this diagnostic row. No assumed steering-wheel ratio or individual wheel toe geometry.' });
 diagnostic('rearAxle', 'Rear axle actual steering angle', 'sources', 'Driver inputs', 0x2B, 0xDB33, 0, 2, {
     unit: 'deg', scale: 0.002747, offset: -90, pollMs: 100, pages: ['driving'],
     diag: { minBytes: 11, validAt: 2, validValues: [1] },
@@ -211,22 +207,9 @@ function pressure(id, name, pollMs, candidates, notes, { page = 'sources', ...op
     diagnostic(id, name, page, 'Drivetrain', first.target, first.did, first.at, first.bytes,
         Object.assign({ unit: 'kPa', pollMs, staleMs: 3000, diag: first, diagCandidates: configs, notes }, options));
 }
-pressure('barometricPressure', 'Ambient absolute pressure', 60000, [
-    { did: 0xF433, at: 0, bytes: 1, physicalMin: 50, physicalMax: 115 },
-    { sid: 0x01, did: 0x33, at: 0, bytes: 1, physicalMin: 50, physicalMax: 115 },
-], 'M Vitals ambient-pressure candidates, refreshed once a minute. Diagnostic boost retains the last good ambient reading, or explicitly uses 101.3 kPa until one is available.');
-pressure('boostAbsolute', 'Charge / manifold absolute pressure', 100, [
-    { did: 0xF470, at: 3, bytes: 2, scale: 1 / 32, physicalMin: 20, physicalMax: 600 },
-    { did: 0xF487, at: 1, bytes: 2, scale: 1 / 32, physicalMin: 20, physicalMax: 600 },
-    { did: 0xF40B, at: 0, bytes: 1, physicalMin: 20, physicalMax: 255 },
-    { sid: 0x01, did: 0x0B, at: 0, bytes: 1, physicalMin: 20, physicalMax: 255 },
-], 'M Vitals diagnostic candidates in priority order; the last successful candidate is reused. The 100 ms target is limited by ECU latency and the shared serial queue.');
-add('boostDme', 'Diagnostic boost', 'sources', 'Drivetrain', { kind: 'derived', numeric: true, unit: 'psi',
-    dependsOn: ['boostAbsolute', 'barometricPressure'], staleMs: 3000,
-    notes: 'M Vitals gauge-pressure conversion: charge / manifold absolute kPa minus last good ambient kPa (initial fallback 101.3), converted to psi. Accepted range -1 to 4 bar.' });
 add('boost', 'Boost pressure (gauge)', 'driving', 'Drivetrain', { kind: 'derived', numeric: true, unit: 'psi',
-    dependsOn: ['boostFes', 'boostDme'], preferred: true, staleMs: 3000,
-    notes: 'M Vitals prefers fresh sport-display boost and falls back to fresh diagnostic boost. Each source is confirmed once its reading varies by at least 0.03 bar. Confirmation persists across sessions.' });
+    dependsOn: ['boostFes'], preferred: true, staleMs: 3000,
+    notes: 'Uses fresh FES sport-display boost. Confirmation requires at least 0.03 bar of variation and persists across sessions.' });
 candidate('torque', 'Actual crankshaft torque', 'driving', 'Drivetrain', 'mode', 'statusActualValueTorque2', 'actualValueTorqueCrankshaft', 4095,
     'BMW M Laptimer crankshaft torque: raw * 0.5 - 1023.5 Nm, converted to lb-ft. Negative engine-braking torque is retained.', { decoder: 'torque' });
 add('horsepower', 'Horsepower', 'driving', 'Drivetrain', { kind: 'derived', numeric: true, unit: 'hp', staleMs: 2000,

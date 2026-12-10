@@ -1,12 +1,13 @@
 'use strict';
 const { makeLayer } = require('./kit/record');
 const { layer } = require('./kit/gauges');
-const { fmt, text } = require('./instruments');
+const { text, fittedText } = require('./instruments');
 const { pageBox, rows, columns, inset } = require('./layout_geometry');
 const { temperatures, pressures, sparkline, layoutTrends, reading, combustionPanel,
-    cylinderRows, knockIds, demoCorrection, liveFlag } = require('./status');
+    cylinderRows, knockIds, correctionReadout, liveFlag } = require('./status');
 
 const bold = { font: 'bold' }, right = { font: 'num', align: 'right' }, center = { align: 'center' };
+const centeredNumber = { font: 'num', align: 'center' };
 
 function regions(layout, page) {
     if (layout === 'race') {
@@ -87,13 +88,15 @@ function cylinderStrip(cv, t, vm, box) {
     columns(box, [1, 1]).forEach((bank, i) => {
         const b = inset({ x: 0, y: 0, w: bank.w, h: bank.h }, 14, 4), labelW = 133;
         const cells = columns({ x: b.x + labelW, y: b.y, w: b.w - labelW, h: b.h }, [1, 1, 1, 1], 5);
-        const head = b.y + 22, first = b.y + b.h * 0.57, last = b.y + b.h - 6;
+        const head = b.y + 21, peak = b.y + b.h - 5, step = (peak - head) / 3;
+        const misfires = head + step, current = head + step * 2, size = Math.min(23, step - 2);
         const background = layer(['combustion-strip', t.name, bank.w, bank.h, i].join('|'), bank.w, bank.h, (back) => {
             back.roundRect(0, 0, bank.w, bank.h, 7, t.panelBottom);
             text(back, 'DME ' + (2 - i), b.x, head, 58, 19, t.text, bold);
             text(back, 'Knock', b.x + 62, head, 48, 15, t.dim);
-            text(back, 'Misfires', b.x, first, labelW - 5, 17, t.dim);
-            text(back, 'Peak corr. °', b.x, last, labelW - 5, 17, t.dim);
+            text(back, 'Misfires', b.x, misfires, labelW - 5, 17, t.dim);
+            text(back, 'Current corr. °', b.x, current, labelW - 5, 17, t.dim);
+            text(back, 'Peak corr. °', b.x, peak, labelW - 5, 17, t.dim);
             cells.forEach((c, j) => {
                 back.fillRect(c.x, b.y + 1, c.w, b.h - 1, t.panelTop);
                 text(back, 'C' + cylinderRows[j][i], c.x + c.w / 2, head, c.w, 18, t.text, center);
@@ -104,11 +107,11 @@ function cylinderStrip(cv, t, vm, box) {
         reading(cv, t, vm, knock, bank.x + b.x + labelW - 4, bank.y + head, 32, right, liveFlag(vm, knock) ? t.warn : t.accent, 0, 20);
         cells.forEach((c, j) => {
             const cylinder = cylinderRows[j][i], id = 'misfire' + cylinder, cx = bank.x + c.x + c.w / 2;
-            reading(cv, t, vm, id, cx, bank.y + first, c.w - 4, { font: 'num', align: 'center' },
-                liveFlag(vm, id) ? t.warn : t.accent, 0, 24);
-            const timing = vm.demo ? { peak: demoCorrection(vm, cylinder), fresh: true } : vm.timing.cylinderTiming(cylinder, now);
-            text(cv, fmt(timing.peak, 1), cx, bank.y + last, c.w - 4, 23,
-                timing.fresh && timing.peak !== null ? t.accent : t.dim, { font: 'num', align: 'center' });
+            reading(cv, t, vm, id, cx, bank.y + misfires, c.w - 4, centeredNumber,
+                liveFlag(vm, id) ? t.warn : t.accent, 0, size);
+            const timing = correctionReadout(vm, cylinder, now), color = timing.fresh ? t.accent : t.dim;
+            fittedText(cv, timing.current, cx, bank.y + current, c.w - 4, size, color, centeredNumber);
+            fittedText(cv, timing.peak, cx, bank.y + peak, c.w - 4, size, color, centeredNumber);
         });
     });
 }

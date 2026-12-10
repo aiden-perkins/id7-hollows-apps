@@ -167,10 +167,6 @@ class Model {
         }
         if (redraw) this.changed();
     }
-    boostFromDme() {
-        if (!this.readings.boostAbsolute.collecting) return false;
-        return this.state(definitionsById.boostFes).state !== 'live' || !this.settings.boostSeen.includes('boostFes');
-    }
     retain(d, r, now) {
         r.lastValid = { value: r.decoded.value, unit: r.decoded.unit || '', at: now };
         if (d.id === 'gForce') {
@@ -185,7 +181,7 @@ class Model {
         if (this.onValidSample) this.onValidSample(d.id, now);
         if (!d.numeric || !Number.isFinite(r.decoded.value)) return;
         const value = r.decoded.value;
-        if ((d.id === 'boostFes' || d.id === 'boostDme') && !this.settings.boostSeen.includes(d.id)) {
+        if (d.id === 'boostFes' && !this.settings.boostSeen.includes(d.id)) {
             if (r.firstBoost === undefined) r.firstBoost = value;
             else if (Math.abs(value - r.firstBoost) >= 0.03 * 14.503773773020923) {
                 this.settings.boostSeen = this.settings.boostSeen.concat(d.id);
@@ -284,19 +280,6 @@ class Model {
             return { state: 'live', value: (pressure.value - ambient.value) * 0.14503773773020923,
                 unit: 'psi', quality: 'Gauge pressure relative to measured ambient' };
         }
-        if (d.id === 'boostDme') {
-            const absolute = this.state(definitionsById.boostAbsolute);
-            if (absolute.state !== 'live') return { state: absolute.state,
-                note: 'Diagnostic boost requires fresh absolute pressure: ' + (absolute.note || absolute.state) };
-            const ambient = this.readings.barometricPressure.lastValid;
-            const value = (absolute.value - (ambient ? ambient.value : 101.3)) * 0.14503773773020923;
-            if (!Number.isFinite(value) || value < -14.503773773020923 || value > 4 * 14.503773773020923) {
-                return { state: 'invalid', note: 'Diagnostic boost outside M Vitals -1 to 4 bar range' };
-            }
-            return { state: 'live', value, unit: 'psi', quality: 'M Vitals absolute-minus-ambient conversion; ' +
-                (ambient ? 'last measured ambient ' + ambient.value + ' kPa, age ' + (now - ambient.at) + ' ms' :
-                    'estimated ambient 101.3 kPa (no measured ambient available)') };
-        }
         if (d.preferred) {
             const boost = d.id === 'boost';
             for (const id of d.dependsOn) {
@@ -308,7 +291,7 @@ class Model {
                 }
             }
             return { state: 'unavailable', note: boost ?
-                'Boost needs a fresh reading from a source that has varied by at least 0.03 bar' :
+                'Boost needs a fresh sport-display reading and a confirmed variation of at least 0.03 bar' :
                 'No fresh supported ' + (d.page === 'fuel' ? 'trip computer' : 'temperature') + ' source: ' +
                     d.dependsOn.map((id) => definitionsById[id].name + ' (' + this.state(definitionsById[id]).state + ')').join(', ') };
         }
@@ -368,7 +351,7 @@ class Model {
             if (r.decoded.state !== 'live') { this.gap(r); return; }
             let measures = r.decoded.sampleInputs || d.dependsOn;
             if (d.preferred) measures = [r.decoded.sourceId];
-            else if (d.tpmsMeasure || d.ambientAdjusted || d.id === 'boostDme') measures = [d.dependsOn[0]];
+            else if (d.tpmsMeasure || d.ambientAdjusted) measures = [d.dependsOn[0]];
             else if (d.historyDistance) measures = [d.dependsOn[2]];
             else if (d.id === 'horsepower' && this.readings.rpm.decoded.value === 0) measures = ['rpm'];
             let at = 0, freshAt = null;

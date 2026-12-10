@@ -6,34 +6,34 @@
 
 #### data
 
-| Data                                 | units                     | min | max             | need to be fast?                   | notes                                          |
-| ------------------------------------ | ------------------------- | --- | --------------- | ---------------------------------- | ---------------------------------------------- |
-| RPM                                  | #                         | 0   | 7000            | instant/as fast as possible (AFAP) | done                                           |
-| Torque                               | lb/ft                     | 0   | 1000            | instant/AFAP                       | done                                           |
-| Boost                                | psi                       | 0   | 32              | instant/AFAP                       | done                                           |
-| Power                                | hp                        | 0   | 1000            | instant/AFAP                       | done                                           |
-| Exhaust Valve Controller             | open/closed               | N/A | N/A             | N/A                                | done                                           |
-| Coolant Temperature                  | F                         | N/A | N/A             | 1s                                 | done                                           |
-| Oil Temperature                      | F                         | N/A | N/A             | 1s                                 | done                                           |
-| Transmission Temperature             | F                         | N/A | N/A             | 1s                                 | done                                           |
-| Battery                              | V                         | N/A | N/A             | 5s                                 | done                                           |
-| G-Force Meter                        | G                         | 0   | 1.5             | instant/AFAP                       | done                                           |
-| Tire Temperature                     | F                         | N/A | N/A             | 5s                                 | done                                           |
-| Tire Speed                           | raw / mph                 | N/A | N/A             | instant/AFAP                       | done                                           |
-| Tire Pressure                        | psi                       | N/A | N/A             | 5s                                 | done                                           |
-| Front Wheel Steering Angle           | degrees                   | N/A | N/A             | instant/AFAP                       | done                                           |
-| Rear Wheel Steering Angle            | degrees                   | N/A | N/A             | instant/AFAP                       | too slow                                       |
-| Front Sway Bar Torque                | nm                        | -?  | ?               | instant/AFAP                       | too slow                                       |
-| Rear Sway Bar Torque                 | nm                        | -?  | ?               | instant/AFAP                       | too slow                                       |
-| Damper Compression Current (Comp)    | Amps                      | 0   | ?               | instant/AFAP                       | too slow                                       |
-| Damper Rebound Current (Reb)         | Amps                      | 0   | ?               | instant/AFAP                       | too slow                                       |
-| Transfer Case Power Distribution     | % / estimated hp          | 0%  | 100%            | instant/AFAP                       | need to check                                  |
-| Rear Differential Power Distribution | hp/lb-ft/%                | ?   | ?               | instant/AFAP                       | need to check                                  |
-| Front Automatic Differential Brake   | ?                         | ?   | ?               | instant/AFAP                       | needs datasource                               |
-| Accelerator Pedal                    | %                         | 0   | 100             | instant/AFAP                       | jumps around all over the place - not accurate |
-| Brake Pedal                          | raw / bar                 | 0   | 62 raw / 84 bar | instant/AFAP                       | testing new data source                        |
-| Kickdown                             | on/off                    | N/A | N/A             | instant/AFAP                       | too slow                                       |
-| Parking Brake                        | on/releasing/engaging/off | N/A | N/A             | instant/AFAP                       | done                                           |
+| Data                               | units                     | min | max             | need to be fast?                   | source                                 | notes                   |
+| ---------------------------------- | ------------------------- | --- | --------------- | ---------------------------------- | -------------------------------------- | ----------------------- |
+| RPM                                | #                         | 0   | 7000            | instant/as fast as possible (AFAP) | bmw function (fn)                      | done                    |
+| Torque                             | lb/ft                     | 0   | 1000            | instant/AFAP                       | bmw fn                                 | done                    |
+| Boost                              | psi                       | 0   | 32              | instant/AFAP                       | bmw fn                                 | done                    |
+| Power                              | hp                        | 0   | 1000            | instant/AFAP                       | bmw fn                                 | done                    |
+| Exhaust Valve Controller           | open/closed               | N/A | N/A             | N/A                                | ecu diag                               | done                    |
+| Coolant Temperature                | F                         | N/A | N/A             | 1s                                 | bmw fn                                 | done                    |
+| Oil Temperature                    | F                         | N/A | N/A             | 1s                                 | bmw fn                                 | done                    |
+| Transmission Temperature           | F                         | N/A | N/A             | 1s                                 | ecu diag                               | done                    |
+| Battery                            | V                         | N/A | N/A             | 5s                                 | ecu diag                               | done                    |
+| G-Force Meter                      | G                         | 0   | 1.5             | instant/AFAP                       | bmw fn                                 | done                    |
+| Tire Temperature                   | F                         | N/A | N/A             | 5s                                 | bmw fn                                 | done                    |
+| Tire Speed                         | raw / mph                 | N/A | N/A             | instant/AFAP                       | bmw fn                                 | done                    |
+| Tire Pressure                      | psi                       | N/A | N/A             | 5s                                 | bmw fn                                 | done                    |
+| Front Wheel Steering Angle         | degrees                   | N/A | N/A             | instant/AFAP                       | bmw fn                                 | done                    |
+| Rear Wheel Steering Angle          | degrees                   | N/A | N/A             | instant/AFAP                       | ecu diag                               | too slow                |
+| Front Sway Bar Torque              | nm                        | -?  | ?               | instant/AFAP                       | ecu diag                               | too slow                |
+| Rear Sway Bar Torque               | nm                        | -?  | ?               | instant/AFAP                       | ecu diag                               | too slow                |
+| Damper Compression Current (Comp)  | Amps                      | 0   | ?               | instant/AFAP                       | ecu diag                               | too slow                |
+| Damper Rebound Current (Reb)       | Amps                      | 0   | ?               | instant/AFAP                       | ecu diag                               | too slow                |
+| Transfer Case Power Distribution   | % / estimated hp          | 0%  | 100%            | instant/AFAP                       | bmw fn (fallback ecu diag for HP only) | need to check           |
+| Rear Differential Lock Torque      | Nm                        | ?   | ?               | instant/AFAP                       | ecu diag                               | need to check           |
+| Front Automatic Differential Brake | ?                         | ?   | ?               | instant/AFAP                       |                                        | needs datasource        |
+| Accelerator Pedal                  | %                         | 0   | 100             | instant/AFAP                       | bmw fn                                 | done                    |
+| Brake Pedal                        | raw / bar                 | 0   | 62 raw / 84 bar | instant/AFAP                       | bmw fn (fallback ecu diag)             | testing new data source |
+| Kickdown                           | on/off                    | N/A | N/A             | instant/AFAP                       | ecu diag                               | too slow                |
+| Parking Brake                      | on/releasing/engaging/off | N/A | N/A             | instant/AFAP                       | bmw fn                                 | done                    |
 
 #### driving readiness
 
@@ -60,23 +60,23 @@ Edit the thresholds and rebuild Live Data Viewer to apply them. `≥` includes t
 
 #### data
 
-| Data                          | Units   | need to be fast? | notes                             | upstream? |
-| ----------------------------- | ------- | ---------------- | --------------------------------- | --------- |
-| Oil Temperature               | °F      | 1s               | done                              | yes       |
-| Coolant Temperature           | °F      | 1s               | done                              | yes       |
-| Transmission Temperature      | °F      | 1s               | done                              | yes       |
-| Rear Differential Temperature | °F      | 1s               | done                              | no        |
-| Charge Air Temperature        | °F      | 1s               | done                              | yes       |
-| Internal Air Temperature      | °F      | 1s               | done                              | not both  |
-| HPFP Target Pressure          | PSI     | instant/AFAP     | confirm it is fast                | yes       |
-| HPFP Actual Pressure          | PSI     | instant/AFAP     | confirm it is fast                | yes       |
-| Boost Target Pressure         | PSI     | instant/AFAP     | confirm it is fast                | yes       |
-| Boost Actual Pressure         | PSI     | instant/AFAP     | confirm it is fast                | yes       |
-| Oil Pressure                  | PSI     | instant/AFAP     | done                              | yes       |
-| Misfires                      | #       | same as bm3      | done                              | yes       |
-| Knocks Detected               | #       | same as bm3      | done                              | yes       |
-| Max Timing Correction         | Degrees | same as bm3      | bm3 RAM channels currently broken | no        |
-| Outside Temperature           | °F      | 1s               | done                              | yes       |
+| Data                          | Units   | need to be fast? | source                     | notes                             | upstream? |
+| ----------------------------- | ------- | ---------------- | -------------------------- | --------------------------------- | --------- |
+| Oil Temperature               | °F      | 1s               | bmw fn (fallback ecu diag) | done                              | yes       |
+| Coolant Temperature           | °F      | 1s               | bmw fn (fallback ecu diag) | done                              | yes       |
+| Transmission Temperature      | °F      | 1s               | ecu diag                   | done                              | yes       |
+| Rear Differential Temperature | °F      | 1s               | ecu diag                   | done                              | no        |
+| Charge Air Temperature        | °F      | 1s               | ecu diag                   | done                              | yes       |
+| Internal Air Temperature      | °F      | 1s               | ecu diag (BM3 IAT)         | done                              | not both  |
+| HPFP Target Pressure          | PSI     | instant/AFAP     | ecu diag                   | confirm it is fast                | yes       |
+| HPFP Actual Pressure          | PSI     | instant/AFAP     | ecu diag                   | confirm it is fast                | yes       |
+| Boost Target Pressure         | PSI     | instant/AFAP     | ecu diag                   | confirm it is fast                | yes       |
+| Boost Actual Pressure         | PSI     | instant/AFAP     | ecu diag                   | confirm it is fast                | yes       |
+| Oil Pressure                  | PSI     | instant/AFAP     | ecu diag                   | done                              | yes       |
+| Misfires                      | #       | same as bm3      | ecu diag                   | done                              | yes       |
+| Knocks Detected               | #       | same as bm3      | ecu diag                   | done                              | yes       |
+| Max Timing Correction         | Degrees | same as bm3      | ecu diag (BM3 RAM)         | bm3 RAM channels currently broken | no        |
+| Outside Temperature           | °F      | 1s               | bmw fn (fallback ecu diag) | done                              | yes       |
 
 #### ideas
 

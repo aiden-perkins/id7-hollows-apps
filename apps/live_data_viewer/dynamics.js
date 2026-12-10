@@ -187,15 +187,13 @@ function progress(cv, t, cx, y, end, value, color, thickness) {
 function axle(cv, t, vm, name, cx, cy, bodyLength, damperHeight) {
     const motorTorque = physical(vm, 'sway' + name + 'MotorActual', 'Nm');
     const front = name === 'Front';
-    let roadAngle = physical(vm, front ? 'frontAxleNative' : 'rearAxle', 'deg');
+    const roadAngle = physical(vm, front ? 'frontAxleNative' : 'rearAxle', 'deg');
     let visualAngle = (roadAngle.value || 0) * (front ? 2 : 10);
     if (front && !roadAngle.live) {
-        const diagnostic = physical(vm, 'frontAxle', 'deg');
-        if (diagnostic.live || roadAngle.value === null) roadAngle = diagnostic;
         const noCrc = physical(vm, 'steeringNoCrc', 'deg');
         const driver = noCrc.live ? noCrc : physical(vm, 'steeringCrc', 'deg');
         // The driver angle can animate the graphic while the numeric label still shows axle angle.
-        visualAngle = driver.live ? Math.max(-60, Math.min(60, driver.value / 8)) : (roadAngle.value || 0) * 2;
+        if (driver.live) visualAngle = Math.max(-60, Math.min(60, driver.value / 8));
     }
     const rotation = -visualAngle * Math.PI / 180;
     const cosine = Math.cos(rotation), sine = Math.sin(rotation);

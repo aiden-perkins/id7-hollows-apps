@@ -3,7 +3,7 @@ const { withAlpha } = require('./kit/canvas');
 const { layer } = require('./kit/gauges');
 const { getLanguage } = require('./kit/i18n');
 const { makeLayer, dropLayer } = require('./kit/record');
-const { temperatureColor, text, get, calibrated, fmt, ink } = require('./instruments');
+const { temperatureColor, text, fittedText, get, calibrated, fmt, ink } = require('./instruments');
 const { drawDivider } = require('./appearance');
 
 const temperatures = [
@@ -40,7 +40,7 @@ function clearTrends(display) {
     trendCache = null;
 }
 
-function reading(cv, t, vm, id, x, y, width, options, accent, places = 0, size = 28) {
+function reading(cv, t, vm, id, x, y, width, options, accent, places = 0, size = 28, drawText = text) {
     const state = get(vm, id);
     const lastValid = vm.model.readings[id].lastValid;
     let value = state.state === 'live' || state.retained ? state.value : lastValid && lastValid.value;
@@ -52,7 +52,7 @@ function reading(cv, t, vm, id, x, y, width, options, accent, places = 0, size =
             color = temperatureColor(t, readinessKeys[id], { value, live: state.state === 'live' && !state.retained });
         }
     }
-    text(cv, fmt(value, places), x, y, width, size, color, options);
+    drawText(cv, fmt(value, places), x, y, width, size, color, options);
 }
 function panel(cv, t, x, y, w, h, title) {
     cv.roundRect(x, y, w, h, 8, t.panelBottom);
@@ -238,8 +238,14 @@ function sparkline(cv, t, vm, ids, colors, x, y, w, h, now, pressure, places) {
     });
 }
 function demoCorrection(vm, cylinder) {
-    const { min, max } = vm.model.readings['timingCorrection' + cylinder];
-    return Number.isFinite(min) && Number.isFinite(max) ? Math.max(Math.abs(min), Math.abs(max)) : null;
+    const { decoded, min, max } = vm.model.readings['timingCorrection' + cylinder];
+    const fresh = decoded.state === 'live' && Number.isFinite(decoded.value);
+    const peak = Number.isFinite(min) && Number.isFinite(max) ? Math.max(Math.abs(min), Math.abs(max)) : null;
+    return { current: fresh ? decoded.value : null, peak, fresh };
+}
+function correctionReadout(vm, cylinder, now) {
+    const { current, peak, fresh } = vm.demo ? demoCorrection(vm, cylinder) : vm.timing.cylinderTiming(cylinder, now);
+    return { current: (current > 0 ? '+' : '') + fmt(current, 1), peak: fmt(peak, 1), fresh };
 }
 function liveFlag(vm, id) {
     const state = get(vm, id);
@@ -248,8 +254,10 @@ function liveFlag(vm, id) {
 }
 function combustionPanel(cv, t, vm, x, y, w, h) {
     const left = 18, end = w - 18, gap = 14, cell = (end - left - gap) / 2;
-    const top = 82, bottom = h - 70, step = (bottom - top) / cylinderRows.length;
-    const misfires = cell * 0.57, correction = cell - 12;
+    const top = 99, bottom = h - 70, step = (bottom - top) / cylinderRows.length;
+    const cylinderW = 40, peak = cell - 8, valuesW = peak - cylinderW;
+    const misfires = cylinderW + valuesW * 0.34, current = cylinderW + valuesW * 0.70;
+    const currentW = current - misfires - 4, peakW = peak - current - 4;
     const instrument = vm.instrumentLayout;
     const background = layer(['combustion-panel', t.name, w, h, instrument].join('|'), w, h, (back) => {
         panel(back, t, 0, 0, w, h, 'COMBUSTION');
@@ -257,15 +265,17 @@ function combustionPanel(cv, t, vm, x, y, w, h) {
             const start = left + bank * (cell + gap);
             if (instrument) {
                 back.roundRect(start, top, cell, bottom - top - 4, 6, t.panelTop);
-                text(back, 'DME ' + (2 - bank), start + 8, top - 10, 58, 15, t.dim, { font: 'bold' });
+                text(back, 'DME ' + (2 - bank), start + 8, top - 31, 58, 15, t.dim, { font: 'bold' });
             }
+            fittedText(back, 'TIMING CORR. °', start + peak, top - 31, peak - misfires, 15, t.dim, { align: 'right', font: 'bold' });
             header(back, t, 'MISFIRES', start + misfires, top - 10, 75);
-            header(back, t, 'PEAK CORR. °', start + correction, top - 10, 99);
+            header(back, t, 'NOW', start + current, top - 10, currentW);
+            header(back, t, 'PEAK', start + peak, top - 10, peakW);
             cylinderRows.forEach((cylinders, index) => {
                 const row = top + index * step, baseline = row + (step - 6) / 2 + 10;
                 if (!instrument) back.roundRect(start, row, cell, step - 6, 5, t.panelTop);
                 else if (index) back.line(start + 7, row - 2, start + cell - 7, row - 2, 1, t.panelEdge);
-                text(back, 'C' + cylinders[bank], start + 12, baseline, 46, 23, t.text, { font: 'bold' });
+                fittedText(back, 'C' + cylinders[bank], start + 6, baseline, cylinderW - 6, 22, t.text, { font: 'bold' });
             });
             text(back, 'DME ' + (2 - bank), start + cell / 2 - 10, bottom + 52, 65, 15, t.dim, { align: 'right' });
         });
@@ -279,14 +289,13 @@ function combustionPanel(cv, t, vm, x, y, w, h) {
         const row = y + top + index * step, baseline = row + (step - 6) / 2 + 10;
         cylinders.forEach((cylinder, bank) => {
             const start = x + left + bank * (cell + gap), id = 'misfire' + cylinder;
-            const timing = vm.demo ? { peak: demoCorrection(vm, cylinder), fresh: true } :
-                vm.timing.cylinderTiming(cylinder, now);
+            const timing = correctionReadout(vm, cylinder, now), color = timing.fresh ? t.accent : t.dim;
             const misfire = liveFlag(vm, id);
             if (instrument && misfire) cv.fillRect(start, row + 3, 3, step - 12, t.warn);
-            reading(cv, t, vm, id, start + misfires, baseline, 90, right,
-                misfire ? t.warn : t.accent);
-            text(cv, fmt(timing.peak, 1), start + correction, baseline, 75, 28,
-                timing.fresh && timing.peak !== null ? t.accent : t.dim, right);
+            reading(cv, t, vm, id, start + misfires, baseline, misfires - cylinderW, right,
+                misfire ? t.warn : t.accent, 0, 20, fittedText);
+            fittedText(cv, timing.current, start + current, baseline, currentW, 24, color, right);
+            fittedText(cv, timing.peak, start + peak, baseline, peakW, 24, color, right);
         });
     });
     knockIds.forEach((id, bank) => {
@@ -343,4 +352,4 @@ function layoutTrends(key, model, now, display, build) {
 }
 
 module.exports = { draw, ids, gaugeIds, trendsDue, clearTrends, layoutTrends, temperatures, pressures,
-    reading, sparkline, combustionPanel, cylinderRows, knockIds, demoCorrection, liveFlag };
+    reading, sparkline, combustionPanel, cylinderRows, knockIds, correctionReadout, liveFlag };
