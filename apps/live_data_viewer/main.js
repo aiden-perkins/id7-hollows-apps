@@ -107,7 +107,7 @@ mgu.run({
             model.engineFamily = engine;
             collect();
         });
-        let collection = null, collectionEngine = null, timingEnabled = false;
+        let collection = null, collectionEngine = null, collectingSpeed = false, timingEnabled = false;
         let collectionGeneration = 0, timingGeneration = 0, timingTransition = Promise.resolve();
         const shown = () => ui.isVisible('MAIN') && !ui.isVisible('SETTINGS') &&
             !(ctx.display && ctx.display.sheet) && (!ui.hasFocus || ui.hasFocus('MAIN'));
@@ -131,7 +131,12 @@ mgu.run({
             try {
                 if (ctx.settings.get('recordChannels') !== true || demo) stopLogging();
                 else if (!channelLog) {
-                    channelLog = new ChannelLog(ctx.dataDir, loggingFailed);
+                    channelLog = new ChannelLog(ctx.dataDir, loggingFailed, canDemo ? null : ctx.spec.id, (message, fallback) => {
+                        if (fallback) {
+                            ctx.log.warn(message);
+                            tell('HDD unavailable. Recording to flash (96 MiB).');
+                        } else ctx.log.info(message);
+                    });
                     model.onReading = (d, r, at) => channelLog.reading(d, r, at, model);
                 }
             } catch (e) { loggingFailed(e); }
@@ -147,21 +152,24 @@ mgu.run({
             if (closed) return;
             const next = demo ? 'demo' : visible ? state.page : 'background';
             const engine = model.engineFamily;
-            if (next === collection) {
+            if (next === collection && collectingSpeed === !!channelLog) {
                 if (engine !== collectionEngine) {
                     collectionEngine = engine;
                     services.refreshDiagnostics(next);
                 }
                 return;
             }
-            collectionGeneration++;
-            finishVisit(true);
-            if (ratesByPage[next]) visit = new SampleVisit(next, ratesByPage[next], Date.now());
+            if (next !== collection) {
+                collectionGeneration++;
+                finishVisit(true);
+                if (ratesByPage[next]) visit = new SampleVisit(next, ratesByPage[next], Date.now());
+            }
             collection = next; collectionEngine = engine;
+            collectingSpeed = !!channelLog;
             const readEthanol = (next === 'driving' || next === 'fuel') && !canDemo;
             if (ethanol.running !== readEthanol) ethanol.configure(NANO_AP_ADDRESS, readEthanol);
             const foreground = next === 'driving' ? drivingIds : next === 'fuel' ? Fuel.ids : [];
-            services.activate(foreground, false, next, demo ? [] : statusIds);
+            services.activate(foreground, false, next, demo ? [] : statusIds, collectingSpeed);
 
             // Keep the same timing session across tabs so its cylinder peaks include the drive.
             const live = !demo && !ctx.preview && ctx.signals.hasNative();
@@ -204,7 +212,7 @@ mgu.run({
             if (closed) return;
             try {
                 if (key === 'theme' || key === 'viewerLayout') normalizeAppearance(ctx.settings);
-                else if (key === 'recordChannels') updateLogging();
+                else if (key === 'recordChannels') { updateLogging(); collect(); }
                 else if (key === 'trendSeconds') configure(key, ctx.settings.get(key));
                 else if (canDemo && key === 'demoDriveMode' && demo) demo.driveMode = demoDriveMode();
                 else if (canDemo && key === 'demo') {

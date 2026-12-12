@@ -18,14 +18,22 @@ const EXHAUST_BUTTONS = [
     { mode: 'closed', key: 'exhaustClosed' },
     { mode: 'oem', key: 'exhaustOEM' },
 ];
+// Display only the three BMW states inferred from the drive logs.
+const BRAKE_STATUSES = new Map([
+    [0, brakeIndicator('OFF', 0)],
+    [7, brakeIndicator('ON', 1)],
+    [23, brakeIndicator('STOPPED', 1)],
+]);
+const BRAKE_UNAVAILABLE = brakeIndicator('—', null);
+const BRAKE_BAR = { id: 'brakePressure', label: 'BRAKE', unit: 'bar', shownUnit: 'bar', max: 84, places: 1,
+    color: PEDAL_COLORS.brake, pedal: true };
 // Fixed display references, not measured mechanical limits.
 const BARS = [
     { id: 'rpm', label: 'RPM', unit: 'rpm', shownUnit: '', max: RPM_MAX, places: 0 },
     { id: 'horsepower', label: 'POWER', unit: 'hp', shownUnit: 'HP', max: 1000, places: 0 },
     { id: 'torque', label: 'TORQUE', unit: 'lb-ft', shownUnit: 'lb-ft', max: 1000, places: 0 },
     { id: 'boost', label: 'BOOST', unit: 'psi', shownUnit: 'PSI', max: 32, places: 1 },
-    { id: 'brakePressure', label: 'BRAKE', unit: 'bar', shownUnit: 'bar', max: 84, places: 1,
-        color: PEDAL_COLORS.brake, pedal: true, rawId: 'brakeStatus' },
+    BRAKE_BAR,
     { id: 'acceleratorNative', label: 'ACCEL', unit: '%', shownUnit: '%', max: 100, places: 0,
         color: PEDAL_COLORS.accelerator, pedal: true },
 ];
@@ -59,6 +67,10 @@ function shiftMarkers(cv, t, vm, x, width, yAt, rpm) {
         }
     }
 }
+function brakeIndicator(text, value) {
+    const track = value === null ? '#151619' : value ? PEDAL_COLORS.brake : '#24262b';
+    return { text, unit: '', live: value !== null, value, max: 1, indicator: true, track };
+}
 function barReading(vm, field) {
     if (field.id === 'acceleratorNative') {
         const signal = get(vm, field.id);
@@ -66,9 +78,12 @@ function barReading(vm, field) {
         if (typeof signal.value !== 'number') return { value: null, live: true, text: signal.value, unit: '' };
         return { value: signal.value, live: true, text: signal.value.toFixed(field.places).replace(/^-0$/, '0'), unit: field.shownUnit };
     }
-    const raw = field.rawId ? liveRaw(vm, field.rawId) : null;
-    if (raw !== null) return { value: raw, live: true, text: fmt(raw, 0), unit: 'RAW', max: vm.model.definitions[field.rawId].invalidFrom - 1 };
+    if (field.id === BRAKE_BAR.id) {
+        const code = liveRaw(vm, 'brakeStatus');
+        if (code !== null) return BRAKE_STATUSES.get(code) || BRAKE_UNAVAILABLE;
+    }
     const current = physical(vm, field.id, field.unit);
+    if (field.id === BRAKE_BAR.id && !current.live) return BRAKE_UNAVAILABLE;
     const value = current.value === null || field.pedal ? current.value : Math.max(0, current.value);
     return { value, live: current.live, text: fmt(value, field.places), unit: field.shownUnit };
 }
@@ -79,11 +94,14 @@ function bars(cv, t, vm, box) {
     const column = (layerWidth - pedalGap) / BARS.length, width = column - GAUGE_GAP;
     const center = (index) => column * (index + 0.5) + (BARS[index].pedal ? pedalGap : 0);
     const top = box.y + 96, bottom = box.y + box.h - 8;
-    const scales = layer(['driving-bars', t.name, pedalGap, layerWidth, box.h].join('|'), layerWidth, box.h, (back) => {
+    const brake = barReading(vm, BRAKE_BAR);
+    const scales = layer(['driving-bars', t.name, pedalGap, layerWidth, box.h, brake.indicator].join('|'), layerWidth, box.h, (back) => {
         BARS.forEach((field, index) => {
             const cx = center(index), x = cx - width / 2, height = bottom - top;
-            const labelColor = !t.originalColors && field.pedal ? field.color : t.dim;
+            const indicator = field === BRAKE_BAR && brake.indicator;
+            const labelColor = !t.originalColors && field.pedal && !indicator ? field.color : t.dim;
             text(back, field.label, cx, 22, column - 4, 16, labelColor, { align: 'center', font: 'bold' });
+            if (indicator) return;
             back.roundRect(x, 96, width, height, 6, t.track);
             back.strokeRoundRect(x, 96, width, height, 6, 2, t.tick);
             for (let tick = 0; tick <= 4; tick++) {
@@ -95,7 +113,13 @@ function bars(cv, t, vm, box) {
     cv.blit(scales, layerX, box.y);
     BARS.forEach((field, index) => {
         const cx = layerX + center(index), x = cx - width / 2;
-        const current = barReading(vm, field), value = current.value;
+        const current = field === BRAKE_BAR ? brake : barReading(vm, field), value = current.value;
+        if (current.indicator) {
+            const ink = !current.live ? t.dim : value ? field.color : t.text;
+            fittedText(cv, current.text, cx, box.y + 68, column - 8, 30, ink, { align: 'center', font: 'bold', literal: true });
+            cv.roundRect(x, top, width, bottom - top, 6, current.track);
+            return;
+        }
         const rpm = field.id === 'rpm';
         const color = current.live ? field.color || (rpm ? t.rpmFill : t.gaugeFill) : t.dim;
         const activePedal = field.pedal && (t.originalColors || value !== 0);

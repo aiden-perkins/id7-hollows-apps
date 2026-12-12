@@ -65,25 +65,26 @@ function bar(cv, t, vm, field, box, upright = false) {
     const b = inset(box, 10, 4), r = barReading(vm, field);
     const color = r.live ? field.color || t.gaugeFill : t.dim;
     const valueColor = r.live ? (field.pedal && r.value !== 0 ? color : t.text) : t.dim;
-    const level = fraction(r.value, r.max || field.max), cx = b.x + b.w / 2;
+    const level = r.indicator ? 0 : fraction(r.value, field.max), cx = b.x + b.w / 2;
     cv.roundRect(box.x, box.y, box.w, box.h, 6, t.panelBottom);
     const size = upright ? 30 : Math.min(33, b.h * 0.50);
-    const options = r.value === null && r.text !== '--' ? (upright ? center : right) :
-        { font: 'num', align: upright ? 'center' : 'right' };
+    const align = upright ? 'center' : 'right';
+    const options = r.indicator ? { font: 'bold', align, literal: true } :
+        r.value === null && r.text !== '--' ? (upright ? center : right) : { font: 'num', align };
     if (upright) {
         text(cv, field.label, cx, b.y + 18, b.w, 16, t.dim, center);
         const y = b.y + 27, h = b.h - 88, w = Math.min(32, b.w * 0.4);
-        cv.roundRect(cx - w / 2, y, w, h, 4, t.track);
+        cv.roundRect(cx - w / 2, y, w, h, 4, r.track || t.track);
         if (level > 0) cv.fillRect(cx - w / 2 + 2, y + (1 - level) * h, w - 4, level * h, color);
-        fittedText(cv, r.text, cx, b.y + b.h - 23, b.w, size, valueColor, options);
-        text(cv, r.unit, cx, b.y + b.h - 3, b.w, 17, t.unit, center);
+        fittedText(cv, r.text, cx, b.y + b.h - (r.indicator ? 13 : 23), b.w, size, valueColor, options);
+        if (r.unit) text(cv, r.unit, cx, b.y + b.h - 3, b.w, 17, t.unit, center);
     } else {
         const y = b.y + b.h * 0.54, unitWidth = r.unit ? cv.textWidth(r.unit, 16) + 5 : 0;
         text(cv, field.label, b.x, y, b.w * 0.4, 16, t.dim, bold);
         const room = b.w * 0.60 - unitWidth;
         fittedText(cv, r.text, b.x + b.w - unitWidth, y + 2, room, size, valueColor, options);
-        text(cv, r.unit, b.x + b.w, y + 1, unitWidth, 16, t.unit, right);
-        cv.roundRect(b.x, b.y + b.h - 9, b.w, 5, 2, t.track);
+        if (r.unit) text(cv, r.unit, b.x + b.w, y + 1, unitWidth, 16, t.unit, right);
+        cv.roundRect(b.x, b.y + b.h - 9, b.w, 5, 2, r.track || t.track);
         if (level > 0) cv.fillRect(b.x, b.y + b.h - 9, b.w * level, 5, color);
     }
 }

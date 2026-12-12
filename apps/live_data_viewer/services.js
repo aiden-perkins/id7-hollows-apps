@@ -123,7 +123,7 @@ class Services {
     refreshDiagnostics(page) {
         this.diagnostic.activate(this.activeDefinitions, page);
     }
-    activate(ids, force, page, statusIds = []) {
+    activate(ids, force, page, statusIds = [], recordSpeed = false) {
         if (this.closed) return;
         const status = expand(statusIds);
         const foreground = expand(ids);
@@ -131,12 +131,17 @@ class Services {
         if (page === 'demo' || force) this.keepPedal = false;
         if (foreground.has('acceleratorNative')) this.keepPedal = true;
         const requested = D.definitions.filter((d) => foreground.has(d.id) || status.has(d.id) ||
-            this.keepPedal && d.id === 'acceleratorNative');
+            recordSpeed && d.id === 'speed' || this.keepPedal && d.id === 'acceleratorNative');
         this.ids = requested.map((d) => d.id);
         const visible = page === 'background' ? new Set() : statusInBackground ? foreground : new Set([...foreground, ...status]);
         this.model.activate(this.ids, visible);
         const wanted = {};
         this.activeDefinitions = requested.map((d) => {
+            // Recording needs movement on every page. Let visible gauges set up
+            // first and use a 1 s getter only when native notifications are quiet.
+            if (recordSpeed && d.id === 'speed' && !foreground.has(d.id) && !status.has(d.id)) {
+                return Object.assign({}, d, { pollMs: 1000, background: true });
+            }
             if (page === 'driving' && foreground.has(d.id)) {
                 if (drivingFast.has(d.id)) return Object.assign({}, d, { pollMs: FAST_POLL_MS, focusedFast: true });
                 const period = drivingPeriod(d);

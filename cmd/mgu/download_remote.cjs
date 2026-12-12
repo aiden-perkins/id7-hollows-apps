@@ -10,17 +10,47 @@ const digest = (text) => crypto.createHash('sha256').update(text).digest('hex');
 const within = (base, name) => base === '/' ? name[0] === '/' : name === base || name.indexOf(base + '/') === 0;
 const blocked = (name) => excluded.some((item) => within(item, name));
 const signature = (st) => digest(JSON.stringify([st.mode, st.size, st.mtime.getTime(), st.ctime.getTime(), String(st.ino), String(st.dev)]));
+// Keep LDV captures and resume paths under the existing app root. Only map the
+// recorder's fixed, private HDD directory, never a path supplied by the app.
+let recorder = null;
+function includeRecorder(uid, paths) {
+    const folder = '/var/opt/hdshare/oap/live_data_viewer-channel-logs';
+    const visible = path.join(root, 'data/channel-logs/hdd');
+    if (paths && paths.length && !paths.some((name) => {
+        const requested = path.resolve(root, name);
+        return within(requested, visible) || within(visible, requested);
+    })) return;
+    if (!fs.existsSync(folder)) return;
+    const disk = fs.lstatSync('/var/opt/hdshare');
+    if (fs.realpathSync(folder) !== folder || disk.dev === fs.statSync('/var/opt').dev ||
+        fs.statSync(path.dirname(folder)).uid !== 0 || fs.existsSync(visible)) {
+        throw new Error('Cannot safely map the LDV recording directory');
+    }
+    const fd = fs.openSync(folder, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    const st = fs.fstatSync(fd);
+    if (st.dev !== disk.dev || st.uid !== uid || (st.mode & 0o077)) {
+        fs.closeSync(fd);
+        throw new Error('HDD recordings are not private to this LDV installation');
+    }
+    recorder = { visible, uid, fd, dev: st.dev, dir: '/proc/self/fd/' + fd };
+}
+function source(name) {
+    if (!recorder || !within(recorder.visible, name)) return name;
+    return recorder.dir + '/' + (path.relative(recorder.visible, name) || '.');
+}
 function parents(name) {
     for (let dir = path.dirname(name); dir !== root && within(root, dir); dir = path.dirname(dir)) {
-        if (fs.lstatSync(dir).isSymbolicLink()) throw new Error('Path crosses a symbolic link: ' + dir);
+        if (fs.lstatSync(source(dir)).isSymbolicLink()) throw new Error('Path crosses a symbolic link: ' + dir);
         if (dir === '/') break;
     }
 }
 function entry(name) {
     parents(name);
-    const st = fs.lstatSync(name);
+    const file = source(name), st = fs.lstatSync(file);
+    if (file !== name && (st.dev !== recorder.dev || st.uid !== recorder.uid ||
+        !(st.isDirectory() || st.isFile() && st.nlink === 1))) throw new Error('Unexpected HDD recording entry');
     const kind = st.isFile() ? 'file' : st.isDirectory() ? 'directory' : st.isSymbolicLink() ? 'symlink' : 'special';
-    const link = kind === 'symlink' ? fs.readlinkSync(name, { encoding: 'buffer' }) : null;
+    const link = kind === 'symlink' ? fs.readlinkSync(file, { encoding: 'buffer' }) : null;
     return { path: name, kind, size: st.size, mode: st.mode, uid: st.uid, gid: st.gid,
         mtime: st.mtime.toISOString(), ctime: st.ctime.toISOString(), inode: String(st.ino), device: String(st.dev),
         signature: signature(st), link: link ? link.toString('utf8') : '', linkBytes: link ? link.toString('base64') : '' };
@@ -49,6 +79,7 @@ function hello(request) {
         const app = fs.realpathSync('/var/opt/public/oap/oap_' + ids[0][0]);
         root = app;
         if (!fs.lstatSync(root).isDirectory() || fs.lstatSync(root).isSymbolicLink()) throw new Error('App storage is not a regular directory');
+        if (request.target === 'live_data_viewer') includeRecorder(Number(ids[0][0]), request.paths);
     }
     let requested = request.paths || [];
     if (!requested.length) requested = request.target === 'head-unit' ? ['.'] : ['data', 'kvs', 'share', 'security'];
@@ -87,7 +118,8 @@ function scan() {
             const item = entry(name);
             let invalidNames = 0;
             if (item.kind === 'directory') {
-                const children = fs.readdirSync(name, { encoding: 'buffer' }).sort(Buffer.compare);
+                const children = fs.readdirSync(source(name), { encoding: 'buffer' }).sort(Buffer.compare);
+                if (recorder && name === path.dirname(recorder.visible)) children.push(Buffer.from('hdd'));
                 for (let i = children.length - 1; i >= 0; i--) {
                     const decoded = children[i].toString('utf8');
                     if (!Buffer.from(decoded, 'utf8').equals(children[i])) { invalidNames++; continue; }
@@ -104,9 +136,9 @@ function scan() {
 function open(request) {
     if (!known.has(request.path) || !within(root, request.path) || blocked(request.path)) throw new Error('File was not enumerated in this session');
     parents(request.path);
-    const before = fs.lstatSync(request.path);
+    const file = source(request.path), before = fs.lstatSync(file);
     if (!before.isFile() || signature(before) !== request.signature) throw new Error('File changed since enumeration: ' + request.path);
-    const fd = fs.openSync(request.path, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     if (signature(fs.fstatSync(fd)) !== request.signature) { fs.closeSync(fd); throw new Error('File changed while opening'); }
     return fd;
 }
@@ -126,7 +158,7 @@ function hash(request) {
             if (offset < request.prefix) prefix.update(chunk.slice(0, Math.min(count, request.prefix - offset)));
             offset += count;
         }
-        if (signature(fs.fstatSync(fd)) !== request.signature || signature(fs.lstatSync(request.path)) !== request.signature) throw new Error('File changed while hashing');
+        if (signature(fs.fstatSync(fd)) !== request.signature || signature(fs.lstatSync(source(request.path))) !== request.signature) throw new Error('File changed while hashing');
         return { sha256: all.digest('hex'), prefixSHA256: prefix.digest('hex') };
     } finally { fs.closeSync(fd); }
 }
@@ -143,11 +175,12 @@ function read(request) {
             if (!count) throw new Error('File ended during transfer');
             used += count;
         }
-        if (signature(fs.fstatSync(fd)) !== request.signature || signature(fs.lstatSync(request.path)) !== request.signature) throw new Error('File changed during transfer');
+        if (signature(fs.fstatSync(fd)) !== request.signature || signature(fs.lstatSync(source(request.path))) !== request.signature) throw new Error('File changed during transfer');
         return { offset: request.offset, data: buffer.toString('base64') };
     } finally { fs.closeSync(fd); }
 }
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+input.on('close', () => { if (recorder) fs.closeSync(recorder.fd); });
 input.on('line', (line) => {
     let reply;
     try {
