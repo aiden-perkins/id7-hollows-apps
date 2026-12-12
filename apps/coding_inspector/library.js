@@ -9,6 +9,7 @@ const Fields = require('./fields');
 const digest = (data) => crypto.createHash('sha256').update(data).digest('hex');
 const token = () => crypto.randomBytes(8).toString('hex');
 const archiveId = /^[0-9a-f]{64}$/;
+const faultName = /^fault-scan-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[0-9a-f]{6}\.json$/;
 const MAP_LIMIT = 256 * 1024;
 const inventoryName = /^vehicle-inventory-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[0-9a-f]{6}\.json$/;
 const isMap = (name) => /\.coding-map\.json$/i.test(name);
@@ -24,10 +25,23 @@ function captureOrigin(capture) {
     return 'Vehicle 0x' + N.hex(capture.addr) + ' · ' + capture.sgbd + ' · ' + capture.at;
 }
 
+// Node 8's writeFileSync(fd, ...) restarts at byte zero on every call.
+// Use the descriptor's current offset and finish short writes before the
+// next report chunk, including when a UTF-8 character straddles a write.
+function writeChunk(fd, piece) {
+    const bytes = Buffer.isBuffer(piece) ? piece : Buffer.from(piece);
+    let offset = 0;
+    while (offset < bytes.length) {
+        const count = fs.writeSync(fd, bytes, offset, bytes.length - offset, null);
+        if (!count) throw new Error('Could not finish writing the file.');
+        offset += count;
+    }
+}
+
 function writeFile(file, pieces) {
     const fd = fs.openSync(file, 'wx', 0o600);
     try {
-        for (const piece of pieces) fs.writeFileSync(fd, piece);
+        for (const piece of pieces) writeChunk(fd, piece);
         fs.fsyncSync(fd);
     } finally { fs.closeSync(fd); }
 }
@@ -39,6 +53,38 @@ function syncDirectory(dir) {
     catch (error) {
         if (error.code !== 'EINVAL' && error.code !== 'ENOTSUP' && error.code !== 'EOPNOTSUPP') throw error;
     } finally { fs.closeSync(fd); }
+}
+
+function replaceFile(file, bytes) {
+    const dir = directory(path.dirname(file));
+    const tmp = path.join(dir, '.save-' + token());
+    let previous;
+    try { previous = readFile(file, 1024 * 1024); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const replace = data => {
+        if (data === undefined) {
+            fs.unlinkSync(file);
+            return;
+        }
+        writeFile(tmp, [data]);
+        fs.renameSync(tmp, file);
+    };
+    try {
+        if (bytes === undefined && !previous) return;
+        replace(bytes);
+        try { syncDirectory(dir); }
+        catch (error) {
+            // rename (or removal) is already visible. Restore the prior
+            // contents before reporting failure to the draft on screen.
+            replace(previous);
+            syncDirectory(dir);
+            throw error;
+        }
+    } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
+}
+
+function replaceJson(file, doc) {
+    replaceFile(file, doc === null ? undefined : JSON.stringify(doc));
 }
 
 function inputPath(inbox, entry) {
@@ -54,7 +100,7 @@ function inputPath(inbox, entry) {
 function cleanDirectory(dir) {
     for (const name of fs.readdirSync(dir)) {
         if (name === 'original.ncd' || name === 'info.json' ||
-            /^draft-[0-9a-f]{64}\.json$/.test(name) || /^\.draft-[0-9a-f]{16}$/.test(name))
+            /^draft-[0-9a-f]{64}\.json$/.test(name) || /^\.(?:draft|save)-[0-9a-f]{16}$/.test(name))
             fs.unlinkSync(path.join(dir, name));
     }
     fs.rmdirSync(dir);
@@ -99,12 +145,7 @@ class Library {
                 if (!approval || approval.oldHash !== oldHash || approval.newHash !== newHash)
                     return { replacement: { oldHash, newHash, cafd: map.cafd, fields: map.fields.length } };
             }
-            const tmp = path.join(this.maps, '.' + token());
-            try {
-                writeFile(tmp, [raw]);
-                fs.renameSync(tmp, destination);
-                syncDirectory(this.maps);
-            } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
+            replaceFile(destination, raw);
             return { map };
         }
         const origin = ['App inbox', entry.folder].filter(Boolean).join(' / ');
@@ -135,7 +176,12 @@ class Library {
                 if (error.code !== 'EEXIST' && error.code !== 'ENOTEMPTY') throw error;
                 return { info: this.open(id).info, duplicate: true };
             }
-            syncDirectory(this.library);
+            try { syncDirectory(this.library); }
+            catch (error) {
+                fs.renameSync(destination, tmp);
+                syncDirectory(this.library);
+                throw error;
+            }
         } finally { if (fs.existsSync(tmp)) cleanDirectory(tmp); }
         return { info, duplicate: false };
     }
@@ -178,7 +224,7 @@ class Library {
         return Object.assign(N.decode(raw), { info, cafd: N.identity(info.name) });
     }
 
-    mapFor(image) {
+    suppliedMap(image) {
         if (!image.cafd || image.format !== 'srecord') return null;
         if (image.headerCafd && image.headerCafd !== image.cafd)
             throw new Error('NCD header and filename identify different CAFDs.');
@@ -191,9 +237,14 @@ class Library {
         } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
     }
 
+    mapFor(image) {
+        return this.suppliedMap(image) || require('./definitions').builtInMap(image);
+    }
+
     mappedReads(files) {
         const names = new Set(fs.readdirSync(this.maps));
-        return files.filter(f => f.format === 'srecord' && f.cafd && names.has(f.cafd + '.json'));
+        return files.filter(f => f.format === 'srecord' && f.cafd &&
+            (names.has(f.cafd + '.json') || require('./definitions').revisions.has(f.cafd)));
     }
 
     draftPath(id, hash) {
@@ -213,32 +264,27 @@ class Library {
     }
 
     saveDraft(id, hash, selections) {
-        const file = this.draftPath(id, hash), dir = path.dirname(file);
-        if (!selections.size) {
-            try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-        } else {
-            const doc = { schema: 1, baseline: id, fieldMap: hash, selections: Array.from(selections) };
-            const tmp = path.join(dir, '.draft-' + token());
-            try {
-                writeFile(tmp, [JSON.stringify(doc)]);
-                fs.renameSync(tmp, file);
-            } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
-        }
-        syncDirectory(dir);
+        replaceJson(this.draftPath(id, hash), selections.size ?
+            { schema: 1, baseline: id, fieldMap: hash, selections: Array.from(selections) } : null);
     }
 
     vehicleReports() {
         return fs.readdirSync(directory(this.reports)).filter(name => inventoryName.test(name)).sort().reverse();
     }
 
+    faultReports() {
+        return fs.readdirSync(directory(this.reports)).filter(name => faultName.test(name)).sort().reverse();
+    }
+
+    faultReport(name) {
+        if (!faultName.test(name)) throw new Error('Invalid diagnostic report name.');
+        const doc = JSON.parse(readFile(path.join(directory(this.reports), name), 8 * 1024 * 1024).toString('utf8'));
+        if (!require('./fault-report').isReport(doc)) throw new Error('Damaged diagnostic report.');
+        return doc;
+    }
+
     rememberUnits(identification) {
-        const file = path.join(this.dataDir, 'control-units.json');
-        const tmp = path.join(this.dataDir, '.units-' + token());
-        try {
-            writeFile(tmp, [JSON.stringify(identification)]);
-            fs.renameSync(tmp, file);
-            syncDirectory(this.dataDir);
-        } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
+        replaceJson(path.join(this.dataDir, 'control-units.json'), identification);
     }
 
     lastUnits() {
@@ -254,9 +300,19 @@ class Library {
     remove(id) {
         this.info(id);
         const tmp = path.join(this.library, '.removed-' + token());
-        fs.renameSync(path.join(this.library, id), tmp);
-        cleanDirectory(tmp);
-        syncDirectory(this.library);
+        const source = path.join(this.library, id);
+        fs.renameSync(source, tmp);
+        try { syncDirectory(this.library); }
+        catch (error) {
+            fs.renameSync(tmp, source);
+            syncDirectory(this.library);
+            throw error;
+        }
+        // Once the rename is durable, callers must retire the archived
+        // source even when cleanup of the hidden directory is incomplete.
+        try { cleanDirectory(tmp); syncDirectory(this.library); }
+        catch (error) { return 'Archived copy removed. Some temporary files may remain.'; }
+        return 'Archived copy removed.';
     }
 
     async export(name, pieces, extension, active) {
@@ -270,17 +326,25 @@ class Library {
             try {
                 for (const piece of pieces) {
                     if (!active()) throw new Error('Export cancelled.');
-                    fs.writeFileSync(fd, piece);
+                    writeChunk(fd, piece);
                     await new Promise((resolve) => setImmediate(resolve));
                 }
                 if (!active()) throw new Error('Export cancelled.');
                 fs.fsyncSync(fd);
             } finally { fs.closeSync(fd); }
-            fs.renameSync(tmp, path.join(dest, filename));
-            syncDirectory(dest);
+            const published = path.join(dest, filename);
+            fs.renameSync(tmp, published);
+            try { syncDirectory(dest); }
+            catch (error) {
+                // The rename is visible even when directory sync fails.
+                // Avoid a phantom History result and a duplicate on retry.
+                fs.unlinkSync(published);
+                syncDirectory(dest);
+                throw error;
+            }
         } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
         return path.join(dest, filename);
     }
 }
 
-module.exports = { Library, isMap, digest };
+module.exports = { Library, isMap, digest, replaceJson };

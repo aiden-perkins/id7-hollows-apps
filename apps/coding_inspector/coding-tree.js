@@ -4,6 +4,8 @@ const Fields = require('./fields');
 const { row, menu } = require('./menu');
 const { count } = require('./inspection');
 const { profileForCafd } = require('./coding-profiles');
+const Functions = require('./function-index');
+const Fdl = require('./fdl');
 
 function folder() { return { children: new Map(), fields: [] }; }
 
@@ -64,19 +66,27 @@ function openTree(nav, inspect, image, map, source, warning) {
     });
     const openRaw = (title, info) => nav.push(() => ({ title, info, count: raw.length, at: i => rawRow(raw[i]) }));
     const info = [image.cafd || image.info.name, source,
-        warning || (!map && 'No field definitions for this read.')].filter(Boolean).join('\n');
+        warning || (map ? map.namesWarning : 'No field definitions for this read.')].filter(Boolean).join('\n');
     if (!map) { openRaw('Coding data', info); return; }
     function openFolder(node, title) {
         const rows = [];
+        if (node === root) {
+            const names = map.fields.length + (map.vectors || []).length;
+            if (names || Fdl.count(map)) rows.push(row('Find function', Fdl.count(map) ? 'Name or address' : count(names, 'name'),
+                () => Functions.directory(nav, inspect, image, map)));
+            if (Fdl.count(map)) rows.push(row('All FDL fields', count(Fdl.count(map), 'location'),
+                () => Fdl.open(inspect, image, map)));
+        }
         for (const [name, child] of node.children)
             rows.push(row(name, '', () => openFolder(child, name)));
         for (const field of node.fields)
-            rows.push(row(field.name, Fields.value(image, field).text, () => inspect.fieldDetails(field, image)));
+            rows.push(row(field.name, Fields.value(image, field).text, () => inspect.fieldDetails(field, image, map)));
         if (node === root && raw.length) {
             rows.push(row('Unmapped data', count(raw.length, 'range'),
                 () => openRaw('Unmapped data', 'Includes bytes with unmapped bits.')));
         }
-        nav.push(() => menu(title, node === root ? info : image.cafd, rows));
+        if (node === root) rows.push(row('All data ranges', count(image.size, 'byte'), () => inspect.contents(image)));
+        nav.push(() => menu(title, node === root ? info : node.fields.some(f => f.community) ? Functions.notice : image.cafd, rows));
     }
     openFolder(root, 'Coding data');
 }

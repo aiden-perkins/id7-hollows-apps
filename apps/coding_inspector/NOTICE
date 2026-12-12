@@ -1,0 +1,16 @@
+Coding Inspector
+
+The iDrive 7 app kit and diagnostic dictionary come from idrive7-apps.
+https://github.com/cauliflowermossgrape/idrive7-apps/tree/3fed1429b8f77b0b46d3aec0aec455f03296d4e8
+The accompanying LICENSE contains the MIT terms and copyright notices.
+
+Expert uses a subset of Open CAFD Map contributors' public definition names.
+https://github.com/shamair28/OpenCAFDMap/tree/76550928254328f60bf3a98bf2a80eb68fe26751/definitions/untrimmed
+The project releases definition names without a separate licence under CC0.
+https://creativecommons.org/publicdomain/zero/1.0/
+Names transferred between software revisions are candidates. A matching
+location alone cannot establish what the car will do.
+
+Model catalogs, manuals and owner reports are research references. See
+Expert > Coding files > Option guide for the scope and source links. No APK,
+factory coding files or personal vehicle readings are included.

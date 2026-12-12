@@ -16,7 +16,7 @@ class Inbox {
         if (result.replacement) entry.status = 'Review map';
         else if (result.duplicate) entry.status = 'Already imported';
         else entry.status = result.map ? 'Map saved' : 'Archived';
-        if (result.info) this.invalidate();
+        if (result.info || result.map) this.invalidate(!!result.map);
         return result;
     }
 

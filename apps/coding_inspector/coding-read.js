@@ -56,12 +56,14 @@ function record(type, address, width, data) {
     return 'S' + type + bytes.toString('hex').toUpperCase();
 }
 
-async function readNcd(link, unit, profile, active) {
+async function readNcd(link, unit, profile, active, discovery) {
     if (!profilesFor(unit).includes(profile)) throw new Error('Unknown coding layout for this ECU.');
-    const check = async () => {
-        if (!await confirms(link, unit, profile, active)) throw new Error('CAFD revision changed. Refresh this ECU.');
-    };
-    await check();
+    // Discovery may skip a profile that is absent at the first check.
+    // Every subsequent mismatch means a read was interrupted.
+    if (!await confirms(link, unit, profile, active)) {
+        if (discovery) return null;
+        throw new Error('CAFD revision changed. Refresh this ECU.');
+    }
     const identity = identityBytes(profile);
     const lines = [record(0, 0, 2, identity)];
     for (const [did, length, optional] of profile.blocks) {
@@ -74,9 +76,9 @@ async function readNcd(link, unit, profile, active) {
         for (let start = 0; start < data.length; start += 32)
             lines.push(record(2, did * 256 + start, 3, data.slice(start, start + 32)));
     }
-    await check();
+    if (!await confirms(link, unit, profile, active)) throw new Error('CAFD revision changed. Refresh this ECU.');
     lines.push(record(5, lines.length - 1, 2, Buffer.alloc(0)));
     return Buffer.from(lines.join('\n') + '\n', 'ascii');
 }
 
-module.exports = { readableProfiles, readNcd };
+module.exports = { readableProfiles, readNcd, identityBytes, confirms };

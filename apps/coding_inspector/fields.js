@@ -55,7 +55,17 @@ function parseMap(data) {
                 values[n] = label(item.values[k], 'value label');
             });
         }
-        return { name, group: path.join(' / '), path, at, width, order, mask, divisor, values };
+        const field = { name, group: path.join(' / '), path, at, width, order, mask, divisor, values };
+        // A user-supplied exact map may explicitly associate a catalog part
+        // with an ECU. A matching display name alone never opts a field in.
+        if (item.owner !== undefined) {
+            const o = item.owner;
+            if (!o || !/^[A-Z0-9_]{1,96}$/.test(o.id) || !/^[A-Z0-9_]{1,32}$/.test(o.module) ||
+                typeof o.id !== 'string' || typeof o.module !== 'string')
+                throw new Error('Invalid owner setting for ' + name);
+            field.owner = { id: o.id, module: o.module, basis: 'Imported field map' };
+        }
+        return field;
     });
     return { cafd: doc.cafd.toUpperCase(), fields };
 }
@@ -75,14 +85,26 @@ function value(image, field) {
     return { number, text: describe(field, number) };
 }
 
-function changes(map, a, b) {
-    if (!map || a.format !== 'srecord' || b.format !== 'srecord' || a.cafd !== b.cafd || a.cafd !== map.cafd) return [];
+function comparison(map, a, b, secondMap) {
     const result = [];
+    let shared = 0;
+    if (!map || a.format !== 'srecord' || b.format !== 'srecord' || a.cafd !== b.cafd || a.cafd !== map.cafd ||
+        (secondMap && secondMap.cafd !== map.cafd)) return { shared, changes: result };
+    const key = f => JSON.stringify([f.at, f.width, f.order, f.mask, f.name, f.path]);
+    const other = secondMap && secondMap.cafd === map.cafd && new Map(secondMap.fields.map(f => [key(f), f]));
     for (const field of map.fields) {
-        const before = value(a, field), after = value(b, field);
-        if (before.number !== after.number || before.text !== after.text) result.push({ field, before, after });
+        const comparison = other ? other.get(key(field)) : field;
+        // Palette indexes are local to each read. If its layout no longer
+        // matches, leave this difference to the raw-byte comparison.
+        if (!comparison) continue;
+        const before = value(a, field), after = value(b, comparison);
+        if (before.number === null || after.number === null) continue;
+        shared++;
+        if (before.number !== after.number || before.text !== after.text) result.push({ field, before, after, comparison });
     }
-    return result;
+    return { shared, changes: result };
 }
 
-module.exports = { parseMap, describe, value, changes };
+function changes(map, a, b, secondMap) { return comparison(map, a, b, secondMap).changes; }
+
+module.exports = { parseMap, describe, value, changes, comparison };

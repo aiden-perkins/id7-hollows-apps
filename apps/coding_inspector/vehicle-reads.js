@@ -96,19 +96,25 @@ class VehicleReads {
     }
 
     history() {
-        const names = this.store().vehicleReports();
         const open = name => {
             const report = checkReport(this.store().vehicleReport(name));
             const notice = !report.identification && !report.identificationError ? 'ECU identification was not recorded' : '';
             this.nav.push(() => this.view('Saved vehicle read', report, notice, []));
         };
-        if (names.length === 1) { open(names[0]); return; }
-        this.nav.push(() => ({ title: 'Saved vehicle reads', info: names.length ? 'Newest first' : 'Read the vehicle to save an inventory here.',
-            count: names.length, at: i => {
-                const date = names[i].slice('vehicle-inventory-'.length, -12)
-                    .replace(/T(\d\d)-(\d\d)-(\d\d)-(\d{3})Z$/, ' $1:$2:$3.$4 UTC');
-                return row(date, '', () => open(names[i]));
-            } }));
+        this.nav.push(() => {
+            const names = this.store().vehicleReports();
+            const rows = [row('Read vehicle', 'New report', () => this.read())];
+            for (const name of names) {
+                try {
+                    const r = checkReport(this.store().vehicleReport(name));
+                    const units = r.identification && r.identification.units.length;
+                    const partial = !units || r.identificationError || r.headUnit.values.some(f => f.value === null);
+                    rows.push(Object.assign(row(stamp(r.headUnit.at), [partial && 'Partial', units && count(units, 'control unit')]
+                        .filter(Boolean).join(' · '), () => open(name)), { id: name }));
+                } catch (error) { rows.push(row(name, 'Damaged report')); }
+            }
+            return menu('Vehicle reports', names.length ? 'Newest first' : 'Read the vehicle to save an inventory here.', rows);
+        });
     }
 }
 

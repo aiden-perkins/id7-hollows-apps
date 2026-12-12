@@ -1,0 +1,228 @@
+'use strict';
+
+const { Draft, parts: encodedParts, choiceIssue, limits } = require('./planner');
+const { digest } = require('./library');
+const { numberFor, permits, describeChoice } = require('./options');
+const { valueSource } = require('./option-evidence');
+
+function stateOf(item, edit) {
+    if (!item || item.missing.length || !item.choices.includes(edit.choice)) return 'unavailable';
+    if (item.signature === edit.signature) return 'pending';
+    // A zone stores an index into its own color library. The library may
+    // have changed or moved slots. An unchanged, uniquely named original
+    // and target still identify the same colors in this read.
+    if (item.preset && item.known && item.original === edit.original) return 'pending';
+    if (item.known && item.original === edit.choice) return item.fresh ? 'matched' : 'unconfirmed';
+    return 'conflict';
+}
+
+// The mode slot and the iDrive menu are one decision. Only a valid,
+// complete pair can make its slot available to a separate startup edit.
+// Keep the original item for comparisons and for undoing the proposal.
+function withStartupMode(items, edits) {
+    const start = items.get('FES_DEFAULT_MODE'), plus = items.get('FES_COMFORT_PLUS');
+    if (!start || !plus || !plus.ready || !start.choiceIssues['COMFORT+']) return items;
+    const edit = edits.find(e => e.id === plus.id);
+    if (!edit || edit.choice !== 'On' || stateOf(plus, edit) !== 'pending') return items;
+    const field = start.bindings[0], slot = plus.bindings.find(b => b.read === field.read);
+    if (!slot) return items;
+    const planned = [{ feature: plus.id, field: slot.field, number: numberFor(slot, 'On') }];
+    const value = numberFor(field, 'COMFORT+');
+    if (value === null || choiceIssue(field.read.image, field.field, value, planned)) return items;
+    const choiceIssues = Object.assign({}, start.choiceIssues);
+    delete choiceIssues['COMFORT+'];
+    const choiceConditions = Object.assign({}, start.choiceConditions,
+        { 'COMFORT+': 'Requires the COMFORT PLUS setting in this draft.' });
+    const choices = start.expected.filter(v => v === 'COMFORT+' || start.choices.includes(v));
+    const ready = choices.some(v => v !== start.original);
+    return new Map(items).set(start.id, Object.assign({}, start, { choices, choiceIssues, choiceConditions, ready,
+        reason: ready ? '' : 'Already set' }));
+}
+
+// A change is identified by the owner's decision. The same decision can
+// expand to several disjoint bit fields, including ones in another ECU.
+class OwnerDraft {
+    constructor(items, edits, persist) {
+        this.readings = items;
+        this.items = withStartupMode(items, edits);
+        this.edits = edits;
+        this.persist = persist;
+    }
+
+    get(id) { return this.edits.find(e => e.id === id); }
+
+    proposed(item) {
+        const edit = this.get(item.id);
+        return edit && this.status(edit) === 'pending' ? edit.choice : item.original;
+    }
+
+    pairIssue(item, choice, edits) {
+        const rule = limits.find(r => r.ids.includes(item.id));
+        if (!rule) return '';
+        const values = rule.ids.map(id => {
+            const f = this.items.get(id);
+            if (!f || !f.bindings[0] || f.missing.length) return null;
+            const edit = edits.find(e => e.id === id);
+            const proposed = f === item ? choice : edit && stateOf(f, edit) === 'pending' ? edit.choice : null;
+            if (proposed != null && proposed !== f.original) return numberFor(f.bindings[0], proposed);
+            // An off-list threshold still participates in the comparison.
+            // Both members use the same numeric scale on this revision.
+            return f.bindings[0].raw;
+        });
+        return values.includes(null) || rule.valid(...values) ? '' : rule.issue;
+    }
+
+    issue(item, choice, edits) {
+        if (item.id === 'FES_DEFAULT_MODE' && choice === 'COMFORT+') {
+            const parent = this.items.get('FES_COMFORT_PLUS');
+            const edit = parent && (edits || this.edits).find(e => e.id === parent.id);
+            if (edit && (edit.choice !== 'On' || !['pending', 'matched'].includes(stateOf(parent, edit))))
+                return 'Keep COMFORT PLUS on to use it at startup.';
+        }
+        if (item.id === 'FES_COMFORT_PLUS' && choice === 'Off') {
+            const start = this.items.get('FES_DEFAULT_MODE');
+            const edit = (edits || this.edits).find(e => e.id === 'FES_DEFAULT_MODE');
+            if (start && start.original === 'COMFORT+' && (!edit || stateOf(start, edit) !== 'pending'))
+                return 'Choose another startup mode before turning off COMFORT PLUS.';
+        }
+        return this.pairIssue(item, choice, edits || this.edits);
+    }
+
+    // A preset and its individual controls share fields. Let the owner
+    // revise or undo the existing decision before starting another one.
+    alternative(item, edits) {
+        return (edits || this.edits).find(e => {
+            const other = this.items.get(e.id);
+            return other && stateOf(other, e) === 'pending' &&
+                ((item.combined || []).includes(other.id) || (other.combined || []).includes(item.id));
+        });
+    }
+
+    blocked(item, edits) {
+        if (this.alternative(item, edits)) return true;
+        if (item.id === 'DZM_VARIANTE' && (edits || this.edits).some(e => e.id === 'GLOBAL_LAYOUT_VARIANTE'))
+            return true;
+        if (!item.requires) return false;
+        const parent = this.items.get(item.requires);
+        if (!parent) return true;
+        const edit = (edits || this.edits).find(e => e.id === parent.id);
+        if (edit) return stateOf(parent, edit) !== 'pending' || !permits(item, edit.choice);
+        return !parent.known || !permits(item, parent.original);
+    }
+
+    dependents(id, nextValue) {
+        const original = this.items.get(id);
+        const rule = original && nextValue === original.original && limits.find(r => r.ids.includes(id));
+        return this.edits.filter(e => {
+            const item = this.items.get(e.id);
+            if (!item) return false;
+            if (rule && e.id !== id && rule.ids.includes(e.id) && this.pairIssue(original, nextValue, this.edits)) return true;
+            if (id === 'FES_COMFORT_PLUS' && nextValue !== 'On' && item.id === 'FES_DEFAULT_MODE')
+                return e.choice === 'COMFORT+';
+            if (id === 'GLOBAL_LAYOUT_VARIANTE' && item.id === 'DZM_VARIANTE')
+                return nextValue !== this.proposed(this.items.get(id));
+            return item.requires === id && !permits(item, nextValue);
+        });
+    }
+
+    update(next) {
+        // Construct the projections and save before publishing the new state.
+        // The previous choices survive both overlap errors and failed saves.
+        const proposed = new OwnerDraft(this.readings, next, this.persist);
+        proposed.projections(next);
+        try { this.persist(next); }
+        catch (error) { throw new Error("Couldn't save this change. Try again."); }
+        this.edits = next;
+        this.items = proposed.items;
+    }
+
+    set(item, choice, removeDependents) {
+        if (!item || this.items.get(item.id) !== item) throw new Error('Settings changed. Open this choice again.');
+        const undo = choice === null || choice === item.original;
+        if (!undo && (!item.ready || !item.choices.includes(choice))) throw new Error('This choice is unavailable.');
+        if (!undo && this.blocked(item)) throw new Error('Choose the required setting first.');
+        const remove = this.dependents(item.id, undo ? item.original : choice);
+        if (remove.length && !removeDependents) throw new Error('Another change needs this setting.');
+        const next = this.edits.filter(e => !remove.includes(e));
+        const index = next.findIndex(e => e.id === item.id);
+        if (undo) {
+            if (index >= 0) next.splice(index, 1);
+        } else {
+            const edit = { id: item.id, title: item.title, original: item.original, signature: item.signature, choice };
+            if (index < 0) next.push(edit);
+            else next[index] = edit;
+        }
+        const problem = this.issue(item, undo ? item.original : choice, next);
+        if (problem && !(undo && limits.some(r => r.ids.includes(item.id)))) throw new Error(problem);
+        this.update(next);
+    }
+
+    remove(id) { this.update(this.edits.filter(e => e.id !== id)); }
+    discard() { this.update([]); }
+
+    reconcile() {
+        const next = this.edits.filter(e => stateOf(this.items.get(e.id), e) !== 'matched');
+        if (next.length !== this.edits.length) this.update(next);
+    }
+
+    status(edit, edits) {
+        const item = this.items.get(edit.id);
+        const state = stateOf(item, edit);
+        return state === 'pending' && (this.blocked(item, edits) || this.issue(item, edit.choice, edits)) ? 'blocked' : state;
+    }
+
+    projections(edits, checkAssignments = false) {
+        const files = new Map();
+        for (const edit of edits) {
+            if (this.status(edit, edits) !== 'pending') continue;
+            const item = this.items.get(edit.id);
+            for (const b of item.bindings) {
+                const image = b.read.image;
+                if (!files.has(image)) files.set(image, []);
+                files.get(image).push({ field: b.field, number: numberFor(b, edit.choice), feature: edit.id,
+                    module: b.module, ecu: b.read.addr, before: b.raw });
+            }
+        }
+        return Array.from(files, ([image, parts]) => {
+            const fields = parts.map(part => part.field);
+            const map = { cafd: image.cafd, sha256: digest(JSON.stringify(fields)), fields };
+            const draft = new Draft(image, map, new Map(), parts);
+            for (const c of draft.choices) draft.select(c, parts[c.index].number);
+            const report = draft.report(checkAssignments);
+            // Each decision owns every required bit, including any part
+            // that already equals its target and needs no separate write.
+            // Another imported field must not change such a retained bit.
+            const bytes = new Map(report.changedBytes.map(b => [Number(b.address), b.proposed]));
+            for (const p of parts) {
+                const original = encodedParts(p.field, p.before);
+                for (const [i, b] of encodedParts(p.field, p.number).entries()) {
+                    const projected = bytes.has(b.at) ? bytes.get(b.at) & b.mask : original[i].bits;
+                    if (projected !== b.bits) throw new Error('Another change conflicts with ' + p.field.name + '.');
+                }
+            }
+            return { baseline: report.baseline, projectionMap: report.fieldMap, changedBytes: report.changedBytes,
+                assignmentChecks: report.assignmentChecks,
+                fields: parts.map(part => ({ feature: part.feature, function: part.field.name,
+                    at: part.field.at, mask: part.field.mask, width: part.field.width, order: part.field.order,
+                    module: part.module, ecu: part.ecu, before: part.before, proposed: part.number,
+                    source: valueSource(part.field, part.number), basis: part.field.owner.basis, limit: part.field.owner.limit,
+                    references: part.field.owner.evidence })) };
+        });
+    }
+
+    report(source) {
+        const changes = this.edits.map(e => {
+            const status = this.status(e), item = this.items.get(e.id);
+            const change = { id: e.id, title: e.title, original: e.original, proposed: e.choice, status };
+            if (status === 'pending') Object.assign(change, {
+                effect: item.effect, condition: item.condition, sources: item.sources, references: item.references,
+                evidence: describeChoice(item, e.choice), equipment: item.equipment
+            });
+            return change;
+        });
+        return { schema: 1, kind: 'customize-draft', created: new Date().toISOString(), source: source.title,
+            sourceTime: source.at, localOnly: true, changes, projections: this.projections(this.edits, true) };
+    }
+}
+
+module.exports = { OwnerDraft };

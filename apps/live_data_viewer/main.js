@@ -94,6 +94,7 @@ mgu.run({
         const demoDriveMode = () => ctx.settings.get('demoDriveMode') || 'SPORT EXPERT';
         let demo = canDemo && ctx.settings.get('demo') === 'on' ? new Demo(model.settings, demoDriveMode()) : null;
         const services = new Services(ctx, model);
+        services.diagnostic.onRequest = (op, error, at) => { if (visit) visit.request(op, error, at); };
         const timing = new StatusTiming(ctx, services.diagnostic, () => {
             if (state.page === 'status') redraw();
         }, (id, at, value, bank, pid) => {

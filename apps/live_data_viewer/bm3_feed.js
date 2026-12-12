@@ -209,7 +209,7 @@ class StatusTiming {
         try {
             const reply = await this.diagnostic.requestTiming(session.connection, bank.target, sid, data, timeoutMs,
                 () => cleanup ? session.run.connection === session.connection : this._active(session),
-                cleanup ? () => !session.run.active : null, options.engineIdentification);
+                cleanup ? () => !session.run.active : null, options);
             const uds = reply.uds;
             if (uds[0] === 0x7F) {
                 const nrc = uds[2];
@@ -423,7 +423,7 @@ class StatusTiming {
         const base = entries[0].d;
         const ranges = fullArray ? [{ pid: base.pid, bytes: base.bytes * base.m.arraySize }] : entries.map(({ d }) => d);
         const group = { did, entries, name, fullArray, bytes: ranges.reduce((n, range) => n + range.bytes, 0),
-            lastAt: 0, failures: 0 };
+            lastAt: 0, failures: 0, timeouts: 0 };
         await this._define(session, bank, did, ranges, 'Define ' + name);
         try {
             const reply = await this._readGroup(session, bank, group, 'Verify ' + name, SETUP_DEADLINE_MS);
@@ -440,7 +440,12 @@ class StatusTiming {
         }
     }
     async _readGroup(session, bank, group, phase, timeoutMs) {
-        const reply = await this._request(session, bank, phase, 0x22, word(group.did), { timeoutMs, length: group.bytes + 3 });
+        // Only a recurring read can share a packet. The first standalone read
+        // must have passed the exact-length check and reached _publish.
+        const reply = await this._request(session, bank, phase, 0x22, word(group.did), {
+            timeoutMs, length: group.bytes + 3, verifiedBytes: group.lastAt ? group.bytes : undefined,
+            standalone: group.failures > 0,
+        });
         const slot = group.nextAt || reply.startedAt;
         group.nextAt = slot + (Math.max(0, Math.floor((reply.startedAt - slot) / STATUS_POLL_MS)) + 1) * STATUS_POLL_MS;
         group.timeoutMs = Math.min(SETUP_DEADLINE_MS, Math.max(POLL_DEADLINE_MS, Math.ceil(reply.elapsedMs * 1.5)));
@@ -481,7 +486,7 @@ class StatusTiming {
                     const reply = await this._readGroup(session, bank, group, 'Poll ' + group.name, group.timeoutMs);
                     if (!this._active(session)) break;
                     this._publish(bank, group, reply.uds, reply.receivedAt);
-                    group.failures = 0; group.retryAt = 0;
+                    group.failures = 0; group.timeouts = 0; group.retryAt = 0;
                     this._issue(bank, group.name, null);
                 } catch (error) {
                     if (!this._active(session)) break;
@@ -497,7 +502,12 @@ class StatusTiming {
                         return !group.fullArray && supportsArrayRead(bank, group.entries) &&
                             (sizeRefused(error) || wrongReplyWidth(error));
                     }
-                    group.retryAt = Date.now() + retryDelay(++group.failures, error);
+                    // Back off this group after consecutive silent polls. A
+                    // healthy bank or a pressure read can use those turns.
+                    group.failures++;
+                    group.timeouts = error.kind === 'timeout' ? group.timeouts + 1 : 0;
+                    group.retryAt = Date.now() + (group.timeouts > 1 ?
+                        Math.min(30000, MAX_RETRY_MS * 2 ** Math.min(3, group.timeouts - 2)) : retryDelay(group.failures, error));
                 }
             }
         } finally {

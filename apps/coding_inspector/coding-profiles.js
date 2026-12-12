@@ -1,151 +1,9 @@
 'use strict';
+const { variants, profiles } = require('./revisions');
 
-// E-Sys CAF schema 01.04.00 uses the data group address as its read identifier.
-// These layouts contain only coordinates and lengths observed in the saved NCDs.
-// The address and SGBD select candidates. A live eight-byte CAF identity must match.
-const variants = {
-    0x12: ['0F26B8', 'DME_BAC2'],
-    0x13: ['0F26B8', 'DME_BAC2'],
-    0x37: ['0F2590', 'RAM'],
-    0x40: ['0F2680', 'BDC_BODY3'],
-    0x43: ['0F26C0', 'FLM2'],
-    0x44: ['0F26D0', 'FLM2'],
-    0x5D: ['0F24F0', 'KAFAS4'],
-    0x63: ['0F25B0', 'HU_MGU'],
-};
-
-// An optional block occurred in one of two E-Sys reads of the same revision.
-// Omit it only if the ECU explicitly returns requestOutOfRange.
-const profiles = {
-    BDC_BODY3: [
-        {
-            cafd: 'CAFD_000017BD_203_068_172', identityDid: 0x350E,
-            blocks: [
-                [0x3500, 1], [0x3501, 10], [0x3502, 10], [0x3503, 10], [0x3504, 15],
-                [0x3505, 10], [0x350A, 14], [0x350B, 1], [0x350D, 5], [0x350E, 8],
-                [0x350F, 132],
-            ]
-        },
-        {
-            cafd: 'CAFD_00001DF8_016_067_022', identityDid: 0x3535,
-            blocks: [
-                [0x3530, 252], [0x3531, 232], [0x3532, 252], [0x3533, 81], [0x3534, 5],
-                [0x3535, 8], [0x3536, 132],
-            ]
-        },
-        {
-            cafd: 'CAFD_000044ED_008_034_216', identityDid: 0x3517,
-            blocks: [
-                [0x3510, 48], [0x3512, 248], [0x3513, 248], [0x3516, 5], [0x3517, 8],
-                [0x3518, 132],
-            ]
-        },
-        {
-            cafd: 'CAFD_00004694_016_055_031', identityDid: 0x3651,
-            blocks: [
-                [0x3645, 236], [0x3646, 252], [0x3647, 252], [0x3648, 252], [0x3649, 252],
-                [0x364A, 252], [0x364B, 252], [0x364C, 252], [0x364D, 252], [0x364E, 252],
-                [0x364F, 252], [0x3650, 5], [0x3651, 8], [0x3652, 132],
-            ]
-        },
-        {
-            cafd: 'CAFD_000051DD_017_072_004', identityDid: 0x3621,
-            blocks: [
-                [0x3600, 243], [0x3601, 70], [0x3602, 3], [0x3603, 214], [0x3604, 242],
-                [0x3605, 200], [0x3606, 37], [0x3607, 60], [0x3608, 22], [0x3609, 104],
-                [0x360A, 184], [0x360B, 160], [0x360C, 200], [0x360D, 25], [0x360E, 9],
-                [0x360F, 67], [0x3610, 150], [0x3612, 240], [0x3613, 240], [0x3614, 250],
-                [0x3615, 250], [0x3616, 65], [0x3617, 241], [0x3618, 202], [0x3619, 242],
-                [0x361A, 158], [0x361B, 182], [0x361C, 182], [0x361E, 28], [0x361F, 105],
-                [0x3620, 5], [0x3621, 8], [0x3622, 132],
-            ]
-        },
-        {
-            cafd: 'CAFD_00005665_013_072_003', identityDid: 0x370C,
-            blocks: [
-                [0x3700, 195], [0x3701, 243], [0x3702, 3], [0x3703, 200], [0x3704, 240],
-                [0x3705, 240], [0x3706, 242], [0x3707, 214], [0x3708, 37], [0x3709, 212],
-                [0x370A, 105], [0x370B, 5], [0x370C, 8], [0x370D, 132],
-            ]
-        },
-        {
-            cafd: 'CAFD_00007083_029_060_008', identityDid: 0x3455,
-            blocks: [
-                [0x3000, 10], [0x3001, 74], [0x3002, 40], [0x3003, 144], [0x3005, 25],
-                [0x3006, 11], [0x3020, 29], [0x3022, 8], [0x3024, 6], [0x3030, 45],
-                [0x3031, 14], [0x3040, 28], [0x3041, 51], [0x3042, 71], [0x3070, 16],
-                [0x3072, 50], [0x3073, 86], [0x3075, 22], [0x3080, 47], [0x3090, 27],
-                [0x3091, 19], [0x30A0, 47], [0x30C0, 5], [0x30D0, 12], [0x30D1, 6],
-                [0x30D2, 76], [0x30D3, 3], [0x30E0, 5], [0x3100, 6], [0x3101, 10],
-                [0x3105, 8], [0x3110, 44], [0x3111, 28], [0x3120, 22], [0x3130, 6],
-                [0x3131, 80], [0x3140, 17], [0x3141, 13], [0x3142, 21], [0x3143, 8],
-                [0x3144, 13], [0x3150, 5], [0x3190, 9], [0x3200, 12], [0x3210, 21],
-                [0x3221, 36], [0x3420, 32], [0x3422, 25], [0x3423, 4], [0x3424, 127],
-                [0x3425, 5], [0x3426, 5], [0x3427, 91], [0x3450, 4], [0x3451, 252],
-                [0x3452, 120], [0x3453, 4], [0x3454, 5], [0x3455, 8], [0x3456, 132],
-            ]
-        },
-    ],
-    DME_BAC2: [
-        {
-            cafd: 'CAFD_00002742_000_185_095', identityDid: 0x3031,
-            blocks: [
-                [0x3010, 100], [0x3020, 100], [0x3030, 5], [0x3031, 8], [0x3032, 132],
-            ]
-        },
-    ],
-    FLM2: [
-        {
-            cafd: 'CAFD_000043AF_015_192_000', identityDid: 0x37F0,
-            blocks: [
-                [0x3000, 27], [0x3001, 127], [0x3002, 87], [0x3003, 252], [0x3004, 252],
-                [0x3005, 252], [0x3006, 252], [0x3007, 252], [0x3008, 252], [0x3009, 252],
-                [0x300A, 168], [0x300B, 250], [0x300C, 245], [0x300D, 252], [0x300E, 113],
-                [0x300F, 130], [0x3010, 100], [0x3011, 252], [0x3012, 140], [0x3013, 97],
-                [0x3014, 230], [0x37EF, 5], [0x37F0, 8], [0x37F1, 132],
-            ]
-        },
-    ],
-    HU_MGU: [
-        {
-            cafd: 'CAFD_00003E52_008_010_064', identityDid: 0x3015,
-            blocks: [
-                [0x3000, 151], [0x3001, 150], [0x3002, 150], [0x3003, 150], [0x3004, 150],
-                [0x3005, 151], [0x3006, 150], [0x3007, 150], [0x3008, 150], [0x3009, 150],
-                [0x300A, 150], [0x300B, 80], [0x300C, 150], [0x300D, 150], [0x300E, 100],
-                [0x300F, 10], [0x3010, 30], [0x3011, 249], [0x3012, 252], [0x3013, 150],
-                [0x3014, 5], [0x3015, 8], [0x3016, 132, true],
-            ]
-        },
-    ],
-    KAFAS4: [
-        {
-            cafd: 'CAFD_000040F8_013_002_007', identityDid: 0x3006,
-            blocks: [
-                [0x3000, 16], [0x3001, 123], [0x3002, 80], [0x3003, 176], [0x3004, 201],
-                [0x3005, 5], [0x3006, 8], [0x3007, 132],
-            ]
-        },
-        {
-            cafd: 'CAFD_000040F9_013_005_023', identityDid: 0x3114,
-            blocks: [
-                [0x3100, 152], [0x3101, 23], [0x3102, 106], [0x3103, 67], [0x3104, 7],
-                [0x310B, 163], [0x310C, 5], [0x310D, 7], [0x310E, 7], [0x310F, 13],
-                [0x3110, 5], [0x3111, 6], [0x3112, 14], [0x3113, 5], [0x3114, 8],
-                [0x3115, 132, true],
-            ]
-        },
-    ],
-    RAM: [
-        {
-            cafd: 'CAFD_00004224_018_002_161', identityDid: 0x3007,
-            blocks: [
-                [0x3000, 9], [0x3001, 34], [0x3002, 11], [0x3003, 140], [0x3004, 252],
-                [0x3005, 252], [0x3006, 5], [0x3007, 8], [0x3008, 132],
-            ]
-        },
-    ],
-};
+// Historical address/SGBD pairs narrow the search only. The reader matches
+// the eight-byte identity before and after reading exact-width data groups.
+const byRevision = new Map(profiles.map(profile => [profile.cafd, profile]));
 
 function variantFor(unit) {
     const entry = variants[unit.addr];
@@ -153,15 +11,14 @@ function variantFor(unit) {
 }
 
 function profilesFor(unit) {
-    return profiles[variantFor(unit)] || [];
+    return variantFor(unit) ? profiles.filter(p => p.addresses.includes(unit.addr)) : [];
 }
 
-function profileForCafd(cafd) {
-    for (const variant of Object.keys(profiles)) {
-        const profile = profiles[variant].find(p => p.cafd === cafd);
-        if (profile) return profile;
-    }
-    return null;
+function profileForCafd(cafd) { return byRevision.get(cafd) || null; }
+
+function moduleFor(cafd) {
+    const p = byRevision.get(cafd);
+    return p ? variants[p.addresses[0]][1] : null;
 }
 
-module.exports = { variantFor, profilesFor, profileForCafd };
+module.exports = { variantFor, profilesFor, profileForCafd, moduleFor };

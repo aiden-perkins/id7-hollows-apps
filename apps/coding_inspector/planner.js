@@ -1,7 +1,28 @@
 'use strict';
 const N = require('./ncd');
 const Fields = require('./fields');
-const { row } = require('./menu');
+const Fdl = require('./fdl');
+const { row, menu } = require('./menu');
+const { guardIssue } = require('./definitions');
+const { valueSource, valueHint } = require('./option-evidence');
+
+// The Expert file planner can project one side of a paired setting, but
+// the equipment and operating-mode checks that this file proves still apply.
+function choiceIssue(image, field, number, planned) {
+    const owner = field.owner;
+    if (!owner) return '';
+    if (owner.preserveMask) {
+        const original = Fields.value(image, field).number;
+        if (field.values[original] === undefined) return 'Unknown climate configuration.';
+        if ((original ^ number) & owner.preserveMask) return 'Keep the current ventilation setting.';
+    }
+    const tests = owner.choiceAvailableWhen;
+    return guardIssue(image, owner.availableWhen) || (tests && guardIssue(image, tests[field.values[number]], planned)) || '';
+}
+
+function alternatives(image, field, original, planned) {
+    return Object.keys(field.values).map(Number).filter(n => n !== original && !choiceIssue(image, field, n, planned));
+}
 
 // Project only the mapped bits onto the original bytes. The source image is
 // shared with the inspector and remains byte-for-byte the owner's read.
@@ -15,34 +36,113 @@ function parts(field, number) {
     return result;
 }
 
+// Store thresholds in the same units the field uses. A mile preset and
+// a kilometer preset can represent the same number. The brief fuel alert
+// comes first while remaining range is falling. Zero disables only that one.
+const limits = [
+    { ids: ['FZD_CHIRP_LEVEL_LOW', 'FZD_CHIRP_LEVEL_HIGH'], valid: (low, high) => low <= high,
+        issue: 'Keep the quieter lock sound at or below the louder level.' },
+    { ids: ['CC_RW_WARNUNG', 'CC_RW_WARNUNG_2'], valid: (lasting, brief) => brief === 0 || lasting < brief,
+        issue: 'Choose a brief alert above the persistent alert, or turn the brief alert off.' }
+];
+
+// A file draft can change both the selector and the value it qualifies.
+// Check the resulting bytes as a unit in addition to checking every
+// proposal against the original. A draft cannot supply missing equipment.
+function validateSet(image, map, selections) {
+    if (!selections.size) return;
+    const changed = Array.from(selections, ([i, number]) => ({ field: map.fields[i], number }));
+    if (!changed.some(c => c.field.owner)) return;
+    const ids = new Set(changed.filter(c => c.field.owner).map(c => c.field.owner.id));
+    const rules = limits.filter(r => r.ids.some(id => ids.has(id)));
+    if (ids.has('FES_COMFORT_PLUS') || ids.has('FES_DEFAULT_MODE')) rules.push({
+        ids: ['FES_DEFAULT_MODE', 'FES_COMFORT_PLUS'], valid: (mode, slot) => mode !== 5 || slot === 5,
+        issue: 'Keep COMFORT PLUS on to use it at startup.'
+    });
+    for (const rule of rules) {
+        const values = rule.ids.map(id => {
+            const match = f => f.owner && f.owner.id === id;
+            const change = changed.find(c => match(c.field));
+            if (change) return change.number;
+            const field = map.fields.find(match);
+            return field ? Fields.value(image, field).number : null;
+        });
+        if (!values.includes(null) && !rule.valid(...values)) throw new Error(rule.issue);
+    }
+    if (changed.length < 2) return;
+    const dependent = changed.filter(({ field: f }) => f.owner && (f.owner.availableWhen || f.owner.choiceAvailableWhen));
+    if (!dependent.length) return;
+    const writes = [].concat(...changed.map(c => parts(c.field, c.number)));
+    const spans = image.spans.map(span => {
+        const edits = writes.filter(b => b.at >= span.start && b.at < span.start + span.bytes.length);
+        if (!edits.length) return span;
+        const bytes = Buffer.from(span.bytes);
+        for (const b of edits) {
+            const offset = b.at - span.start;
+            bytes[offset] = (bytes[offset] & ~b.mask) | b.bits;
+        }
+        return { start: span.start, bytes };
+    });
+    const result = Object.assign({}, image, { spans });
+    for (const { field, number } of dependent) {
+        const issue = choiceIssue(result, field, number);
+        if (issue) throw new Error(field.name + ' · ' + issue);
+    }
+}
+
 class Draft {
-    constructor(image, map, selections) {
+    constructor(image, map, selections, planned) {
         if (!map || image.format !== 'srecord' || !image.cafd || map.cafd !== image.cafd)
             throw new Error('The planner needs addressed data and a field map for this exact CAFD.');
         this.image = image;
         this.map = map;
         this.selections = selections;
+        this.planned = planned;
         this.choices = map.fields.map((f, index) => ({ index, field: f, before: Fields.value(image, f) }))
-            .filter(c => c.before.number !== null && Object.keys(c.field.values).some(n => Number(n) !== c.before.number));
+            .filter(c => c.before.number !== null && alternatives(image, c.field, c.before.number, planned).length);
     }
 
-    select(choice, number) {
+    stage(choice, number, next) {
         if (!this.choices.includes(choice)) throw new Error('Unknown setting.');
         const { field, before, index } = choice;
-        if (number === before.number) { this.selections.delete(index); return; }
+        if (number === before.number) { next.delete(index); return; }
         if (!Number.isInteger(number) || field.values[number] === undefined)
             throw new Error('Choose a value declared in the field map.');
+        const issue = choiceIssue(this.image, field, number, this.planned);
+        if (issue) throw new Error(issue);
         const target = parts(field, number);
-        for (const [otherIndex, otherValue] of this.selections) {
+        for (const [otherIndex, otherValue] of next) {
             if (otherIndex === index) continue;
             const other = this.map.fields[otherIndex];
             if (parts(other, otherValue).some(b => target.some(a => a.at === b.at && (a.mask & b.mask))))
                 throw new Error('Overlaps the selection for ' + other.name + '. Restore that setting first.');
         }
-        this.selections.set(index, number);
+        next.set(index, number);
     }
 
-    report() {
+    select(choice, number) {
+        const next = new Map(this.selections);
+        this.stage(choice, number, next);
+        // OwnerDraft supplies all participating fields together. Validate
+        // that batch after the last part has been staged, before display.
+        if (!this.planned) validateSet(this.image, this.map, next);
+        if (next.has(choice.index)) this.selections.set(choice.index, number);
+        else this.selections.delete(choice.index);
+    }
+
+    restore(pairs) {
+        const choices = new Map(this.choices.map(c => [c.index, c])), next = new Map();
+        for (const pair of pairs) {
+            if (!Array.isArray(pair) || pair.length !== 2 || next.has(pair[0])) throw new Error('Invalid entry.');
+            this.stage(choices.get(pair[0]), pair[1], next);
+        }
+        validateSet(this.image, this.map, next);
+        this.selections.clear();
+        for (const [index, number] of next) this.selections.set(index, number);
+    }
+
+    report(checkAssignments = true) {
+        validateSet(this.image, this.map, this.selections);
         const changes = [], bytes = new Map();
         for (const choice of this.choices) {
             const { index, field, before } = choice;
@@ -50,7 +150,9 @@ class Draft {
             const number = this.selections.get(index);
             changes.push({ group: field.group, name: field.name, address: N.address(field.at), width: field.width,
                 mask: '0x' + N.hex(field.mask), byteOrder: field.order, before,
-                proposed: { number, text: Fields.describe(field, number) } });
+                proposed: { number, text: Fields.describe(field, number), source: valueSource(field, number) },
+                basis: field.owner && field.owner.basis, limit: field.owner && field.owner.limit,
+                references: field.owner && field.owner.evidence, communityLayout: field.community });
             for (const part of parts(field, number)) {
                 if (!bytes.has(part.at)) {
                     const original = N.read(this.image, part.at, 1)[0];
@@ -63,9 +165,10 @@ class Draft {
         }
         const changedBytes = Array.from(bytes.keys()).sort((a, b) => a - b).map(at => bytes.get(at))
             .filter(b => b.before !== b.proposed);
-        return { schema: 1, kind: 'ncd-settings-draft', example: false, created: new Date().toISOString(),
+        return { schema: 1, kind: 'ncd-settings-draft', localOnly: true, example: false, created: new Date().toISOString(),
             baseline: this.image.info, coordinateSystem: 's-record address',
-            fieldMap: { cafd: this.map.cafd, sha256: this.map.sha256 }, changes, changedBytes };
+            fieldMap: { cafd: this.map.cafd, sha256: this.map.sha256 }, changes, changedBytes,
+            assignmentChecks: checkAssignments ? Fdl.projection(this.image, changedBytes) : undefined };
     }
 }
 
@@ -76,25 +179,36 @@ class Planner {
         this.store = store;
     }
 
-    open(image, map) {
+    open(image, map, target) {
         const id = image.info.id, selected = new Map();
         const draft = new Draft(image, map, selected);
-        let warning = '';
         try {
-            const choices = new Map(draft.choices.map(c => [c.index, c]));
-            for (const pair of this.store().loadDraft(id, map.sha256)) {
-                if (!Array.isArray(pair) || pair.length !== 2 || selected.has(pair[0])) throw new Error('Invalid entry.');
-                draft.select(choices.get(pair[0]), pair[1]);
-            }
+            draft.restore(this.store().loadDraft(id, map.sha256));
         } catch (error) {
-            selected.clear();
-            warning = 'Could not restore the draft · ' + error.message;
+            // A temporary I/O error can conceal a completely valid draft.
+            // Editing an empty replacement would silently lose the old one.
+            const retry = () => { this.nav.pop(); this.open(image, map, target); };
+            this.nav.push(() => menu('Saved draft unavailable', image.cafd + ' · File ' + id.slice(0, 8) +
+                '\nCould not restore the draft. Its saved choices are unchanged.', [
+                row('Retry', '', retry),
+                row('Discard this file draft', '', () => this.nav.confirm({
+                    heading: 'Discard this file draft?', subtitle: image.cafd + ' · File ' + id.slice(0, 8),
+                    note: 'Only the choices made with this field map will be removed. The original file stays saved.',
+                    actions: [{ label: 'Keep draft', primary: true, run: () => 'close' },
+                        { label: 'Discard file draft', run: () => {
+                            this.store().saveDraft(id, map.sha256, new Map());
+                            this.nav.pop();
+                            retry();
+                        } }]
+                }))
+            ]));
+            return;
         }
         const choose = (choice) => {
             const { field, before, index } = choice;
-            const numbers = Object.keys(field.values).map(Number).filter(n => n !== before.number).sort((a, b) => a - b);
+            const numbers = alternatives(image, field, before.number).sort((a, b) => a - b);
             const options = [[before.number, 'Use original value · ' + before.text]]
-                .concat(numbers.map(n => [n, Fields.describe(field, n)]));
+                .concat(numbers.map(n => [n, Fields.describe(field, n) + valueHint(valueSource(field, n))]));
             const title = field.group ? field.group + ' · ' + field.name : field.name;
             this.nav.pick(title, options, selected.has(index) ? selected.get(index) : before.number, number => {
                 const previous = selected.get(index);
@@ -105,14 +219,19 @@ class Planner {
                     else selected.set(index, previous);
                     throw new Error('Could not save the draft · ' + error.message);
                 }
-                warning = '';
             });
         };
+        // Preserve the map index used on disk. The shortcut only selects
+        // the correct page and focuses the requested item in the planner.
+        const direct = target && draft.choices.find(c => c.field === target);
+        const offset = direct ? draft.choices.indexOf(direct) + 2 : 0;
+        const size = this.nav.pageSize();
+        const controls = draft.choices.length + 2 > size ? (offset >= size ? 2 : 1) : 0;
         this.nav.push(() => {
             const status = selected.size + (selected.size === 1 ? ' setting selected' : ' settings selected');
             const summary = draft.choices.length ? image.cafd + ' · ' + status + (selected.size ? ' · Saved locally' : '') :
                 'The map has no named choices with complete data in this read.';
-            return { title: 'Settings planner', info: [summary, warning].filter(Boolean).join('\n'),
+            return { title: 'Settings planner', info: summary,
                 count: draft.choices.length + 2, at: (i) => {
                     if (i === 0) return row('Review selected changes', String(selected.size),
                         selected.size ? () => this.review(draft.report()) : undefined);
@@ -122,25 +241,32 @@ class Planner {
                     } : undefined);
                     const choice = draft.choices[i - 2];
                     const n = selected.get(choice.index);
-                    return row(choice.field.name, n === undefined ? choice.before.text :
-                        choice.before.text + ' → ' + Fields.describe(choice.field, n), () => choose(choice));
+                    const detail = n === undefined ? choice.before.text : choice.before.text + ' → ' + Fields.describe(choice.field, n);
+                    const source = valueSource(choice.field, n === undefined ? choice.before.number : n);
+                    return Object.assign(row(choice.field.name, detail + valueHint(source), () => choose(choice)),
+                        { help: choice.field.community ? require('./function-index').notice :
+                            choice.field.owner && choice.field.owner.limit });
                 } };
-        });
+        }, { offset, focus: direct ? controls + offset % size : 0 });
+        if (direct) choose(direct);
     }
 
     review(report) {
         const bytes = report.changedBytes;
         const info = bytes.length + (bytes.length === 1 ? ' byte would change.' : ' bytes would change.');
-        this.nav.push(() => ({ title: 'Draft review', info, count: report.changes.length + 1, at: (i) => {
+        const check = Fdl.checkRow(this.nav, report.assignmentChecks);
+        const offset = check ? 2 : 1;
+        this.nav.push(() => ({ title: 'Draft review', info, count: report.changes.length + offset, at: (i) => {
             if (i === 0) return row('Projected bytes', String(bytes.length), () => this.nav.push(() => ({
                 title: 'Projected bytes', info: 'Record address · original → proposed', count: bytes.length, at: (j) => {
                     const b = bytes[j];
                     return row(b.address, N.hex(b.before) + ' → ' + N.hex(b.proposed));
                 } })));
-            const c = report.changes[i - 1];
-            return row(c.name, c.before.text + ' → ' + c.proposed.text);
+            if (check && i === 1) return check;
+            const c = report.changes[i - offset];
+            return row(c.name, c.before.text + ' → ' + c.proposed.text + valueHint(c.proposed.source));
         } }));
     }
 }
 
-module.exports = { Draft, Planner };
+module.exports = { Draft, Planner, alternatives, choiceIssue, parts, limits };

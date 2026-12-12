@@ -179,6 +179,35 @@ test('archives deduplicate reimports, preserve distinct sources and detect damag
     assert.deepEqual(fs.readdirSync(lib.reports), before);
 });
 
+test('exports append each chunk at the file offset and complete short writes on the head unit', async t => {
+    const lib = tempLibrary(t);
+    const write = fs.writeSync;
+    const chunks = ['{"setting":"', Buffer.from('80% → 60%'), '', '","rows":[', '1,', '2]}\n'];
+    const hook = t.mock.method(fs, 'writeSync', (fd, bytes, offset, length, position) => {
+        if (fd <= 2) return write(fd, bytes, offset, length, position);
+        assert.equal(position, null);
+        return write(fd, bytes, offset, Math.min(2, length), position);
+    });
+    let output;
+    try { output = await lib.export('mixed', chunks, '.json', active); }
+    finally { hook.mock.restore(); }
+    assert.equal(fs.readFileSync(output, 'utf8'), chunks.join(''));
+    assert.deepEqual(JSON.parse(fs.readFileSync(output, 'utf8')), { setting: '80% → 60%', rows: [1, 2] });
+});
+
+test('a stalled write leaves no partial export and can be retried', async t => {
+    const lib = tempLibrary(t);
+    const write = fs.writeSync;
+    let count = 0;
+    const hook = t.mock.method(fs, 'writeSync', (...args) =>
+        args[0] > 2 && ++count === 2 ? 0 : write(...args));
+    try { await assert.rejects(lib.export('stalled', ['[1', ',2]'], '.json', active), /finish writing/); }
+    finally { hook.mock.restore(); }
+    assert.deepEqual(fs.readdirSync(lib.reports), []);
+    const output = await lib.export('retry', ['[1', ',2]'], '.json', active);
+    assert.equal(fs.readFileSync(output, 'utf8'), '[1,2]');
+});
+
 test('invalid imports leave no snapshot and map replacement checks both hashes', t => {
     const lib = tempLibrary(t);
     const mapName = 'sample.coding-map.json';
@@ -332,4 +361,19 @@ test('optional NCD blocks may be absent only on an explicit out-of-range reply',
     await assert.rejects(readNcd(link, unit, p, () => true), /refused/);
     omitted = [0x62, 0x30, 0xFF, 0];
     await assert.rejects(readNcd(link, unit, p, () => true), /unexpected response/);
+});
+
+test('a shared revision alone cannot identify the engine, lamp or radar being compared', () => {
+    const { unitScope } = require(path.join(root, 'report'));
+    const flm = 'CAFD_000043AF_015_192_000', dme = 'CAFD_00002742_000_185_095';
+    const image = (cafd, addr) => ({ cafd, info: addr === undefined ? {} : { capture: { addr } } });
+    assert.match(unitScope(image(flm), image(flm)).note, /do not confirm/);
+    assert.deepEqual(unitScope(image(flm), image(flm)).addresses, [0x43, 0x44]);
+    const srr = image('CAFD_00004146_003_033_001');
+    assert.deepEqual(unitScope(srr, srr).addresses, [8, 32, 40, 42]);
+    assert.match(unitScope(image(dme, 18), image(dme, 19)).note, /Different units.*0x12.*0x13/);
+    assert.match(unitScope(image(dme, 18), image(dme, 18)).note, /Both.*0x12/);
+    assert.match(unitScope(image(dme, 18), image(dme, 66)).note, /do not confirm/);
+    assert.equal(unitScope(image(dme), image(flm)), undefined);
+    assert.equal(unitScope(image(cafd), image(cafd)), undefined);
 });

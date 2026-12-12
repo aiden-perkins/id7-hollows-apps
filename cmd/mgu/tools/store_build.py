@@ -18,14 +18,18 @@ UPSTREAM_COMMIT = '9b5e9cf8a49399939d51d3458fb29b6a3cec8346'
 UPSTREAM_SHA256 = '153634148de77dfa88b21a3c7d9c1afd6d27ad528f932f79f98666e02dfeb150'
 AUTOSTART_COMMIT = '71253d0424609c8fb1a47503fdaef4cd88ae403a'
 AUTOSTART_SHA256 = 'f205bc309b24f4cb1eeb65bb1c063ea051b2e469687101c63d4c6dff72cd9e56'
+INSPECTOR_COMMIT = '3fed1429b8f77b0b46d3aec0aec455f03296d4e8'
+INSPECTOR_SHA256 = '030beb171513dde2f7329a5dfa2b7840dd298c5be8c14c1c9c634ca520f22e12'
 VIEWER_SIGNALS_COMMIT = '71253d0424609c8fb1a47503fdaef4cd88ae403a'
 VIEWER_SIGNALS_SHA256 = '952b0e2c5854dcf7bf4c9b3ab4f86a5a98328daff6c631abc6b60e62f3b67d98'
 UPSTREAM_URL = 'https://codeload.github.com/cauliflowermossgrape/idrive7-apps/tar.gz/'
 
 
 def fetch_upstream(work, app, viewer=False):
-    newer_runtime = app in ('sol', 'trip_data', 'coding_inspector')
+    newer_runtime = app in ('sol', 'trip_data')
     commit, checksum = (AUTOSTART_COMMIT, AUTOSTART_SHA256) if newer_runtime else (UPSTREAM_COMMIT, UPSTREAM_SHA256)
+    if app == 'coding_inspector':
+        commit, checksum = INSPECTOR_COMMIT, INSPECTOR_SHA256
     archive = work / 'upstream.tar.gz'
     digest = hashlib.sha256()
     request = Request(UPSTREAM_URL + commit, headers={'User-Agent': 'id7-hollows-apps-store-build'})
@@ -44,6 +48,8 @@ def fetch_upstream(work, app, viewer=False):
     prefix = 'idrive7-apps-' + commit + '/'
     directories = (('kit', 'tools'), ('kit', 'runtime'), ('kit', 'platform'))
     extra = {'apps/car_vitals/demo.js'}
+    if app == 'coding_inspector':
+        extra = {'LICENSE', 'apps/dtc_scanner/dtc_db.pack'}
     if app == 'sol':
         extra = {'LICENSE'} | {'apps/ambient_config/' + name for name in upstream.SOL_UPSTREAM_FILES}
     with tarfile.open(archive, 'r:gz') as source:

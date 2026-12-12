@@ -127,12 +127,60 @@ def build(args):
     module.KIT = str(args.upstream / 'kit')
     # Sol uses the newer stock runtime's background lifecycle and touch handling.
     module.shutil = RuntimeOverlay(args.root, args.upstream, local and args.app != 'sol')
+    inspector = local and spec.get('loggingId') == 'OACI'
+    if inspector:
+        # The app's lists ARE the page. Keep its current tab lit while the kit
+        # owns the sheet, including when the user reselects the active tab.
+        module.shutil.patches.extend([
+            {'file': 'display.js', 'old': 'this.sheet ? -1 : base.sel',
+             'new': 'this.sheet ? (this.sheet.activeTab == null ? -1 : this.sheet.activeTab) : base.sel'},
+            {'file': 'display.js', 'old': '    _openTab(i) {',
+             'new': '    _openTab(i) {\n        if (this.sheet && this.sheet.switchTab) { this.sheet.switchTab(i); return; }'},
+            {'file': 'display.js', 'old': "if (tilt === 'S') { this.sheetHead = false; this._focus(null);",
+             'new': """if (tilt === 'S') { this.sheetHead = false; this._focus(null);
+                    if (this.sheet.returnToList) this.sheet.returnToList();"""},
+            # In the standard GPU layout the kit claims the canvas but only
+            # routes tab touches. Its HMI controls remain outside this area.
+            {'file': 'display.js', 'old': '    _touch(phase, x, y) {',
+             'new': """    _touch(phase, x, y) {
+        if (this.inspectorTouch && !this.sheet && this.place && !this.place.full && this.active()) {
+            this.inspectorTouch(phase, x, y);
+            return;
+        }"""},
+            # A visible rectangle can belong to another row by the time
+            # the finger lifts. Let the sheet reject a stale tap before
+            # the standard kit handles scrolling, tab presses and release.
+            {'file': 'display.js', 'old': '            if (phase === 3 && this.dragging && !this.sheet)',
+             'new': """            if (this.sheet && this.sheet.checkTouch) this.sheet.checkTouch(phase, x, y, key);
+            if (phase === 3 && this.dragging && !this.sheet)"""},
+            # Keep both endpoints of a long change visible when the label
+            # leaves room. Preserve the kit's 40 px gap between columns.
+            {'file': 'sheet.js',
+             'old': 'const vw = row.value != null ? Math.min(560, r.textWidth(String(row.value), 26)) : 0;',
+             'new': """const width = row.value != null ? r.textWidth(String(row.value), 26) : 0;
+        const limit = width > 560 && String(row.value).includes('→')
+            ? Math.max(560, right - x - 68 - r.textWidth(String(row.label), 28, row.color ? { font: 'bold' } : undefined)) : 560;
+        const vw = Math.min(limit, width);"""},
+            {'file': 'sheet.js', 'old': 'fit(r, row.value, 26, 560)', 'new': 'fit(r, row.value, 26, limit)'},
+            # The shipped font atlas has a box at U+2192. Keep the fix local
+            # to this app and use the same metrics for fitting and recording.
+            {'file': 'record.js', 'old': "const fonts = require('./fonts');",
+             'new': "const fonts = require('./fonts');\nconst inspectorText = require('../canvas-text');"},
+            {'file': 'record.js', 'old': "const s = opts.literal ? String(str) : t(str), family = opts.font || 'label';",
+             'new': """const s = inspectorText.display(opts.literal ? String(str) : t(str)), family = opts.font || 'label';
+        if (s.includes('→')) return inspectorText.arrowText(this, s, x, y, size, c, opts);"""},
+            {'file': 'record.js', 'old': 'const s = opts && opts.literal ? String(str) : t(str), f = fonts.get(',
+             'new': "const s = inspectorText.display(opts && opts.literal ? String(str) : t(str)), f = fonts.get("},
+        ])
     (args.root / 'out').mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='mgu-source-', dir=str(args.root / 'out')) as work:
         apps = Path(work) / 'apps'
         app = apps / args.app
         app.parent.mkdir(parents=True)
         shutil.copytree(source, app)
+        if inspector:
+            shutil.copy2(args.upstream / 'apps' / 'dtc_scanner' / 'dtc_db.pack', app)
+            shutil.copy2(args.upstream / 'LICENSE', app / 'LICENSE')
         if local and args.app == 'data_logger':
             # Package the same readers and definitions, not an independently maintained fork.
             viewer = args.root / 'apps' / 'live_data_viewer'

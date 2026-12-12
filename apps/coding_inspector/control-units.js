@@ -63,8 +63,9 @@ class ControlUnits {
         };
         this.nav.push(() => {
             const units = inventory ? inventory.units.slice().sort(byUnit) : [];
-            const rows = units.map(unit => row(unitName(unit), '0x' + N.hex(unit.addr), () => this.openUnit(unit, live)));
-            rows.push(row(failed ? 'Retry discovery' : 'Refresh control units', '', refresh));
+            const rows = units.map(unit => Object.assign(row(unitName(unit), '0x' + N.hex(unit.addr),
+                () => this.openUnit(unit, live)), { id: unit.addr + '/' + unit.sgbd, live }));
+            rows.push(Object.assign(row(failed ? 'Retry discovery' : 'Refresh control units', '', refresh), { id: 'refresh' }));
             const status = inventory ? (live ? 'Vehicle' : 'Saved inventory') + ' · ' + stamp(inventory.at) +
                 ' · ' + count(units.length, 'control unit') : '';
             return menu('Control units', [status, notice].filter(Boolean).join('\n'), rows);
@@ -106,9 +107,9 @@ class ControlUnits {
         };
         loadSaved();
         this.nav.push(() => {
-            const rows = matches.map(profile => failedRead === profile ?
+            const rows = matches.map(profile => Object.assign(failedRead === profile ?
                 row('Retry read', profile.cafd, () => read(profile)) :
-                row('CAFD ' + profile.cafd.slice(5, 13), revision(profile.cafd), () => read(profile)));
+                row('CAFD ' + profile.cafd.slice(5, 13), revision(profile.cafd), () => read(profile)), { id: profile.cafd }));
             let status = '';
             if (!live) status = 'Saved inventory · live coding unavailable';
             else if (!profiles.length) status = 'No supported coding layout for this ECU.';
@@ -119,11 +120,12 @@ class ControlUnits {
                     if (failedRead && info.cafd !== failedRead.cafd) continue;
                     const captured = info.capture, date = stamp(captured ? captured.at : info.imported);
                     const source = (captured ? 'Saved vehicle read' : 'Imported file · ECU unverified') + ' · ' + date;
-                    rows.push(row(captured ? 'Open saved read' : 'Open imported NCD',
-                        info.cafd.slice(5, 13) + ' · ' + date, () => this.showTree(info, source)));
+                    rows.push(Object.assign(row(captured ? 'Open saved read' : 'Open imported NCD',
+                        info.cafd.slice(5, 13) + ' · ' + date, () => this.showTree(info, source)), { id: info.id }));
                 }
             }
-            if (live && profiles.length) rows.push(row(lookupErrors.length ? 'Retry CAFD lookup' : 'Refresh CAFDs', '', lookup));
+            if (live && profiles.length) rows.push(Object.assign(row(lookupErrors.length ? 'Retry CAFD lookup' : 'Refresh CAFDs',
+                '', lookup), { id: 'refresh' }));
             return menu(title, [status, storageWarning].filter(Boolean).join('\n'), rows);
         });
         if (live && profiles.length) lookup();
