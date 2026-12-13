@@ -5,6 +5,7 @@ const Fdl = require('./fdl');
 const { row, menu } = require('./menu');
 const { guardIssue } = require('./definitions');
 const { valueSource, valueHint } = require('./option-evidence');
+const { rules: modeRules } = require('./driving-map');
 
 // The Expert file planner can project one side of a paired setting, but
 // the equipment and operating-mode checks that this file proves still apply.
@@ -21,12 +22,17 @@ function choiceIssue(image, field, number, planned) {
 }
 
 function alternatives(image, field, original, planned) {
-    return Object.keys(field.values).map(Number).filter(n => n !== original && !choiceIssue(image, field, n, planned));
+    return Fields.codes(field).filter(n => n !== original && !choiceIssue(image, field, n, planned));
 }
 
 // Project only the mapped bits onto the original bytes. The source image is
 // shared with the inspector and remains byte-for-byte the owner's read.
 function parts(field, number) {
+    if (field.table) {
+        if (typeof number !== 'string' || !/^[0-9A-F]{62}$/.test(number) || field.width !== 31)
+            throw new Error('Incomplete calibration table.');
+        return Array.from(Buffer.from(number, 'hex'), (bits, i) => ({ at: field.at + i, mask: 255, bits }));
+    }
     const result = [], encoded = number * field.divisor;
     for (let i = 0; i < field.width; i++) {
         const shift = field.order === 'little' ? i : field.width - 1 - i;
@@ -49,16 +55,18 @@ const limits = [
 // A file draft can change both the selector and the value it qualifies.
 // Check the resulting bytes as a unit in addition to checking every
 // proposal against the original. A draft cannot supply missing equipment.
-function validateSet(image, map, selections) {
+function validateSet(image, map, selections, planned, confirmations) {
     if (!selections.size) return;
     const changed = Array.from(selections, ([i, number]) => ({ field: map.fields[i], number }));
-    if (!changed.some(c => c.field.owner)) return;
+    if (!changed.some(c => c.field.owner) && !planned && !confirmations) return;
     const ids = new Set(changed.filter(c => c.field.owner).map(c => c.field.owner.id));
     const rules = limits.filter(r => r.ids.some(id => ids.has(id)));
-    if (ids.has('FES_COMFORT_PLUS') || ids.has('FES_DEFAULT_MODE')) rules.push({
-        ids: ['FES_DEFAULT_MODE', 'FES_COMFORT_PLUS'], valid: (mode, slot) => mode !== 5 || slot === 5,
-        issue: 'Keep COMFORT PLUS on to use it at startup.'
-    });
+    for (const { offers, defaults, code, label } of modeRules) for (const id of defaults) {
+        if (ids.has(offers[0]) || ids.has(id)) rules.push({
+            ids: [id, offers[0]], valid: (mode, slot) => mode !== code || slot === code,
+            issue: 'Keep ' + label + ' on to use it as a default.'
+        });
+    }
     for (const rule of rules) {
         const values = rule.ids.map(id => {
             const match = f => f.owner && f.owner.id === id;
@@ -69,9 +77,14 @@ function validateSet(image, map, selections) {
         });
         if (!values.includes(null) && !rule.valid(...values)) throw new Error(rule.issue);
     }
-    if (changed.length < 2) return;
-    const dependent = changed.filter(({ field: f }) => f.owner && (f.owner.availableWhen || f.owner.choiceAvailableWhen));
-    if (!dependent.length) return;
+    // A combined owner setting can retain several original values. Check
+    // their prerequisites too, even if another edit changes a single bit.
+    const participating = planned || changed;
+    if (participating.length < 2 && !confirmations &&
+        !participating.some(c => c.field.owner && c.field.owner.projectedWhen)) return;
+    const dependent = participating.filter(({ field: f }) => f.owner &&
+        (f.owner.availableWhen || f.owner.choiceAvailableWhen || f.owner.projectedWhen));
+    if (!dependent.length && !confirmations) return;
     const writes = [].concat(...changed.map(c => parts(c.field, c.number)));
     const spans = image.spans.map(span => {
         const edits = writes.filter(b => b.at >= span.start && b.at < span.start + span.bytes.length);
@@ -84,8 +97,12 @@ function validateSet(image, map, selections) {
         return { start: span.start, bytes };
     });
     const result = Object.assign({}, image, { spans });
+    for (const requirement of confirmations || []) {
+        const issue = guardIssue(result, requirement.test);
+        if (issue) throw new Error(requirement.id + ' · ' + issue);
+    }
     for (const { field, number } of dependent) {
-        const issue = choiceIssue(result, field, number);
+        const issue = choiceIssue(result, field, number) || guardIssue(result, field.owner.projectedWhen);
         if (issue) throw new Error(field.name + ' · ' + issue);
     }
 }
@@ -106,7 +123,7 @@ class Draft {
         if (!this.choices.includes(choice)) throw new Error('Unknown setting.');
         const { field, before, index } = choice;
         if (number === before.number) { next.delete(index); return; }
-        if (!Number.isInteger(number) || field.values[number] === undefined)
+        if ((field.table ? typeof number !== 'string' : !Number.isInteger(number)) || field.values[number] === undefined)
             throw new Error('Choose a value declared in the field map.');
         const issue = choiceIssue(this.image, field, number, this.planned);
         if (issue) throw new Error(issue);
@@ -141,8 +158,8 @@ class Draft {
         for (const [index, number] of next) this.selections.set(index, number);
     }
 
-    report(checkAssignments = true) {
-        validateSet(this.image, this.map, this.selections);
+    report(checkAssignments = true, confirmations) {
+        validateSet(this.image, this.map, this.selections, this.planned, confirmations);
         const changes = [], bytes = new Map();
         for (const choice of this.choices) {
             const { index, field, before } = choice;

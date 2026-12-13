@@ -4,6 +4,8 @@ Explore the settings in an 8 Series coding read, plan a change, and see which co
 
 **This version reads the car and saves drafts on the device.** It cannot apply coding, flash an ECU, clear faults, register a battery or run an actuator. A saved draft remains a proposal. An exported NCD is the original file. A projected change is a JSON report.
 
+Open **Customize → Find a setting** to look up a feature without connecting to the car. The [community guide](CODING_INSPECTOR_COMMUNITY.md) explains amber front side markers, anti-dazzle high beams, COMFORT PLUS, Assisted Driving View and other additions beyond the published list. Select a result to see its effect, the evidence for the current value and any missing requirements. **Other settings** in each category also shows unavailable entries. With a draft in progress, **Review changes** takes the top button and **Find a setting** moves to the end of the home list.
+
 ## Try a change
 
 1. Open **Customize**. The app starts checking the car when its canvas is in the foreground. With no connection you can retry, use previously saved readings or switch to Expert.
@@ -54,6 +56,8 @@ The library keeps a copy and verifies its SHA-256 when opening it. Removing a sn
 **Listed codes** shows the read-only numeric choices found in the definition for a single-byte field. For a masked field it shows the byte that would result from each code, preserving the other bits of the stored byte. For example, a switch with mask `0x80` in a byte containing `0x82` produces `0x02` for code zero. During a comparison, the other bits come from the baseline. From a named function, use **Inspect FDL field** to reach this information.
 
 **Check assignments** groups the actual readings by whether a complete value occurs in the exact definition. The app compares SHA-256 digests of the uppercase hex strings, including leading zeros. A single-byte field is shifted down to bit zero. An array is checked in its entirety. A listed value can come from a different configuration. It cannot establish the original value for one particular car. An unlisted value can be valid custom data. A field without fixed choices may be calculated. The draft inspector checks the combined proposal, including multiple zone edits in one table.
+
+**Listed but excluded for G015** is a subset of listed values. It identifies codes whose factory selection rules are all explicitly false for the 8 Series Coupé. It does not attempt to resolve equipment conditions, infer the result for another body style or predict whether a control unit will accept a manual value. An unflagged code can still be inapplicable. The warning follows the field through Expert, the draft comparison and the JSON reports.
 
 **Changed FDL locations → Interpretation** explains the likely effect and what still needs confirmation. The JSON reports include the source links. Notes from related layouts require the exact revision, address, width and mask. They supply no editable alternatives. Profile labels on 31-byte aiming tables require a match on every byte. Where multiple units share a definition, the comparison shows whether the captures identify the same physical address. Ordinary imported files can leave that unknown.
 
@@ -131,7 +135,7 @@ Exact layouts, masks and conditional numbers were checked with Polygon's E-Sys 3
 
 The family matrix covers **105 published entries**. It records 85 with a code for every listed choice, six partial and 14 unresolved. Of the 85, **23 rely on a custom number for at least one choice**. The 459 published choice labels include 301 conditional assignments, 93 custom proposals, seven read-only labels and 58 unverified choices. These are measures of draft coverage. Equipment and physical behavior need separate checks.
 
-Counting a multipart setting once gives 79 complete, six partial and 14 unresolved owner behaviors. Driver and passenger memory are separate controls on an individual read. The additional catalog covers 92 behaviors, 98 controls when split by seat, plus up to 22 cabin lighting zones.
+Counting a multipart setting once gives 79 complete, six partial and 14 unresolved owner behaviors. Driver and passenger memory are separate controls on an individual read. The [additional catalog](CODING_INSPECTOR_COVERAGE.md#additional-controls) covers 134 behaviors, 140 controls when split by seat, plus up to 22 cabin lighting zones. These counts include entries that still need particular equipment or a matching file.
 
 A few examples of how evidence limits the result follow.
 
@@ -159,11 +163,19 @@ These checks use the archived M850i files and simulated transport. The car was u
 
 The saved E-Sys folders contain 14 pairs. The selected inventory matches 13 revisions. The pair for `00000FA2_002_000_000` falls outside that inventory and was left out. Of the 13 matching pairs, five are byte-for-byte identical. The comparison counts them on both sides only after checking the recorded SHA-256 values. This rule is specific to the private evidence. The app never supplies a missing file from a different reading.
 
-**Both complete sets offer 117 local controls.** They share 119 interpretable settings and differ in 25, including 20 cabin zones. The other five differences concern the drive-ready sound, extra hold time for the trunk key, COMFORT PLUS, and its steering and damping menu options. The climate and lock sound shortcuts are left out of the difference count because their individual controls already describe the changes.
+**Both complete sets offer 153 local controls.** They share 155 interpretable settings and differ in 30, including 20 cabin zones. The other ten differences concern the drive-ready sound, extra hold time for the trunk key, COMFORT PLUS, ECO PRO steering and damping, amber markers, anti-dazzle, predictive bends, roundabouts and the high-beam speed threshold. A lighting profile and its individual settings can share fields. The difference count omits combined shortcuts when their individual controls already describe the changes.
 
-Across those 13 pairs, 54 of 6,814 FDL locations differ. Several zones can share a single array and one setting can involve several ECUs. The 364 alternative choices in the working set and 363 in the full backup produced 749 file projections, including 22 two-file choices. All matched the input hashes, changed bytes, masks and expected fields of projections checked by E-Sys. Nine backup choices reuse an identical working file.
+Across those 13 pairs, 54 of 6,814 FDL locations differ. Several zones can share a single array and one setting can involve several ECUs. The 417 alternative choices in the working set and 416 in the full backup produced 863 file projections, including 30 two-file choices. Four more cases combine a COMFORT PLUS proposal with a startup or group preference, adding eight projections.
 
-The working set contributed 65,230 pairs of choices and the full backup contributed 64,872. Both selection orders gave the same result for all 130,102 pairs. The planner accepted 130,039 and blocked 63 because of dependencies or conflicting proposals.
+Those 871 projections change 947 field readings across 951 bytes, counting repeated use of a location in separate drafts. Of the proposed readings, 373 are absent from the listed choices and 330 are listed but explicitly excluded from automatic selection on G015. A change to a single color slot is checked against the entire table. The [community guide](CODING_INSPECTOR_COMMUNITY.md) explains why one camera value in a matching anti-dazzle profile still carries a warning.
+
+The working set contributed 85,805 pairs of choices and the full backup contributed 85,394. Both selection orders gave the same result for all 171,199 pairs. The planner accepted 171,111 and blocked 88 because of dependencies or conflicting proposals.
+
+The packaged menu check opened every entry through **Find a setting** on each complete set and with no source. It used both the touch targets and rotary selection, checked the explanation and route to Expert for unavailable settings, and returned to the original row. There were 262 entries with a recognized cabin table and 240 without a read. All nine search terms reached the intended entries in each session. The only diagnostic warning was the expected offline connection failure.
+
+An upgrade check used the previous 0.5.0 package. It preserved all 220 earlier setting IDs and verified that each of 364 working and 363 backup single-choice drafts retained its pending state and the same proposed byte changes on the same inputs. New source readings can still cause a draft to need review.
+
+Using the complete backup, the packaged app saved three choices together. **Amber front side markers → Off**, **Anti-dazzle high beams → Selective beams** and **COMFORT PLUS with ECO PRO options → On** survived a restart. The exported draft covered five files, 27 changed fields and 31 changed bytes. All of them matched the separate drafts. The camera reflector field and both ECO PRO flags carried G015 warnings. Discarding the draft and reopening the app restored the original display. Both runtimes left all 13 input hashes unchanged.
 
 ### Checks on distinct files
 
@@ -179,23 +191,26 @@ To avoid counting the same input twice, the independent reader check used one co
 | Equipment unconfirmed | 16 | 15 |
 | Matching read needed | 28 | 31 |
 | Unresolved | 14 | 14 |
-| Additional draft controls, including lighting zones | 78 | 73 |
-| Total controls offering local drafts | 117 | 110 |
-| Alternative choices decoded again after in-memory projection | 364 | 354 |
-| Different setting pairs tested in both orders | 65,230 | 61,653 |
-| Pairs blocked by dependencies or conflicts | 35 | 28 |
-| Named Expert alternatives projected, decoded and undone | 3,568 | 3,263 |
-| Of those, community name candidates | 3,176 | 2,881 |
+| Additional draft controls, including lighting zones | 114 | 107 |
+| Total controls offering local drafts | 153 | 144 |
+| Alternative choices decoded again after in-memory projection | 417 | 405 |
+| Different setting pairs tested in both orders | 85,805 | 80,887 |
+| Pairs blocked by dependencies or conflicts | 49 | 38 |
+| Named Expert alternatives projected, decoded and undone | 3,586 | 3,279 |
+| Of those, community name candidates | 3,139 | 2,845 |
 | Expert cabin color projections across 18 lamp records | 307 | 307 |
 | Expert speaker color copies across 30 eligible layers | 104 | 134 |
 | Shared speaker colors checked against individual copies | 31 | 40 |
 
-The reduced backup shares 112 interpretable settings with the working files. The same 25 settings and 54 FDL locations differ in both comparisons.
+The reduced backup shares 146 interpretable settings with the working files. The same 30 settings and 54 FDL locations differ in both comparisons.
 
 - The November 2025 inventory supplied 44 distinct revisions at 37 addresses. The app includes 540 non-system groups, 18,395 positions, checks for 57,641 conditional assignments and 7,226 candidate name records before filtering reserved names and overlaps. All 34,209 numeric codes for 13,826 single-byte fields matched the stock reader. The remaining 23,432 checks cover whole arrays.
 - The stock comparison covers 21 NCDs across 13 revisions. All 12,960 field extractions agreed, including byte arrays. Of those readings 12,948 matched a listed assignment, four were unlisted and eight had no fixed choices. All four unlisted readings were the two complete cabin lighting tables in each archive. The eight pairs shared 6,146 positions. All 54 changed positions have explanations, including provisional interpretations of camera, lamp and body control fields.
-- An audit of 202 curated fields across 15 revisions verified 749 listed numbers, 95 custom numbers and 229 equipment or configuration checks. Six fields have raw numbers for inspection only. These are field-level counts. A repeated guard or a setting spanning two fields contributes more than once.
-- Polygon's stock E-Sys reader checked 2,431 in-memory projections on 20 files from 12 revisions, including batches of disjoint Expert fields. All 8,924 target readings matched. The 1,757,602 comparisons of other fields and 1,766,526 comparisons after reversal found no differences. The reader returned `UNKNOWN` 1,356 times, exactly where a complete value fell outside its list. This checks decoding and reversibility only. It gives no assurance that a controller will accept a change or that the physical result will match its description.
+- Of the listed values, 33,293 at 7,941 positions are explicitly excluded from G015 automatic selection. The 12,960 readings include 37 such values. The original readings remain visible.
+- An audit of 268 curated fields across 19 revisions verified 900 listed numbers, 95 custom numbers and 402 equipment or configuration checks. Six fields have raw numbers for inspection only. These are field-level counts. A repeated guard or a setting spanning two fields contributes more than once.
+- Polygon's stock E-Sys 3.35.3 reader with PSdZ 5.09.04 decoded 2,564 in-memory projections on 20 files from 12 revisions. The 2,530 trials covered 837 owner choices and combinations, 841 nonoverlapping groups of 6,865 Expert choices, 614 cabin edits and 238 speaker copies. There were 34 two-file trials. All 9,140 target readings matched. The 1,937,854 comparisons of other fields and 1,946,994 comparisons after reversal found no differences.
+- The reader returned `UNKNOWN` for 1,358 proposed field values across 1,323 projections. Each was absent from the corresponding choice list. A separate reader checked the original S-record checksums, masks, changed bits and expected values independently. All 21 archive files and 13 definitions kept their original hashes. These checks establish offline decoding and reversibility only. They give no assurance that a controller will accept a change or that the physical result will match its description.
+- For the three highlighted settings, both selected values and E-Sys labels agreed with the other archive at all changed targets. The marker draft reproduced five brightness values and left three other electrical differences in place. The two directions of the beam comparison each reproduced 18 fields. COMFORT PLUS reproduced four fields in each direction.
 - No saved vehicle NCDs, CAFD payloads, FA, SVT, VIN or APK files are included in the app. The generated index contains locations, counts, assignment digests and selected public name candidates.
 
 From the repository root, build with the adjacent iDrive 7 kit first. The tests use its packaged canvas controls and simulated vehicle replies.
@@ -209,7 +224,7 @@ node apps/coding_inspector/coverage.cjs --check
 
 For a local Store-format build, `python3 -B cmd/mgu/tools/store_build.py coding_inspector` downloads the pinned kit and verifies the source checksum. It does not upload the result. Only this app's packaged kit copy receives the tab, input, text fitting and arrow drawing changes.
 
-The archived head unit identifies Node 8.16.2 and V8 6.2.414.78. The offline runtime check used the matching Linux Node release with the unmodified packaged app and simulated native calls. All 51 rendered screens matched the desktop run. The desktop unit tests use newer Node test APIs. The archive check below runs directly on both runtimes.
+The archived head unit identifies Node 8.16.2 and V8 6.2.414.78. The offline runtime check used the matching Linux Node release with the unmodified packaged app and simulated native calls. All 72 rendered screens matched the desktop run byte for byte. All 253 tests passed on the source and the packaged app under Node 18.20.4 and on the packaged app under Node 8.16.2 with a test adapter for newer Node APIs. The archive check below runs directly on both runtimes.
 
 [The catalog checker](../../cmd/mgu/tools/inspector_sources.py) takes the saved English G15 page and extracted Android base resources. It compares section IDs, ECU and adapter requirements, every choice label, source descriptions and the separate petrol start-stop software notice. It reports drift from the reviewed text. Neither input is included in this repository’s app package.
 
@@ -217,7 +232,7 @@ The archived head unit identifies Node 8.16.2 and V8 6.2.414.78. The offline run
 python3 -B cmd/mgu/tools/inspector_sources.py "$G15_HTML" "$ANDROID_BASE_STRINGS_XML"
 ```
 
-The optional private comparison requires a stock reader evidence directory and the associated `ncd` directory with `working` and `backup` subfolders. It checks file hashes, selected values, changes, masks and round trips on temporary memory copies. It prints counts only. With `archive-provenance.json` present, it repeats the comparison with verified identical pairs restored. Add `--pairs` to exercise every pair of choices from different available settings, check the resulting values and confirm that the order of selection makes no difference. Use `--restored-pairs` to run the paired choices for the reconstructed backup alone.
+The optional private comparison requires a stock reader evidence directory and the associated `ncd` directory with `working` and `backup` subfolders. It checks file hashes, selected values, changes, masks and round trips on temporary memory copies. It prints counts only. With `archive-provenance.json` present, it repeats the comparison with verified identical pairs restored. Add `--pairs` to exercise every pair of choices from different available settings, check the resulting values and confirm that the order of selection makes no difference. Use `--pairs=working` or `--pairs=backup` for one set of distinct files, or `--restored-pairs` for the reconstructed backup alone.
 
 Use `--exports` to write, hash, reopen and remove each JSON report in a private temporary directory under `out`. This catches a difference in how Node 8 advances file offsets across multiple writes. The two runtimes each checked 30 reports in 428 chunks, covering all 12,960 fields and 102 changed byte rows. The checks never replace the source files.
 
@@ -225,4 +240,4 @@ Use `--exports` to write, hash, reopen and remove each JSON report in a private 
 node apps/coding_inspector/verify-archives.cjs "$READER_EVIDENCE" "$NCD_DIRECTORY" --pairs --exports
 ```
 
-[The index generator](../../cmd/mgu/tools/inspector_catalog.py) needs the private layout summaries, independent identification reports, the pinned public Git tree, name tables and kit. It rejects a mismatched revision or public blob. Regenerate the matrix with `node apps/coding_inspector/coverage.cjs` when the catalog changes. Keep [the source plan](CODING_INSPECTOR_SIMPLE_MODE_PLAN.md) and [the UI plan](CODING_INSPECTOR_UI_PLAN.md) as the design references.
+[The index generator](../../cmd/mgu/tools/inspector_catalog.py) needs the private layout summaries, independent identification reports, G015 condition extracts, the pinned public Git tree, name tables and kit. It checks the bound manifests and rejects a mismatched revision or public blob. The index keeps exclusion flags without the underlying factory rules. Regenerate the matrix with `node apps/coding_inspector/coverage.cjs` when the catalog changes. Keep [the source plan](CODING_INSPECTOR_SIMPLE_MODE_PLAN.md) and [the UI plan](CODING_INSPECTOR_UI_PLAN.md) as the design references.

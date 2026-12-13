@@ -14,6 +14,7 @@ const g05 = 'https://g05.bimmerpost.com/forums/attachment.php?attachmentid=27756
 const notices = g05.replace('#page=2', '#page=1');
 const m850 = 'https://f92.bimmerpost.com/forums/showthread/1762210/esys-coding-m850-saunders-consolidated-coding-thread';
 const comfort = 'https://g20.bimmerpost.com/forums/showthread/1737351/coding-comfort-plus-on-m340i';
+const comfortReport = 'https://f92.bimmerpost.com/forums/showthread/2154021/coding-comfort-plus-on-m850i?p=31719362';
 const sport = 'https://www.bmwfaq.org/threads/programacion-x3-x4-g01-g02-con-bimmercode.1002415/page-9';
 const displayCoding = 'https://www.bimmerguide.de/g2x-coding-m-display-alpna-display/';
 const usb = 'https://www.g20-forum.de/forum/thread/3118-navi-display-8-8-gegen-10-25-austauschen/?pageNo=5';
@@ -139,16 +140,17 @@ const fes = '3008 · Driving modes';
 const fesNotes = { basis: 'This setting differs in the two archived head-unit reads and agrees with a G-series recipe.',
     limit: 'Several options changed together in those reads. Chassis response depends on vehicle equipment.' };
 extra(hu, 'HU_MGU', 'FES_COMFORT_PLUS', fes, 0x300800, 0x20, toggle, 'engine',
-    'Offer COMFORT PLUS', 'Adds a softer driving mode to the selector and the driving mode menu.',
+    'Offer COMFORT PLUS', 'Offers COMFORT PLUS in the selector and iDrive. Leaves the ECO PRO options alone.',
     'Requires compatible chassis software. The menu alone cannot change the dampers.',
-    [comfort, recipe + '#L322-L326'], fesNotes);
+    [comfortReport, comfort, recipe + '#L322-L326'], fesNotes);
 extras[0].modules = ['BDC_BODY3', 'HU_MGU'];
+extras[0].aliases = ['COMFORT+', 'Comfort Plus mode'];
 extra(hu, 'HU_MGU', 'ECO_CONF_ATTENUATION_COMFPLUS', fes, 0x300803, 0x20, toggle, 'engine',
     'COMFORT PLUS damping in ECO PRO', 'Offers the softer damping choice when setting up ECO PRO Individual.',
-    'Requires compatible adaptive dampers.', [comfort, recipe + '#L322-L326'], fesNotes);
+    'Requires compatible adaptive dampers.', [comfortReport, comfort, recipe + '#L322-L326'], fesNotes);
 extra(hu, 'HU_MGU', 'ECO_CONF_STEERING_COMFPLUS', fes, 0x300803, 0x40, toggle, 'engine',
     'COMFORT PLUS steering in ECO PRO', 'Offers the lighter steering choice when setting up ECO PRO Individual.',
-    'Available steering options depend on the chassis software.', [comfort, recipe + '#L322-L326'], fesNotes);
+    'Available steering options depend on the chassis software.', [comfortReport, comfort, recipe + '#L322-L326'], fesNotes);
 
 const ecoMenu = [
     guard(0x300800, 1, [1], 'Driving mode menu required'),
@@ -168,17 +170,30 @@ extra(hu, 'HU_MGU', 'ECO_CONF_SEATHEATING', fes, 0x300802, 0x08, toggle, 'seats'
     'Show ECO PRO seat climate setting', 'Adds an ECO PRO Individual choice to reduce seat heating and fitted seat ventilation.',
     'Choose it under Driving mode in iDrive. The driver profile stores the preference separately.',
     ecoSources, Object.assign({ availableWhen: ecoMenu.concat(frontHeat) }, ecoEvidence));
+extra(hu, 'HU_MGU', 'ECO_CONF_LIGHT_SIGHT', fes, 0x300802, 0x60, toggle, 'climate',
+    'Show ECO PRO mirror and rear window heating',
+    'Adds the Light and sight option to ECO PRO Individual. Selecting it reduces mirror and rear defroster heating power.',
+    'The driver chooses whether to use it. Allow extra time to clear the glass.',
+    ecoSources.concat('https://www.carmanualsonline.info/bmw-8-series-coupe-2020-owners-manual/29',
+        'https://www.manualslib.com/manual/3929429/Bmw-840i-2022.html?page=308', huNames),
+    { availableWhen: ecoMenu.concat(guard(0x300802, 0x60, [0, 1], 'Keep the existing visibility menu configuration')),
+        factoryValues: [0, 1, 2], basis: 'Four 3008 layouts agree on this two-bit field. Both archived menus use 01.',
+        limit: 'The sight-only variant is excluded from automatic selection on G015. Headlamp settings stay unchanged.' });
+extras[extras.length - 1].aliases = ['ECO PRO light and sight', 'Defogger', 'Heated mirrors', 'Rear window defroster'];
 
 const bluetooth = [
     guard(0x300103, 0x10, [1], 'Bluetooth module required'),
-    guard(0x300037, 0x20, [1], 'Enhanced phone equipment could not be confirmed')
+    // The charging tray menu can be disabled independently. The two-mic
+    // assignment has its own 6NW condition and survives that preference.
+    guard(0x30021e, 0x38, [7], 'Enhanced two-microphone phone configuration required')
 ];
-const phoneSources = [huNames, 'https://faq.bmwusa.com/s/article/Connectivity-Bluetooth-Pair-multiple-devices-5e29Q',
+const phoneSources = [huNames, 'https://f92.bimmerpost.com/forums/attachment.php?attachmentid=1948432&d=1543869051#page=18',
+    'https://faq.bmwusa.com/s/article/Connectivity-Bluetooth-Pair-multiple-devices-5e29Q',
     'https://g20.bimmerpost.com/forums/attachment.php?attachmentid=2171317#page=88',
     'https://www.g20-forum.de/forum/thread/1425-2-handys-gleichzeitig/?postID=36705'];
 const btDetails = { factoryValues: [1, 2, 3, 4, 5],
     basis: 'The two connection counts share one byte. Both saved files have two for each. The G015 branch excludes counts above two.',
-    limit: 'Equipment and phone software can limit simultaneous connections. The saved pairing list is separate.' };
+    limit: 'The microphone configuration is an equipment clue. Hardware and phone software can limit simultaneous connections.' };
 extra(hu, 'HU_MGU', 'MAX_NUMBER_OF_CONNECTED_HFP_DEVICES', '3003 · Telephone', 0x30030d, 0x07,
     { 1: 'One phone', 2: 'Two phones' }, 'idrive', 'Phones connected for calls',
     'Sets how many Bluetooth phones can stay connected for calling.',

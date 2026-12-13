@@ -8,7 +8,7 @@ const Cluster = require('./cluster-map');
 const N = require('./ncd');
 const { profileForCafd } = require('./coding-profiles');
 
-const pair = (id, module) => id + '/' + module;
+const pair = (id, module, addr) => id + '/' + module + (module === 'FLM2' && addr != null ? '/' + addr : '');
 const aliases = { ACSM5: 'ACSM_5', FZD2: 'FZD__35', DME_BAC2: 'DME' };
 function alias(module, cafd) {
     if (module === 'SM2' && cafd.startsWith('CAFD_00002259_')) return 'CFAS_S15';
@@ -25,6 +25,7 @@ function expand(definition) {
 }
 
 function partsFor(d) {
+    if (d.bindTo) return d.bindTo;
     if (d.combined) return d.combined.map(id => ({ id, module: d.modules[0] }));
     if (d.id === 'ASSISTED_DRIVING_VIEW') return Cluster.assistedParts;
     if (d.modules.length === 1 && d.modules[0] === 'DME')
@@ -63,15 +64,17 @@ function forPart(p) { return candidates.get(pair(p.id, p.module)) || []; }
 
 // Match unique labels only. Lookup uses the unshifted number, before
 // writing into a mask. All proposed numbers still require read-time checks.
-function codeFor(values, label) {
+function codeFor(values, label, table) {
     const codes = Object.keys(values).filter(n => values[n] === label);
-    return codes.length === 1 ? Number(codes[0]) : null;
+    return codes.length === 1 ? (table ? codes[0] : Number(codes[0])) : null;
 }
 
 // A part and its owner choice can have different labels. Heating and
 // ventilation are independent bits. Report the retained bit separately.
 function partLabel(id, choice, values, raw) {
     if (id === 'FZD_LOCK_CHIRP' && choice === 'On') return 'Only when fully closed';
+    // BDC's restriction and iDrive's rear-light preference have opposite polarity.
+    if (id === 'LIC_FEATURE_4') return choice === 'On' ? 'Disabled' : 'Enabled';
     if (choice === 'Rest of world · −3 °C') {
         if (id === 'LAENDERVARIANTE') return 'Rest of world';
         if (id === 'TEMPERATUR_OFFSET') return '−3 °C';
@@ -91,7 +94,8 @@ function partLabel(id, choice, values, raw) {
 
 function numberFor(binding, choice) {
     const { owner, values } = binding.field;
-    return codeFor(values, partLabel(owner.id, choice, values, binding.raw));
+    const target = owner.profileLabels && owner.profileLabels[choice] || partLabel(owner.id, choice, values, binding.raw);
+    return codeFor(values, target, binding.field.table);
 }
 
 function kind(field, number) {
@@ -127,7 +131,7 @@ function staticChoice(parts, label, sourcePart) {
         if (candidates.length !== 1) return 'unresolved';
         const f = candidates[0].field;
         const target = sourcePart && parts.length === 1 ? label : partLabel(p.id, label, f.values, 0);
-        const n = codeFor(f.values, target);
+        const n = codeFor(f.values, f.profileLabels && f.profileLabels[label] || target, f.table);
         return n == null && f.observed && codeFor(f.observed, target) != null ? 'read-only' : kind(f, n);
     }));
 }
@@ -138,7 +142,7 @@ function describe(candidate, part) {
         id: part.id, cafd: candidate.cafd, module: candidate.module, ecu: part.addr, function: f.name,
         address: N.address(f.address), mask: '0x' + N.hex(f.mask), width: f.width || 1, order: f.order || 'big',
         values: f.values, observed: f.observed, basis: f.basis, factoryValues: f.factoryValues, inspectOnly: f.inspectOnly,
-        availableWhen: f.availableWhen, choiceAvailableWhen: f.choiceAvailableWhen, limits: f.limit,
+        availableWhen: f.availableWhen, choiceAvailableWhen: f.choiceAvailableWhen, projectedWhen: f.projectedWhen, limits: f.limit,
         links: candidate.links
     };
 }
@@ -151,7 +155,7 @@ function matched(b) {
         address: N.address(f.at), mask: '0x' + N.hex(f.mask), width: f.width, order: f.order,
         values: f.values, observed: f.owner.observed, basis: f.owner.basis, factoryValues: f.owner.factoryValues,
         inspectOnly: f.owner.inspectOnly,
-        availableWhen: f.owner.availableWhen, choiceAvailableWhen: f.owner.choiceAvailableWhen,
+        availableWhen: f.owner.availableWhen, choiceAvailableWhen: f.owner.choiceAvailableWhen, projectedWhen: f.owner.projectedWhen,
         issue: b.issue, limits: f.owner.limit, links: f.owner.evidence
     };
 }

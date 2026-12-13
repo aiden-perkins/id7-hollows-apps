@@ -75,10 +75,29 @@ function describe(field, number) {
     return field.values[number] === undefined ? raw : field.values[number] + ' (' + raw + ')';
 }
 
+// Two named 31-byte aiming tables have been checked against the complete
+// FDL assignments. Keep the entire ordered string, including leading zeros.
+// This codec is restricted to built-in profiles. A schema-1 import still
+// has the same 1..4 byte integer limits and cannot create a table editor.
+function profileTable(f) {
+    const keys = Object.keys(f.values);
+    if (!f.profileOnly || f.width !== 31 || f.mask !== 255 || !keys.length ||
+        keys.some(hex => !/^[0-9A-F]{62}$/.test(hex) || !f.factoryValues.includes(hex)))
+        throw new Error('Invalid profile table ' + f.name);
+    return { name: f.name, group: f.group, path: [f.group], at: f.address, width: f.width, mask: 255,
+        order: 'big', values: f.values, table: true, owner: f };
+}
+
+const codes = field => field.table ? Object.keys(field.values) : Object.keys(field.values).map(Number);
+
 function value(image, field) {
     const bytes = N.read(image, field.at, field.width);
     if (bytes.every((v) => v === null)) return { number: null, text: 'Absent' };
     if (bytes.some((v) => v === null)) return { number: null, text: 'Incomplete' };
+    if (field.table) {
+        const number = Buffer.from(bytes).toString('hex').toUpperCase();
+        return { number, text: describe(field, number) };
+    }
     if (field.order === 'little') bytes.reverse();
     const word = bytes.reduce((n, b) => n * 256 + b, 0);
     const number = ((word & field.mask) >>> 0) / field.divisor;
@@ -107,4 +126,4 @@ function comparison(map, a, b, secondMap) {
 
 function changes(map, a, b, secondMap) { return comparison(map, a, b, secondMap).changes; }
 
-module.exports = { parseMap, describe, value, changes, comparison };
+module.exports = { parseMap, describe, value, changes, comparison, profileTable, codes };

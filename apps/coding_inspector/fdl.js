@@ -12,21 +12,35 @@ const descriptions = {
     listed: 'Listed', unlisted: 'Unlisted', 'no-list': 'No fixed choices', unchecked: 'Unchecked'
 };
 const caveat = 'Listed means the value occurs in this definition. It does not identify the original setting for this car.';
+const seriesNote = 'BMW excludes these codes from automatic selection for G015 (8 Series Coupé). ' +
+    'Other codes can still depend on equipment and market.';
 
 // Compare only complete FDL values. A cabin lighting table is a single
 // assignment even if a draft changes several of its individual colors.
 // Bound the cache to the 256 possible one-byte codes. Never retain arrays.
 const scalars = new Map();
-function status(f, hex) {
-    if (!Array.isArray(f.checks) || f.checks.length !== f.assignments || hex.length !== 2 * f.width)
-        return 'unchecked';
-    if (!f.assignments) return 'no-list';
+function assignmentIndex(f, hex) {
     let digest = scalars.get(hex);
     if (!digest) {
         digest = crypto.createHash('sha256').update(hex).digest('base64');
         if (hex.length === 2) scalars.set(hex, digest);
     }
-    return f.checks.includes(digest) ? 'listed' : 'unlisted';
+    return f.checks.indexOf(digest);
+}
+
+function status(f, hex) {
+    if (!Array.isArray(f.checks) || f.checks.length !== f.assignments || hex.length !== 2 * f.width)
+        return 'unchecked';
+    if (!f.assignments) return 'no-list';
+    return assignmentIndex(f, hex) !== -1 ? 'listed' : 'unlisted';
+}
+
+// Only negative evidence is available. Never label a value "applicable"
+// just because the CAF lists it or lacks an explicit exclusion.
+function excludedG015(f, hex) {
+    return typeof f.exclusions === 'string' && f.exclusions.length === f.assignments &&
+        Array.isArray(f.checks) && f.checks.length === f.assignments && hex.length === 2 * f.width &&
+        f.exclusions[assignmentIndex(f, hex)] === '1';
 }
 
 // Use an exact address, width and mask. A large CAF byte array can contain
@@ -46,12 +60,12 @@ function labelIndex(map) {
 }
 
 function fields(group, index) {
-    return group.positions.map(([start, end, mask, assignments, checks]) => {
+    return group.positions.map(([start, end, mask, assignments, checks, exclusions]) => {
         const at = group.base + start, width = end - start + 1;
         const coordinate = N.address(at) + (width > 1 ? ' – ' + N.address(at + width - 1) : ' / ' + N.hex(mask));
         const label = index && index.labels.get(key(at, width, mask));
         const f = { at, width, mask, assignments, checks, label, coordinate, title: label ? label.name : coordinate,
-            group: group.did, hash: group.hash };
+            group: group.did, hash: group.hash, exclusions };
         if (index) f.note = Notes.forField(index.cafd, f);
         if (!label && f.note) f.title = f.note.name;
         return f;
@@ -117,8 +131,12 @@ function projection(image, changed) {
                 else pending.delete(i);
             }
             if (!affected) continue;
-            locations.push({ address: N.address(f.at), width: f.width, mask: '0x' + N.hex(f.mask),
-                before: status(f, read(image, f)), proposed: status(f, read(image, f, projected)) });
+            const before = read(image, f), proposed = read(image, f, projected);
+            const l = { address: N.address(f.at), width: f.width, mask: '0x' + N.hex(f.mask),
+                before: status(f, before), proposed: status(f, proposed) };
+            if (excludedG015(f, before)) l.beforeExcludedG015 = true;
+            if (excludedG015(f, proposed)) l.proposedExcludedG015 = true;
+            locations.push(l);
         }
     }
     return { complete: !pending.size && locations.every(l => l.proposed !== 'unchecked'), locations };
@@ -130,12 +148,17 @@ function checkRow(nav, checks) {
     const rows = checks.locations.map(l => {
         const end = Number(l.address) + l.width - 1;
         const label = l.address + (l.width > 1 ? ' – ' + N.address(end) : ' / ' + l.mask);
-        return row(label, descriptions[l.before] + ' → ' + descriptions[l.proposed]);
+        const original = l.beforeExcludedG015 ? 'Excluded G015' : descriptions[l.before];
+        const proposed = l.proposedExcludedG015 ? 'Excluded G015' : descriptions[l.proposed];
+        return row(label, original + ' → ' + proposed);
     });
     const unlisted = checks.locations.filter(l => l.proposed === 'unlisted').length;
-    const summary = (checks.complete ? '' : 'Partial · ') + (unlisted ? unlisted + ' unlisted' : rows.length + ' checked');
+    const excluded = checks.locations.filter(l => l.proposedExcludedG015).length;
+    const warnings = [unlisted && unlisted + ' unlisted', excluded && excluded + ' excluded G015'].filter(Boolean);
+    const summary = (checks.complete ? '' : 'Partial · ') + (warnings.join(' · ') || rows.length + ' checked');
+    const note = excluded || checks.locations.some(l => l.beforeExcludedG015) ? seriesNote : caveat;
     return row('Check assignments', summary, () => nav.push(() => menu('Check assignments',
-        'Original → proposed · Whole fields after combining edits.\n' + caveat, rows)));
+        'Original → proposed · Whole fields after combining edits.\n' + note, rows)));
 }
 
 function summary(hex) {
@@ -219,7 +242,8 @@ function openCodes(nav, image, f, other) {
         const code = '0x' + N.hex(n), selected = n === current ? (other ? 'Baseline' : 'Selected') : '';
         const label = selectedLabel(f, N.hex(n));
         const part = [selected, n === comparison && 'Comparison', label].filter(Boolean);
-        const value = f.mask === 255 ? 'Decimal ' + n : 'Byte 0x' + N.hex(asByte(n));
+        const value = (f.mask === 255 ? 'Decimal ' + n : 'Byte 0x' + N.hex(asByte(n))) +
+            (excludedG015(f, N.hex(n)) ? ' · Excluded G015' : '');
         return Object.assign(row([code].concat(part).join(' · '), value), { id: String(n),
             help: 'Code ' + n + ' · 0x' + N.hex(asByte(n)) + ' · ' + asByte(n).toString(2).padStart(8, '0')
         });
@@ -228,6 +252,7 @@ function openCodes(nav, image, f, other) {
     const missing = !codes.includes(current) ? ' · Code 0x' + N.hex(current) + ' is unlisted' : '';
     const info = [source + missing, 'Read-only · Codes across configurations. Other bits retain their ' +
         (other ? 'baseline' : 'stored') + ' values.'];
+    if (f.exclusions) info.push(seriesNote);
     if ((f.note && f.note.origin === 'Related layouts and reports') || (f.label && f.label.community))
         info.push('Community labels · Check their meaning on this revision.');
     if (other) info.push('Comparison code 0x' + N.hex(comparison) + (codes.includes(comparison) ? '' : ' · Unlisted'));
@@ -237,6 +262,7 @@ function openCodes(nav, image, f, other) {
 
 function comparisonEntry({ field, before, after, beforeStatus, afterStatus }) {
     return Object.assign(entry(field), { before, after, beforeStatus, afterStatus,
+        beforeExcludedG015: excludedG015(field, before) || undefined, afterExcludedG015: excludedG015(field, after) || undefined,
         beforeLabel: selectedLabel(field, before), afterLabel: selectedLabel(field, after) });
 }
 
@@ -244,13 +270,15 @@ function *report(image, map) {
     const index = labelIndex(map);
     const head = { schema: 1, kind: 'fdl-inspection', created: new Date().toISOString(),
         cafd: image.cafd, source: image.info.sha256,
-        encoding: 'Unshifted hex for a single byte. Longer values retain file byte order. Assignment counts span configurations.' };
+        encoding: 'Unshifted hex for a single byte. Longer values retain file byte order. Assignment counts span configurations.',
+        excludedG015Meaning: seriesNote };
     yield JSON.stringify(head, null, 2).slice(0, -2) + ',\n  "fields": [\n';
     let first = true;
     for (const g of map.layout) {
         const rows = fields(g, index).map(f => {
             const hex = read(image, f);
-            return JSON.stringify(Object.assign(entry(f), { hex, status: status(f, hex), selectedLabel: selectedLabel(f, hex) }));
+            return JSON.stringify(Object.assign(entry(f), { hex, status: status(f, hex),
+                excludedG015: excludedG015(f, hex) || undefined, selectedLabel: selectedLabel(f, hex) }));
         });
         yield (first ? '' : ',\n') + rows.join(',\n');
         first = false;
@@ -279,7 +307,9 @@ function details(inspect, image, f, other, map, fromNamed) {
             if (table) rows.push(table);
         }
         rows.push(row(label, value(source, f), () => inspect.range(source, span)));
-        rows.push(row(label + ' in definition', descriptions[status(f, read(source, f))]));
+        const hex = read(source, f);
+        rows.push(row(label + ' in definition', descriptions[status(f, hex)]));
+        if (excludedG015(f, hex)) rows.push(Object.assign(row('G015 automatic selection', 'Excluded'), { help: seriesNote }));
     };
     inspectValue(image, other ? 'Baseline' : 'Selected value');
     if (other) inspectValue(other, 'Comparison');
@@ -307,14 +337,21 @@ function details(inspect, image, f, other, map, fromNamed) {
 
 function checkAssignments(inspect, image, map, index) {
     const buckets = { unlisted: [], 'no-list': [], unchecked: [], listed: [] };
+    const excluded = [];
     for (const group of map.layout) {
-        for (const f of fields(group, index)) buckets[status(f, read(image, f))].push(f);
+        for (const f of fields(group, index)) {
+            const hex = read(image, f);
+            buckets[status(f, hex)].push(f);
+            if (excludedG015(f, hex)) excluded.push(f);
+        }
     }
+    if (excluded.length) buckets.excluded = excluded;
     const nav = inspect.nav, rows = [];
     for (const id of Object.keys(buckets)) {
-        const list = buckets[id], title = descriptions[id];
+        const list = buckets[id], title = id === 'excluded' ? 'Listed but excluded for G015' : descriptions[id];
         if (!list.length && id === 'unchecked') continue;
-        const select = () => nav.push(() => ({ title, info: image.cafd + ' · ' + caveat, count: list.length,
+        const select = () => nav.push(() => ({ title, info: id === 'excluded' ? seriesNote : image.cafd + ' · ' + caveat,
+            count: list.length,
             at: i => {
                 const f = list[i];
                 return Object.assign(row(f.title, value(image, f), () => details(inspect, image, f, null, map)),
@@ -358,4 +395,4 @@ function comparison(inspect, run) {
 }
 
 module.exports = { count, open, changes, comparison, entry, comparisonEntry, report, overlap, projection, checkRow,
-    positions, value, details, locationRow, scalarCodes };
+    positions, value, details, locationRow, scalarCodes, excludedG015 };

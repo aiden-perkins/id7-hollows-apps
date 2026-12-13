@@ -92,7 +92,8 @@ const doors = [
         { condition: 'This warning is separate from the normal lock chirp.', references: [guide] }),
     feature('doors', part('FH_TUERAUF_STOP_MAUT', body, 'doors-windows'),
         'Stop a closing window when a door opens', 'Interrupts one-touch closing when you open the door.',
-        { condition: 'Keep the window opening clear as you exit.', references: [guide, carly, g05] }),
+        { requires: 'FH_MAUT_ZU_VORNE', condition: 'Requires one-touch front window closing. Keep the opening clear as you exit.',
+            references: [guide, carly, g05] }),
     feature('doors', [
         part('SUNROOF_RAIN_CLOSING_1_OF_2', roof, 'doors-windows', ['Closed', 'Tilted'], 'Sets the position of the glass roof.'),
         part('SUNROOF_RAIN_CLOSING_2_OF_2', head, 'doors-windows', ['On'], 'Adds automatic roof closing to iDrive.')
@@ -488,7 +489,8 @@ const assistance = [
     feature('assist', part('ASSISTED_DRIVING_VIEW', cluster, 'driving-assistance', ['On']),
         'Assisted Driving View', 'Shows detected traffic and active assistance systems in the instrument cluster.',
         { condition: 'Requires Active Cruise Control. Select the view in the instrument cluster display settings.',
-            references: [guide, g05, m850 + '/page/3'] }),
+            aliases: ['Assisted driving visualization', 'Traffic around the car', 'Driving view', 'ADV'],
+            references: [guide, g05, m850 + '/page/3', g20Thread + '?p=27100011'] }),
     feature('assist', [
         part('SPURWECHSELASSISTENT_1_OF_3', body, 'driving-assistance', toggle, 'Accepts the turn signal request.'),
         part('SPURWECHSELASSISTENT_2_OF_3', head, 'driving-assistance', toggle, 'Makes the option available in iDrive.'),

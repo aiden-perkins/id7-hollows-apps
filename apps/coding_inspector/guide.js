@@ -3,7 +3,8 @@
 const { row, menu } = require('./menu');
 const { categories, coverage, availability, describeChoice } = require('./options');
 const Evidence = require('./option-evidence');
-const { browse } = require('./function-index');
+const { browse, definitionField } = require('./function-index');
+const { excludedG015 } = require('./fdl');
 const { when } = require('./session');
 const { count } = require('./inspection');
 const Fields = require('./fields');
@@ -19,12 +20,33 @@ const names = {
     'read-specific': 'From this file', 'read-only': 'Read-only', unresolved: 'Unverified'
 };
 
-function fieldDetails(nav, f) {
+function words(item) {
+    return [item.title, item.id].concat(item.sources, item.aliases || [], item.modules,
+        item.targets.map(p => p.id), item.bindings.filter(Boolean).map(b => b.field.name),
+        ...item.targets.map(p => Evidence.forPart(p).map(c => c.field.name))).join(' ');
+}
+
+function fieldDetails(nav, f, reference, onResume) {
+    const position = definitionField(f);
+    const value = (title, n, suffix = '') => {
+        let hex = N.hex(n, f.width * 2);
+        if (f.order === 'little' && f.width > 1) hex = hex.match(/../g).reverse().join('');
+        const excluded = position && excludedG015(position, hex);
+        const help = excluded ? 'BMW lists this value but excludes it from automatic selection on G015.' : undefined;
+        if (excluded) suffix += ' · Excluded G015';
+        if (f.width <= 4) return Object.assign(row(title, '0x' + N.hex(n, f.width * 2) + suffix), { help });
+        return Object.assign(row(title, count(f.width, 'byte') + suffix, () => {
+            const data = [];
+            for (let i = 0; i < f.width; i += 8) data.push(row(N.address(Number(f.address) + i),
+                n.slice(i * 2, i * 2 + 16).match(/../g).join(' ')));
+            nav.push(() => menu(title, f.function + ' · In file order', data));
+        }), { help });
+    };
     const rows = [row('Control unit', f.module + (f.ecu == null ? '' : ' · 0x' + N.hex(f.ecu))),
         row('Exact location', f.address), row('Mask', f.mask),
-        row('Width', count(f.width, 'byte') + (f.width > 1 ? ' · ' + f.order + ' endian' : ''))];
-    if (f.selected != null) rows.unshift(row(f.readAt ? 'Reading · ' + when(f.readAt) : 'Reading',
-        '0x' + N.hex(f.selected, f.width * 2)));
+        row('Width', count(f.width, 'byte') + (f.width > 4 ? ' · File order' : f.width > 1 ? ' · ' + f.order + ' endian' : ''))];
+    if (reference) rows.unshift(value(reference.name, reference.code));
+    if (f.selected != null) rows.unshift(value(f.readAt ? 'Reading · ' + when(f.readAt) : 'Reading', f.selected));
     if (f.issue) rows.unshift(row('Availability', f.issue));
     const gate = (rule, label) => {
         for (const test of [].concat(rule || [])) {
@@ -34,24 +56,31 @@ function fieldDetails(nav, f) {
         }
     };
     gate(f.availableWhen);
+    gate(f.projectedWhen, 'Required in draft');
     for (const value of Object.keys(f.choiceAvailableWhen || {})) gate(f.choiceAvailableWhen[value], value);
     if (f.inspectOnly) for (const n of f.factoryValues) {
         rows.push(Object.assign(row('Listed code', '0x' + N.hex(n, f.width * 2) + ' · Read-only'),
             { help: 'This number is listed in the definition. Its meaning is unconfirmed.' }));
     }
     for (const key of Object.keys(f.values)) {
-        const label = f.factoryValues && !f.factoryValues.includes(Number(key)) ? ' · Custom' : '';
-        rows.push(row(f.values[key], '0x' + N.hex(Number(key), f.width * 2) + label));
+        const code = f.width > 4 ? key : Number(key);
+        const label = f.factoryValues && !f.factoryValues.includes(code) ? ' · Custom' : '';
+        rows.push(value(f.values[key], code, label));
     }
     for (const key of Object.keys(f.observed || {}))
         if (f.values[key] === undefined) rows.push(row(f.observed[key], '0x' + N.hex(Number(key)) + ' · Read-only'));
-    nav.push(() => menu(f.function, [f.cafd, f.basis, f.limits].filter(Boolean).join('\n'), rows));
+    nav.push(() => menu(f.function, [f.cafd, f.basis, f.limits].filter(Boolean).join('\n'), rows), { onResume });
 }
 
-function detail(nav, feature, jump) {
+function detail(nav, feature, jump, onResume) {
     const rows = [];
     if (feature.ready && jump) rows.push(row('Open in Customize', '', () => jump(feature)));
     if (feature.original) rows.push(row('Reading', feature.original));
+    if (feature.comparison) {
+        const s = feature.comparison;
+        rows.push(Object.assign(row(feature.profile.caption, s.matches + ' of ' + s.total + ' match'),
+            { help: s.scope + ' · ' + s.present + ' readings available.' }));
+    }
     if (feature.equipment) {
         const { id, cafd, module, test, issue, at } = feature.equipment;
         rows.push(Object.assign(row('Equipment · ' + id, issue || 'Confirmed in ' + module), {
@@ -65,7 +94,8 @@ function detail(nav, feature, jump) {
         for (const f of candidates) {
             const ecu = f.ecu == null ? '' : ' · 0x' + N.hex(f.ecu);
             const value = !b ? 'Definition' : b.raw == null ? 'Incomplete' :
-                Fields.describe(b.field, b.raw) + (f.inspectOnly ? ' · Read-only' : '');
+                b.field.table ? b.field.values[b.raw] || 'Other table' :
+                    Fields.describe(b.field, b.raw) + (f.inspectOnly ? ' · Read-only' : '');
             rows.push(Object.assign(row(f.function + ecu, value, () => fieldDetails(nav, f)),
                 { help: f.issue || (!b ? 'No matching read. Open to inspect the reference revision.' : f.basis) }));
         }
@@ -84,7 +114,22 @@ function detail(nav, feature, jump) {
     const note = Evidence.gaps[feature.id];
     const reason = feature.unverified && note ? '' : feature.reason;
     const info = [feature.effect, feature.condition, reason, note].filter(Boolean).join('\n');
-    nav.push(() => menu(feature.title, info, rows));
+    nav.push(() => menu(feature.title, info, rows), { onResume });
+}
+
+// Open the same evidence from a blocked setting or a lighting profile.
+// Keep both tab stacks so the driver can return to the originating row.
+function evidenceRow(owner, item, index, reference) {
+    return Object.assign(row('Inspect in Expert', item.modules.join(' · '), () => {
+        const current = owner.draft.items;
+        if (current.get(item.id) !== item) return owner.nav.message('The read changed. Reopen this setting.');
+        const onResume = () => owner.draft.items !== current && 'Settings changed. Reopen this setting.';
+        owner.nav.switchTab(1);
+        if (index === undefined) return detail(owner.nav, item, null, onResume);
+        const b = item.bindings[index], part = item.targets[index];
+        const evidence = b ? Evidence.matched(b) : Evidence.describe(Evidence.forPart(part)[0], part);
+        fieldDetails(owner.nav, evidence, reference, onResume);
+    }), { help: 'See the required software, individual functions, values and equipment checks.' });
 }
 
 // The guide includes all research entries. A missing read and a missing
@@ -110,9 +155,6 @@ function openGuide(nav, session, output, customize) {
         () => detail(nav, item, jump)), { id: item.id, help: item.effect });
     const list = (title, entries) => nav.push(() => menu(title, sourceName, entries.map(setting)));
     const find = () => {
-        const words = item => [item.title, item.id].concat(item.sources, item.aliases || [],
-            item.targets.map(p => p.id), item.bindings.filter(Boolean).map(b => b.field.name),
-            ...item.targets.map(p => Evidence.forPart(p).map(c => c.field.name))).join(' ');
         browse(nav, 'Find a setting', sourceName, 'Start with a word in its name, an alias or a BMW function.',
             all.slice().sort((a, b) => a.title.localeCompare(b.title)), words, setting);
     };
@@ -148,4 +190,4 @@ function openGuide(nav, session, output, customize) {
     { onResume: () => session.draft.items !== items && 'Settings were refreshed. Reopen the guide for the latest read.' });
 }
 
-module.exports = { openGuide };
+module.exports = { openGuide, words, captions, evidenceRow };

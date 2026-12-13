@@ -8,6 +8,7 @@ const { profilesFor, moduleFor } = require('./coding-profiles');
 const { Garage, importFolder } = require('./garage');
 const { OwnerDraft } = require('./owner-draft');
 const { digest } = require('./library');
+const { partsFor } = require('./option-evidence');
 
 const now = () => new Date().toISOString();
 const emptyDraft = () => new OwnerDraft(Options.resolveOptions([]), [], () => { throw new Error('No source.'); });
@@ -17,10 +18,12 @@ const priority = ['00007083', '00003E52', '000051DD', '00004508', '00002259', '0
 const zones = new Map();
 for (const m of Maps.builtins) {
     const ids = new Set(m.fields.map(f => f.id));
-    const categories = Options.definitions.filter(d => ids.has(d.id) || (d.parts || []).some(p => ids.has(p.id)) ||
+    const categories = Options.definitions.filter(d => ids.has(d.id) || partsFor(d).some(p => ids.has(p.id)) ||
         (d.equipment && d.equipment.cafd === m.cafd))
         .map(d => d.category);
-    zones.set(m.cafd, new Set(categories));
+    const existing = zones.get(m.cafd) || new Set();
+    for (const c of categories) existing.add(c);
+    zones.set(m.cafd, existing);
 }
 zones.set(require('./ambient').BDC, new Set(['interior']));
 
@@ -33,9 +36,12 @@ function order(profile, category) {
 function component(addr, cafd) {
     if (addr === 0x6d) return 'driver’s seat';
     if (addr === 0x6e) return 'passenger seat';
+    if (addr === 0x43) return 'left headlamp';
+    if (addr === 0x44) return 'right headlamp';
     if (addr === 0x12 || addr === 0x13) return 'engine controller ' + (addr === 0x12 ? '1' : '2');
     const section = ({ '51DD': 'ambient lighting', '44ED': 'windows', '17BD': 'headlights',
-        '1D92': 'alarm', '1D93': 'roof', '1B2D': 'front parking alerts' })[cafd && cafd.slice(9, 13)];
+        '1D92': 'alarm', '1D93': 'roof', '1B2D': 'front parking alerts', '1DF8': 'adaptive headlights',
+        '40F9': 'high-beam camera' })[cafd && cafd.slice(9, 13)];
     if (section) return section;
     return ({ BDC_BODY3: 'body settings', HU_MGU: 'iDrive settings', FZD2: 'roof and alarm',
         HKFM2: 'trunk', DKOMBI4: 'instrument cluster', IHKA4: 'climate settings', RAM: 'audio settings',

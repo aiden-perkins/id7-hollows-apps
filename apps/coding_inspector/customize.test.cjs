@@ -8,7 +8,7 @@ const { body, hu, submit, mockRead } = require('./synthetic.cjs');
 const { Library } = require(path.join(root, 'library'));
 const { Garage } = require(path.join(root, 'garage'));
 const { OwnerDraft } = require(path.join(root, 'owner-draft'));
-const { resolveOptions, coverage, groups } = require(path.join(root, 'options'));
+const { resolveOptions, coverage, groups, categories } = require(path.join(root, 'options'));
 
 const doors = 'Doors, Windows & Mirrors';
 const amount = 'Reverse mirror tilt amount';
@@ -60,6 +60,74 @@ test('Customize is first, offline recovery is singular, and the Expert guide acc
     assert.equal(ui.state(), amount);
     await ui.switchTo(1);
     assert.equal(ui.state(), 'Expert');
+});
+
+test('every built-in setting has one category entry and an explanation before the first read', async t => {
+    const { ui } = await boot(t);
+    await waitFor(() => ui.info().includes("Couldn't connect"), () => ui.info());
+    await ui.action('Find a setting');
+    const nav = ui.display.sheet, view = () => nav.view(nav.current());
+    const remaining = resolveOptions([]);
+    assert(remaining.size >= 240);
+    for (const [id, title] of categories) {
+        await ui.choose(title);
+        assert.equal(view().title, title);
+        for (const entry of view().rows) {
+            const item = remaining.get(entry.id);
+            assert(item, 'Unknown or duplicate setting ' + entry.label);
+            assert.equal(item.category, id);
+            assert.equal(entry.label, item.title);
+            entry.select();
+            const details = view();
+            assert.equal(details.title, item.title);
+            assert(details.info.includes(item.effect));
+            assert(details.rows.some(r => r.label === 'Inspect in Expert' && r.select));
+            assert(!details.rows.some(r => r.id === 'choice' || r.kind === 'toggle'));
+            nav.back();
+            remaining.delete(item.id);
+        }
+        await ui.hardwareBack();
+    }
+    assert.deepEqual(Array.from(remaining.keys()), []);
+});
+
+test('the Customize search finds owner terms, equipment codes and BMW functions without a vehicle', async t => {
+    const { ui } = await boot(t);
+    await waitFor(() => ui.info().includes("Couldn't connect"), () => ui.info());
+    await ui.action('Find a setting');
+    const nav = ui.display.sheet, directory = nav.current();
+    const rows = () => nav.view(nav.current()).rows;
+    for (const [label, queries] of [
+        ['Amber front side markers', ['AMBER', 'SIDEMARKER', 'LM03']],
+        ['Anti-dazzle high beams', ['ANTIDAZZLE', 'GFHB', '5AP']],
+        ['COMFORT PLUS with ECO PRO options', ['COMFORT']],
+        ['Assisted Driving View', ['ASSISTED', 'UMGEBUNG']]
+    ]) for (const word of queries) {
+        await ui.choose('Search by name');
+        for (let i = 1; i <= word.length && rows()[0].label === 'All matches'; i++)
+            await ui.choose(word.slice(0, i));
+        if (rows()[0].label === 'All matches') await ui.choose('All matches');
+        await ui.choose(label);
+        assert.equal(ui.state(), label, word);
+        while (nav.current() !== directory && nav.stack.length > 1) await ui.hardwareBack();
+        assert.equal(nav.current(), directory);
+    }
+});
+
+test('Review and Find a setting stay reachable together while a draft is pending', async t => {
+    const { ui } = await saved(t);
+    await ui.choose(doors);
+    await ui.choose(fold);
+    await ui.hardwareBack();
+    assert(has(ui, header(1)));
+    await ui.choose('Find a setting');
+    await ui.choose('Driving Assistance');
+    await ui.choose('Assisted Driving View');
+    assert.match(ui.info(), /Active Cruise Control/);
+    await ui.action(header(1));
+    assert.equal(ui.findRow(fold).detail, 'On → Off');
+    await ui.hardwareBack();
+    assert.equal(ui.state(), 'Assisted Driving View');
 });
 
 test('touch keeps the original, picker selection, scroll and cross-category review order on disk', async t => {

@@ -2,7 +2,7 @@
   "id": "live_data_viewer",
   "title": "Live Data Viewer",
   "description": "Live driving dynamics, vehicle status, fuel levels and ethanol blending",
-  "version": "1.21.0",
+  "version": "1.22.2",
   "mguInternet": true,
   "maxDiskUsage": 134217728,
   "vendor": "custom",

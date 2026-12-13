@@ -1,11 +1,12 @@
 'use strict';
 const { text, fmt } = require('./instruments');
 const { physical } = require('./dynamics');
-const { quantity, tankVolumes, vehicle, slider } = require('./fuel');
-const { CAPACITY_GAL, FUEL_DECIMALS, sliders, gallons, tankPercent, planFill } = require('./fuel_math');
+const { tankHeader, tankVolumes, vehicle } = require('./fuel');
+const { blender } = require('./fuel_blend');
+const { FUEL_DECIMALS, gallons, tankPercent } = require('./fuel_math');
 const { pageBox, columns, rows, inset } = require('./layout_geometry');
 
-const bold = { font: 'bold' }, right = { align: 'right' };
+const right = { align: 'right' };
 const center = { align: 'center' }, centerNum = { align: 'center', font: 'num' };
 
 function panel(cv, t, box) {
@@ -23,13 +24,12 @@ function levelBar(cv, t, b, y, pct) {
 function tank(cv, t, vm, box, style, total) {
     const b = panel(cv, t, box), pct = tankPercent(gallons(total)), color = total === null ? t.dim : t.text;
     const sides = [litres(vm, 'tankLeft'), litres(vm, 'tankRight')];
-    text(cv, 'Fuel remaining', b.x, b.y + 23, b.w * 0.48, 24, t.text, bold);
-    text(cv, fmt(pct, FUEL_DECIMALS) + '% of ' + CAPACITY_GAL + ' gal', b.x + b.w, b.y + 23, b.w * 0.52, 19, color, right);
-    const content = { x: b.x, y: b.y + 35, w: b.w, h: b.h - 35 };
+    tankHeader(cv, t, vm, total, box.x + 12, box.y + 10, box.w - 24, true);
+    const content = { x: b.x, y: b.y + 60, w: b.w, h: b.h - 60 };
     if (style === 'ledger') {
-        const labelX = b.x + b.w * 0.46, galX = b.x + b.w * 0.70, litresX = b.x + b.w - 3;
-        levelBar(cv, t, { x: labelX, w: litresX - labelX }, b.y + 32, pct);
+        const galX = b.x + b.w * 0.70, litresX = b.x + b.w - 3;
         const line = content.h / 4;
+        levelBar(cv, t, { x: b.x, w: b.w * 0.42 }, content.y + line * 0.6, pct);
         text(cv, 'US gal', galX, content.y + line * 0.84, b.w * 0.25, 16, t.dim, right);
         text(cv, 'Litres', litresX, content.y + line * 0.84, b.w * 0.25, 16, t.dim, right);
         [total, ...sides].forEach((value, i) => {
@@ -80,46 +80,6 @@ function tank(cv, t, vm, box, style, total) {
     }
 }
 
-function controls(cv, t, vm, box) {
-    const b = panel(cv, t, box);
-    text(cv, 'Blend to ' + CAPACITY_GAL + ' gal', b.x, b.y + 25, b.w / 2, 25, t.text, bold);
-    text(cv, 'Current ethanol  ' + fmt(vm.ethanolPct, FUEL_DECIMALS) + '%', b.x + b.w, b.y + 25,
-        b.w / 2, 21, Number.isFinite(vm.ethanolPct) ? t.text : t.dim, right);
-    const lanes = rows({ x: b.x, y: b.y + 34, w: b.w, h: b.h - 34 }, [1, 1, 1], 0);
-    sliders.forEach((spec, i) => {
-        const s = lanes[i];
-        if (i === 2) cv.line(s.x, s.y, s.x + s.w, s.y, 1, t.panelEdge);
-        slider(cv, t, vm, spec, s.x, s.y + s.h / 2, s.w);
-    });
-}
-
-function noteLines(cv, note, width) {
-    const lines = [];
-    if (!note) return lines;
-    for (const word of note.split(' ')) {
-        const i = lines.length - 1;
-        if (i < 0 || cv.textWidth(lines[i] + ' ' + word, 18) > width) lines.push(word);
-        else lines[i] += ' ' + word;
-    }
-    return lines;
-}
-function results(cv, t, vm, box, total, stack) {
-    const b = panel(cv, t, box), fill = planFill(gallons(total), vm.ethanolPct, vm.blend);
-    const notes = noteLines(cv, fill.note, b.w);
-    const usable = { x: b.x, y: b.y, w: b.w, h: b.h - notes.length * 21 };
-    const cells = stack ? rows(usable, [1, 1]) : columns(usable, [1, 1], 16);
-    cells.forEach((c, i) => {
-        const value = i ? fill.galE85 : fill.gal91, color = Number.isFinite(value) ? t.text : t.dim;
-        if (i && stack) cv.line(c.x, c.y - 4, c.x + c.w, c.y - 4, 1, t.panelEdge);
-        if (i && !stack) cv.line(c.x - 8, c.y + 6, c.x - 8, c.y + c.h - 6, 1, t.panelEdge);
-        const size = Math.min(68, Math.max(32, c.h * 0.48), c.w * 0.21);
-        text(cv, i ? 'Add E85' : 'Add 91', c.x, c.y + c.h * 0.35, c.w, 22, t.text, bold);
-        quantity(cv, t, value, 'gal', c.x, c.y + c.h * 0.78, size, 22, color);
-    });
-    notes.forEach((line, i) => text(cv, line, b.x, b.y + b.h - (notes.length - 1 - i) * 21 - 2,
-        b.w, 18, fill.unreachable ? t.warn : t.dim));
-}
-
 function draw(cv, t, vm, layout) {
     const page = pageBox(vm), total = litres(vm, 'tankTotal');
     let level, trip, inputs, pumps, style;
@@ -145,8 +105,7 @@ function draw(cv, t, vm, layout) {
     }
     tank(cv, t, vm, level, style, total);
     vehicle(cv, t, vm, trip.x, trip.y, trip.w, trip.h);
-    controls(cv, t, vm, inputs);
-    results(cv, t, vm, pumps, total, layout === 'race');
+    blender(cv, t, vm, total, inputs, pumps, layout === 'race');
 }
 
 module.exports = { draw };

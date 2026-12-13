@@ -42,7 +42,8 @@ mgu.run({
         const displayed = new Map();
         normalizeSettings(ctx.settings.values);
         const state = { page: ctx.settings.get('section'), exhaustMode: null, notice: '', noticeUntil: 0 };
-        const blend = {};
+        // Gallon overrides belong to this fill, never to the saved pump preferences.
+        const blend = { startGal: null, addGal: null };
         for (const { key, min, max, initial } of sliders) {
             const value = ctx.settings.get(key);
             blend[key] = Number.isInteger(value) && value >= min && value <= max ? value : initial;
@@ -209,6 +210,11 @@ mgu.run({
                 catch (e) { tell(e.message); ctx.log.warn(e); }
             }
         }
+        function setVolume(key, input) {
+            if (closed || state.page !== 'fuel' || !shown()) return;
+            const value = input === null ? null : Math.max(0, input);
+            if (blend[key] !== value) { blend[key] = value; redraw(); }
+        }
         ctx.settings.onChange((key) => {
             if (closed) return;
             try {
@@ -220,6 +226,7 @@ mgu.run({
                     const enabled = ctx.settings.get('demo') === 'on';
                     if (enabled === !!demo) return;
                     demo = enabled ? new Demo(model.settings, demoDriveMode()) : null;
+                    blend.startGal = blend.addGal = null;
                     state.exhaustMode = null;
                     updateLogging();
                     collect();
@@ -293,7 +300,7 @@ mgu.run({
             displayed.clear();
             displayedEthanol = demo ? demo.ethanolPct : ethanol.running ? ethanol.snapshot().ethanol_pct : null;
             const frame = V.draw(ctx, Object.assign({}, state, { model: demo || model, demo: !!demo,
-                displayed, timing, setExhaust, blend, setBlend, ethanolPct: displayedEthanol,
+                displayed, timing, setExhaust, blend, setBlend, setVolume, ethanolPct: displayedEthanol,
                 notice: state.noticeUntil > now ? state.notice : '' }));
             const presented = Promise.resolve(ui.image('MAIN_GFX', frame)).then(() => {
                 if (frameVisit && frameVisit === visit) frameVisit.draws++;

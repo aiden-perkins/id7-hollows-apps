@@ -349,7 +349,8 @@ const windowFields = [
     field('FH_TUERAUF_STOP_MAUT', 0x351000, 0x01, toggle,
         'G20 identifies this one-touch closing bit at the start of 3510. The frameless door glass drop uses separate controls.',
         [sheets + '#L19-L31', prior, g05], {
-            availableWhen: gate(0x351000, 0x10, [1], 'One-touch front window closing required') }),
+            availableWhen: gate(0x351013, 0x04, [1], 'Power windows required'),
+            projectedWhen: gate(0x351000, 0x10, [1], 'One-touch front window closing required') }),
     field('FH_KOMFORTSCHLIESSUNG_FB', 0x35100b, 0x20, toggle,
         'G20 identifies the remote flag between the panic and door-handle controls. All three window layouts agree.',
         [key, windows, 'https://betriebsanleitung365.de/marke/bmw/8er/2022/betriebsanleitung/seite-94', sheets + '#L19-L25'],

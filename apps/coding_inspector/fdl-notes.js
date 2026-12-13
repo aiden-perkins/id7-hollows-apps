@@ -19,7 +19,8 @@ function note(cafd, at, width, mask, name, title, meaning, limit, references, la
         origin: 'Related layouts and reports' });
 }
 
-const pattern = [publicNames + 'raw/00001DF8.tsv.gz',
+const f92 = 'https://f92.bimmerpost.com/forums/showthread/2088815/enabling-anti-dazzle-with-bimmercode-easy?p=30978628';
+const pattern = [publicNames + 'raw/00001DF8.tsv.gz', f92,
     'https://github.com/packetpilot/bmw-f/blob/7db51ef8d1fe982a6b911da9f97ed555dd299056/cheats/siegester.xml#L26-L46',
     g20 + '1610992/anti-dazzle-coding-on-laser/page/15?p=28897692', manual + '188', manual + '189'];
 const earlier = 'https://gizliozellikacma.com/en/bmw-g-series-bdc_body2-codes-and-descriptions-cafd-details';
@@ -28,6 +29,13 @@ const region = { '23': 'ECE profile', '3C': 'US profile', '41': 'G11 / G30 US pr
 const beams = 'Operation depends on the camera, lighting modules and local requirements.';
 const corner = 'These are separate from the normal steering and roundabout thresholds. The units are unverified.';
 const offsets = 'The table has 31 entries. Matching one entry cannot identify a profile.';
+note(body, 0x353000, 1, 1, 'C_FLC_ENA', 'Headlamp range control',
+    'Enables the range-control function shared by both lighting references.',
+    'Both saved files have this set. Selective high beams and automatic light switching are separate.',
+    pattern.concat(earlier), onOff);
+note(body, 0x3532d6, 1, 1, 'C_HBA_ENA', 'High-beam assistance',
+    'Enables basic high-beam assistance in the body controller.',
+    'Both saved files have this set. Selective masking uses a different bit at the same address.', pattern, onOff);
 note(body, 0x35302c, 3, 255, 'LUT_FLC_FORWARDLIGHTING_Y', 'Forward beam profile',
     'A three-byte calibration table for aiming the forward beam.',
     'The paired speed table and the switch for adaptive light distribution are separate.', pattern.concat(earlier),
@@ -71,7 +79,7 @@ note(body, 0x3532d9, 1, 255, 'C_HBA_GFHBA_ENA_V_HI', 'Selective high beams · En
     'The lower cutoff and ordinary high-beam assist speeds are separate. Actual engagement also depends on conditions.',
     hba, { '31': '49 km/h', '37': '55 km/h', '3C': 'Standard · nominal 60 km/h' });
 
-const detection = [publicNames + '000040F9.tsv.gz',
+const detection = [publicNames + '000040F9.tsv.gz', f92,
     'https://g05.bimmerpost.com/forums/attachment.php?attachmentid=2775656&d=1640789206#page=2',
     g20 + '1789488/bimmercode-expert-mode-cheat-sheet/page/30?p=32203654', manual + '189',
     'https://static.nhtsa.gov/odi/tsbs/2023/MC-10236236-9999.pdf#page=3'];
@@ -102,12 +110,15 @@ note(camera, 0x31020f, 1, 255, 'C_FLA_BS_EXIT_THRESH', 'Light detection · Exit 
     { '02': 'Rest of world', '05': 'US' });
 
 const led = [publicNames + 'raw/000043AF.tsv.gz', publicNames + '000043AF.tsv.gz',
+    'https://x3.xbimmers.com/forums/showthread/1477248/bimmercode-coding-on-g01-share-you-coding-changes/page/192?p=31925160',
+    'https://www.supramkv.com/threads/disable-us-amber-side-marker-using-bimmercode.38664/',
     'https://www.bmwpartsdeal.com/parts-list/2020-bmw-m850i_xdrive-coupe_g15/lighting/single_parts_headlight.html',
     'https://f92.bimmerpost.com/forums/attachment.php?attachmentid=2848315&d=1648723054#page=4'];
-const channel = 'Two related layouts agree on channel LM03. Its physical lamp and side are unconfirmed.';
+const channel = 'The saved left FLM02 output and sensor assignments link LM03 to the ISTA side marker position. ' +
+    'FLM02X and FLM2_1 use a different layout.';
 for (let i = 0; i < 5; i++) note(lamps, 0x300f19 + i, 1, 255, 'LM03_DUTY_CYCLE_BINNING_CLASS' + i,
     'LED channel 3 · Calibration class ' + i,
-    'Duty-cycle calibration for a group of LEDs with similar electrical characteristics.',
+    'Duty-cycle calibration for one LED brightness class. The amber side marker draft checks all five classes together.',
     'The stored number is not a brightness percentage. ' + channel, led);
 note(lamps, 0x300f23, 1, 255, 'LM03_LED_UNDER_VOLTAGE_VALUE', 'LED channel 3 · Lower voltage limit',
     'Lower electrical threshold for the LED channel. The raw code has no verified conversion to volts.', channel, led);
@@ -158,7 +169,7 @@ function setting(owner) {
         settings = new Map();
         for (const d of require('./options').definitions) {
             settings.set(d.id, d);
-            for (const p of d.parts || []) if (!settings.has(p.id)) settings.set(p.id, d);
+            for (const p of d.bindTo || d.parts || []) if (!settings.has(p.id)) settings.set(p.id, d);
         }
     }
     return settings.get(owner.id);

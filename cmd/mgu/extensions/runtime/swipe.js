@@ -17,6 +17,18 @@ function contentTabs(display, info) {
     return info.tabs.length - (display.hasSettings() && info.tabs[info.tabs.length - 1] === 'Settings' ? 1 : 0);
 }
 
+function contains(box, x, y) {
+    return x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h;
+}
+
+function moveSlider(gesture, x, y, released) {
+    const { slider } = gesture;
+    if (slider.tap) {
+        if (released && contains(slider, x, y)) slider.tap();
+    } else if (slider.axis === 'y') slider.move(y, released, gesture.y);
+    else slider.move(x, released);
+}
+
 // Return true when the gesture owns this event; the normal touch handler must not also tap/scroll.
 function swipeTouch(display, phase, x, y, left) {
     const info = display.tabInfo;
@@ -30,11 +42,10 @@ function swipeTouch(display, phase, x, y, left) {
         const sx = x * pl.scale + pl.ox, sy = y * pl.scale + pl.oy;
         if (pl.full && (sx < left - pl.x || sx >= pl.w || sy < 0 ||
             sy >= pl.h - display.barH() || sy < display.headH() && sx >= display.headEnd)) return false;
-        const slider = display.pageSliders && display.pageSliders.find((s) =>
-            x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h);
+        const slider = display.pageSliders && display.pageSliders.find((s) => contains(s, x, y));
         display.swipe = { x, y, tabs: info.tabs, selected: info.sel, count, place: pl, axis: null, slider };
         if (slider) {
-            slider.move(x, false);
+            moveSlider(display.swipe, x, y, false);
             return true;
         }
         return false;
@@ -59,7 +70,7 @@ function swipeTouch(display, phase, x, y, left) {
     }
     // A contact that starts on a slider keeps that slider until the finger lifts.
     if (gesture.slider) {
-        gesture.slider.move(x, phase === 3);
+        moveSlider(gesture, x, y, phase === 3);
         if (phase === 3) cancelSwipe(display);
         return true;
     }

@@ -4,6 +4,8 @@ const { Draft, parts: encodedParts, choiceIssue, limits } = require('./planner')
 const { digest } = require('./library');
 const { numberFor, permits, describeChoice } = require('./options');
 const { valueSource } = require('./option-evidence');
+const { rules: modeRules } = require('./driving-map');
+const { readProfile } = require('./setting-profile');
 
 function stateOf(item, edit) {
     if (!item || item.missing.length || !item.choices.includes(edit.choice)) return 'unavailable';
@@ -16,27 +18,37 @@ function stateOf(item, edit) {
     return 'conflict';
 }
 
-// The mode slot and the iDrive menu are one decision. Only a valid,
-// complete pair can make its slot available to a separate startup edit.
-// Keep the original item for comparisons and for undoing the proposal.
-function withStartupMode(items, edits) {
-    const start = items.get('FES_DEFAULT_MODE'), plus = items.get('FES_COMFORT_PLUS');
-    if (!start || !plus || !plus.ready || !start.choiceIssues['COMFORT+']) return items;
-    const edit = edits.find(e => e.id === plus.id);
-    if (!edit || edit.choice !== 'On' || stateOf(plus, edit) !== 'pending') return items;
-    const field = start.bindings[0], slot = plus.bindings.find(b => b.read === field.read);
-    if (!slot) return items;
-    const planned = [{ feature: plus.id, field: slot.field, number: numberFor(slot, 'On') }];
-    const value = numberFor(field, 'COMFORT+');
-    if (value === null || choiceIssue(field.read.image, field.field, value, planned)) return items;
-    const choiceIssues = Object.assign({}, start.choiceIssues);
-    delete choiceIssues['COMFORT+'];
-    const choiceConditions = Object.assign({}, start.choiceConditions,
-        { 'COMFORT+': 'Requires the COMFORT PLUS setting in this draft.' });
-    const choices = start.expected.filter(v => v === 'COMFORT+' || start.choices.includes(v));
-    const ready = choices.some(v => v !== start.original);
-    return new Map(items).set(start.id, Object.assign({}, start, { choices, choiceIssues, choiceConditions, ready,
-        reason: ready ? '' : 'Already set' }));
+// A complete, unambiguous mode decision can supply a selector in this
+// same body read. Never treat an iDrive flag by itself as a mode slot.
+function withModes(items, edits) {
+    let result = items;
+    for (const rule of modeRules) {
+        const offers = edits.filter(e => rule.offers.includes(e.id));
+        if (offers.length !== 1 || offers[0].choice !== 'On') continue;
+        const plus = items.get(offers[0].id);
+        if (!plus || !plus.ready || stateOf(plus, offers[0]) !== 'pending' ||
+            edits.some(e => (plus.combined || []).includes(e.id))) continue;
+        for (const id of rule.defaults) {
+            const start = items.get(id);
+            if (!start || !start.choiceIssues[rule.value] || start.missing.length) continue;
+            const field = start.bindings[0], slot = plus.bindings.find(b => b.read === field.read &&
+                b.field.owner.id === rule.offers[0]);
+            if (!slot) continue;
+            const planned = [{ feature: slot.field.owner.id, field: slot.field, number: numberFor(slot, 'On') }];
+            const value = numberFor(field, rule.value);
+            if (value === null || choiceIssue(field.read.image, field.field, value, planned)) continue;
+            const choiceIssues = Object.assign({}, start.choiceIssues);
+            delete choiceIssues[rule.value];
+            const choiceConditions = Object.assign({}, start.choiceConditions,
+                { [rule.value]: 'Requires the ' + rule.label + ' setting in this draft.' });
+            const choices = start.expected.filter(v => v === rule.value || start.choices.includes(v));
+            const ready = choices.some(v => v !== start.original);
+            if (result === items) result = new Map(items);
+            result.set(id, Object.assign({}, start, { choices, choiceIssues, choiceConditions, ready,
+                reason: ready ? '' : 'Already set' }));
+        }
+    }
+    return result;
 }
 
 // A change is identified by the owner's decision. The same decision can
@@ -44,7 +56,7 @@ function withStartupMode(items, edits) {
 class OwnerDraft {
     constructor(items, edits, persist) {
         this.readings = items;
-        this.items = withStartupMode(items, edits);
+        this.items = withModes(items, edits);
         this.edits = edits;
         this.persist = persist;
     }
@@ -73,17 +85,20 @@ class OwnerDraft {
     }
 
     issue(item, choice, edits) {
-        if (item.id === 'FES_DEFAULT_MODE' && choice === 'COMFORT+') {
-            const parent = this.items.get('FES_COMFORT_PLUS');
-            const edit = parent && (edits || this.edits).find(e => e.id === parent.id);
-            if (edit && (edit.choice !== 'On' || !['pending', 'matched'].includes(stateOf(parent, edit))))
-                return 'Keep COMFORT PLUS on to use it at startup.';
-        }
-        if (item.id === 'FES_COMFORT_PLUS' && choice === 'Off') {
-            const start = this.items.get('FES_DEFAULT_MODE');
-            const edit = (edits || this.edits).find(e => e.id === 'FES_DEFAULT_MODE');
-            if (start && start.original === 'COMFORT+' && (!edit || stateOf(start, edit) !== 'pending'))
-                return 'Choose another startup mode before turning off COMFORT PLUS.';
+        const proposed = edits || this.edits;
+        for (const rule of modeRules) {
+            if (rule.defaults.includes(item.id) && choice === rule.value) {
+                const conflict = proposed.some(e => rule.offers.includes(e.id) &&
+                    (e.choice !== 'On' || !['pending', 'matched'].includes(stateOf(this.items.get(e.id), e))));
+                if (conflict) return 'Keep ' + rule.label + ' on to use it as a default.';
+            }
+            if (!rule.offers.includes(item.id) || choice !== 'Off') continue;
+            for (const id of rule.defaults) {
+                const start = this.items.get(id), edit = proposed.find(e => e.id === id);
+                if (start && start.original === rule.value && (!edit || stateOf(start, edit) !== 'pending' ||
+                    edit.choice === rule.value))
+                    return 'Change ' + start.title.toLowerCase() + ' before turning off ' + rule.label + '.';
+            }
         }
         return this.pairIssue(item, choice, edits || this.edits);
     }
@@ -94,7 +109,8 @@ class OwnerDraft {
         return (edits || this.edits).find(e => {
             const other = this.items.get(e.id);
             return other && stateOf(other, e) === 'pending' &&
-                ((item.combined || []).includes(other.id) || (other.combined || []).includes(item.id));
+                ((item.combined || item.shares || []).includes(other.id) ||
+                    (other.combined || other.shares || []).includes(item.id));
         });
     }
 
@@ -117,8 +133,8 @@ class OwnerDraft {
             const item = this.items.get(e.id);
             if (!item) return false;
             if (rule && e.id !== id && rule.ids.includes(e.id) && this.pairIssue(original, nextValue, this.edits)) return true;
-            if (id === 'FES_COMFORT_PLUS' && nextValue !== 'On' && item.id === 'FES_DEFAULT_MODE')
-                return e.choice === 'COMFORT+';
+            if (nextValue !== 'On' && modeRules.some(rule => rule.offers.includes(id) &&
+                rule.defaults.includes(item.id) && rule.value === e.choice)) return true;
             if (id === 'GLOBAL_LAYOUT_VARIANTE' && item.id === 'DZM_VARIANTE')
                 return nextValue !== this.proposed(this.items.get(id));
             return item.requires === id && !permits(item, nextValue);
@@ -172,14 +188,29 @@ class OwnerDraft {
     }
 
     projections(edits, checkAssignments = false) {
-        const files = new Map();
+        const files = new Map(), confirmations = new Map(), retained = new Map();
         for (const edit of edits) {
             if (this.status(edit, edits) !== 'pending') continue;
             const item = this.items.get(edit.id);
+            if (item.requires && !edits.some(e => e.id === item.requires)) {
+                // An imported name can point to the same physical bits as
+                // an unchanged prerequisite, even in a different ECU.
+                for (const b of this.items.get(item.requires).bindings) {
+                    const image = b.read.image;
+                    if (!retained.has(image)) retained.set(image, []);
+                    retained.get(image).push({ field: b.field, before: b.raw, number: b.raw });
+                }
+            }
+            if (item.confirmation) {
+                const source = item.confirmation.image;
+                if (!confirmations.has(source)) confirmations.set(source, []);
+                confirmations.get(source).push(item.equipment);
+            }
             for (const b of item.bindings) {
                 const image = b.read.image;
                 if (!files.has(image)) files.set(image, []);
                 files.get(image).push({ field: b.field, number: numberFor(b, edit.choice), feature: edit.id,
+                    selector: b.field.owner.id,
                     module: b.module, ecu: b.read.addr, before: b.raw });
             }
         }
@@ -188,12 +219,12 @@ class OwnerDraft {
             const map = { cafd: image.cafd, sha256: digest(JSON.stringify(fields)), fields };
             const draft = new Draft(image, map, new Map(), parts);
             for (const c of draft.choices) draft.select(c, parts[c.index].number);
-            const report = draft.report(checkAssignments);
+            const report = draft.report(checkAssignments, confirmations.get(image));
             // Each decision owns every required bit, including any part
             // that already equals its target and needs no separate write.
             // Another imported field must not change such a retained bit.
             const bytes = new Map(report.changedBytes.map(b => [Number(b.address), b.proposed]));
-            for (const p of parts) {
+            for (const p of parts.concat(retained.get(image) || [])) {
                 const original = encodedParts(p.field, p.before);
                 for (const [i, b] of encodedParts(p.field, p.number).entries()) {
                     const projected = bytes.has(b.at) ? bytes.get(b.at) & b.mask : original[i].bits;
@@ -216,7 +247,8 @@ class OwnerDraft {
             const change = { id: e.id, title: e.title, original: e.original, proposed: e.choice, status };
             if (status === 'pending') Object.assign(change, {
                 effect: item.effect, condition: item.condition, sources: item.sources, references: item.references,
-                evidence: describeChoice(item, e.choice), equipment: item.equipment
+                evidence: describeChoice(item, e.choice), equipment: item.equipment,
+                comparison: item.profile ? readProfile(item, e.choice) : undefined
             });
             return change;
         });

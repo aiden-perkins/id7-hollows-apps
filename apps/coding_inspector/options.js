@@ -6,7 +6,8 @@ const Ambient = require('./ambient');
 const Maps = require('./definitions');
 const Catalog = require('./catalog');
 const Evidence = require('./option-evidence');
-const { pair, alias, expand, partsFor, numberFor } = Evidence;
+const Profiles = require('./setting-profile');
+const { pair, alias, expand, numberFor } = Evidence;
 const { moduleFor, profileForCafd } = require('./coding-profiles');
 
 const categories = [
@@ -42,11 +43,14 @@ function bindingsFor(reads, cache) {
             const actual = moduleFor(image.cafd) || module;
             if (module !== actual && module !== alias(actual, image.cafd)) continue;
             const moduleKey = actual === 'DME_BAC2' ? 'DME_' + addr : alias(actual, image.cafd);
-            const key = pair(id, moduleKey);
+            const key = pair(id, moduleKey, addr);
             const raw = Fields.value(image, field).number;
             let issue = raw === null ? 'Incomplete reading' : Maps.guardIssue(image, availableWhen);
-            if (fields.has(key)) issue = 'More than one matching field';
-            const entry = { read, field, raw, issue, module: actual };
+            const ambiguous = fields.has(key);
+            if (ambiguous) issue = 'More than one matching field';
+            // Neither candidate is authoritative. In particular the order
+            // of duplicate reads must never change a profile's match count.
+            const entry = { read, field, raw: ambiguous ? null : raw, issue, ambiguous, module: actual };
             fields.set(key, entry);
         }
     }
@@ -62,13 +66,17 @@ function permits(item, parentValue) {
 }
 
 function resolve(d, fields, variant, reads) {
-    const parts = partsFor(d);
-    const bindings = parts.map(p => fields.get(pair(p.id, p.module)));
+    const parts = Profiles.targets(d, reads);
+    const bindings = parts.map(p => {
+        const binding = fields.get(pair(p.id, p.module, p.addr));
+        if (d.exactOnly && binding && binding.field.owner.basis === 'Imported field map') return undefined;
+        return binding;
+    });
     const missing = parts.filter((p, i) => !bindings[i] || bindings[i].issue);
     const excluded = !!(variant && d.excludedVariants && d.excludedVariants.includes(variant));
     const inspectOnly = parts.some((part, i) => bindings[i] ? bindings[i].field.owner.inspectOnly :
         Evidence.forPart(part).some(c => c.field.inspectOnly));
-    const unverified = inspectOnly || missing.some(p => !fields.has(pair(p.id, p.module)) && !Evidence.forPart(p).length);
+    const unverified = inspectOnly || missing.some(p => !fields.has(pair(p.id, p.module, p.addr)) && !Evidence.forPart(p).length);
     const reason = excluded ? 'Unavailable on ' + variant :
         inspectOnly ? 'Raw codes only' :
         unverified ? 'Field not yet verified' : missing.length ? (bindings.find(b => b && b.issue) || {}).issue ||
@@ -76,6 +84,7 @@ function resolve(d, fields, variant, reads) {
     const modules = unique(parts.map((p, i) => bindings[i] ? bindings[i].module : p.module));
     const item = Object.assign({}, d, { bindings, choices: [], expected: d.choices, missing, reason,
         targets: parts, ready: false, modules, choiceIssues: {}, excluded, variant, unverified });
+    if (d.profile) Profiles.qualify(item, reads);
     // Confirmation on a different controller can be necessary without
     // making that controller a target for changes.
     if (d.equipment) {
@@ -126,6 +135,7 @@ function resolve(d, fields, variant, reads) {
     item.original = original || (observed && observed[single.raw]) ||
         (labels.length === 1 && labels[0]) ||
         (item.mixed ? 'Partly enabled' : 'Custom value');
+    if (d.profile && !original) item.original = 'Mixed settings';
     if (d.id === 'IHKA_COOLING_PRESET') {
         item.mixed = false;
         if (bindings[0].read !== bindings[1].read || labels.some(v => !v)) {
@@ -157,6 +167,8 @@ function resolve(d, fields, variant, reads) {
     item.ready = item.choices.some(v => v !== original);
     if (!item.ready) item.reason = item.choices.length ? 'Already set' :
         Object.values(item.choiceIssues)[0] || 'Choice encoding needed';
+    if (d.profile && !item.ready && Object.keys(item.choiceIssues).length)
+        item.reason = Object.values(item.choiceIssues)[0];
     if (d.id === 'AUTO_HEATED_STEERING_WHEEL_1_2' && bindings.some(b => b.field.owner.needsClimateRules))
         item.requires = 'AUTO_SEAT_HEATING_2_2';
     if (requirements[d.id]) [item.requires, item.requiresChoice] = requirements[d.id];
@@ -190,8 +202,11 @@ const order = {
         'SETTINGS_AUTOMATIC_EXT_MIRROR_FOLDING', 'ASP_PIA_DEFAULT_EINKLAPPEN_BEI_SICHERN',
         'FH_KOMFORTSCHLIESSUNG_FB', 'FH_KOMFORTSCHLIESSUNG_TAGE', 'FH_EINSTIEGSHILFE_AKTIV',
         'FH_EINSTIEGSHILFE_PIA_DEFAULT', 'FH_TUERAUF_STOP_MAUT', 'SUNROOF_RAIN_CLOSING_1_OF_2'],
-    exterior: ['WELCOME_LIGHT', 'WL_BASIS_KONFIG', 'WL_ABHAENGIG_VON_DUNKELHEIT',
-        '5_FACH_TIPPBLINKEN', 'PIA_DEFAULT_TIPPBLINKEN_AB_2018', 'DAYDRIVING_LIGHT_CHECKBOX',
+    exterior: ['AMBER_SIDE_MARKERS', 'ANTI_DAZZLE', 'FLA_LAST_FUNCTION_ENA', 'C_HBA_GFHBA_ENA_V_HI',
+        'C_BLC_PRE_ENA', 'C_CLC_EXT_ENA', 'C_CLC_BLINK_ENA', 'C_CLC_REV_ENA',
+        'DAYDRIVING_LIGHT_CHECKBOX', 'DAYDRIVING_LIGHT_REAR', 'STL_BEI_TFL',
+        'WELCOME_LIGHT', 'WL_BASIS_KONFIG', 'WL_ABHAENGIG_VON_DUNKELHEIT',
+        '5_FACH_TIPPBLINKEN', 'PIA_DEFAULT_TIPPBLINKEN_AB_2018',
         'FLC_AKTIV', 'RAIN_LIGHT_SENSOR_SENSITIVITY', 'GEFAHRENBREMSLICHT_TYP', 'ESS_ON_VERZ', 'EMERGENCY_STOP_SIGNAL_SPEED'],
     cluster: ['GLOBAL_LAYOUT_VARIANTE', 'LAYOUT', 'MPA_MSP_VIEW_ENABLE', 'DZM_VARIANTE', 'DZM_VORWARNBEREICH_ANFANG',
         'LOGO_SCHRIFTZUG', 'DIESEL_SCHRIFTZUG_ENABLE', 'HMI_WELCOME_GOODBYE_LAYOUT',
@@ -203,7 +218,9 @@ const order = {
     trunk: ['HKL_REMOTECONTROLLIFTGATEBUTTON_BUTTON_TYPE', 'RC_TIME_DELAY_BOOTLID', 'DISABLE_OPEN_LID_AT_NOT_UNLOCKED',
         'HKL_REMOTECONTROLLIFTGATEBUTTON_LONGPRESS_CLOSE', 'HKL_REMOTECONTROLLIFTGATEBUTTON_DELAY_CLOSE',
         'HKL_REMOTECONTROLLIFTGATEBUTTON_BEEPER_ACTIVE'],
-    engine: ['FES_DEFAULT_MODE', 'FES_COMFORT_PLUS', 'ECO_CONF_ATTENUATION_COMFPLUS', 'ECO_CONF_STEERING_COMFPLUS']
+    engine: ['FES_DEFAULT_MODE', 'COMFORT_PLUS_PACKAGE', 'FES_SPORT_EXPERT', 'FES_COMFORT_PLUS',
+        'ECO_CONF_ATTENUATION_COMFPLUS', 'ECO_CONF_STEERING_COMFPLUS',
+        'FES_SPORT_PREFERENCE', 'FES_COMFORT_PREFERENCE', 'FES_ECO_PREFERENCE']
 };
 const primary = {
     doors: ['BDC_BODY3', 'HU_MGU'], exterior: ['BDC_BODY3'], interior: ['BDC_BODY3'],
@@ -217,9 +234,10 @@ function priority(order, name) {
 function groups(items) {
     const all = Array.from(items.values());
     return categories.map(([id, title]) => {
-        const features = all.filter(f => f.category === id && f.ready);
+        const features = all.filter(f => f.category === id && (f.ready || f.comparison && f.comparison.present));
         if (order[id]) features.sort((a, b) => priority(order[id], a.id) - priority(order[id], b.id));
-        const modules = unique([].concat(...features.map(f => f.modules)));
+        const modules = unique([].concat(...features.map(f => f.ready ? f.modules :
+            f.bindings.filter(Boolean).map(b => b.module))));
         if (primary[id]) modules.sort((a, b) => priority(primary[id], a) - priority(primary[id], b));
         return { id, title, features, modules };
     }).filter(g => g.features.length);
@@ -230,6 +248,7 @@ function availability(f) {
     if (f.ready) return f.expected.every(value => offered(f, value)) ? 'mapped' : 'partial';
     if (f.reason === 'Already set') return 'already set';
     if (f.unverified) return 'unresolved';
+    if (f.comparison && f.comparison.missing.length) return 'read needed';
     if (f.equipment && f.equipment.present && f.equipment.issue ||
         f.bindings.some(b => b && b.issue && b.field.owner.availableWhen) ||
         Object.keys(f.choiceIssues).length) return 'equipment unconfirmed';
@@ -265,7 +284,7 @@ function coverage(items) {
         missing: f.missing.map(p => ({ id: p.id, module: p.module })), reason: f.reason,
         choices: f.choices, missingChoices: f.expected.filter(v => !offered(f, v)), choiceIssues: f.choiceIssues,
         references: f.references, parts: f.parts, aliases: f.aliases, choiceConditions: f.choiceConditions,
-        equipment: f.equipment,
+        equipment: f.equipment, comparison: f.comparison,
         choiceEvidence: f.expected.map(value => describeChoice(f, value)),
         evidence: f.bindings.filter(Boolean).map(Evidence.matched),
         candidates: [].concat(...f.targets.map((p, i) => f.bindings[i] ? [] :

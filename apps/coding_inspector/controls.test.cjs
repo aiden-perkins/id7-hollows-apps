@@ -246,6 +246,9 @@ test('a gliding list rejects a release on a different row and a knob press revea
 
 test('touch leaves the controller tab ring and FrontCCU reaches it without a north tilt', async t => {
     const { nav, display, turn, tilt, tap, row, paint, ui } = await controller(t);
+    turn(-1);
+    assert.equal(nav.view(nav.current()).action.label, 'Find a setting');
+    assert.equal(nav.current().focus, -1);
     turn(-1); await tilt(1); turn(1);
     assert(display.sheetHead);
     await tap(row(doors));
@@ -267,8 +270,10 @@ test('touch leaves the controller tab ring and FrontCCU reaches it without a nor
     send(20); send(19); send(19, 0, 1); send(19);
     assert(!display.sheetHead);
     send(18);
+    assert(!display.sheetHead);
+    send(17);
     assert(display.sheetHead);
-    send(19); send(19, 1); send(19);
+    send(18); send(18, 1); send(18);
     await tick(); paint();
     assert.equal(ui.state(), 'Expert');
 });
@@ -287,6 +292,9 @@ test('standard GPU canvas routes list taps, drag, tab changes and the settings p
     };
     nav.refresh(); await present();
     await tap(display.pageTargets[1]);
+    assert.equal(nav.view(nav.current()).title, 'Find a setting');
+    await tap(display.pageTargets[0]);
+    await tap(display.pageTargets[2]);
     assert.equal(nav.view(nav.current()).title, doors);
     const q = display.pageTargets[1];
     point(1, 1250, q.y + 20); point(2, 680, q.y + 20); point(3, 680, q.y + 20); await present();

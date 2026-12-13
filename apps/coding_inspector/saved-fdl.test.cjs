@@ -87,7 +87,7 @@ test('Expert can trace and export a whole-source FDL change without exporting ga
     assert.equal(ui.findRow('Baseline').detail, 'On (0x01)');
     assert.equal(ui.findRow('Comparison').detail, 'Off (0x00)');
     await ui.choose('Listed codes');
-    assert.equal(ui.findRow('0x00 · Comparison · Off').detail, 'Byte 0x02');
+    assert.equal(ui.findRow('0x00 · Comparison · Off').detail, 'Byte 0x02 · Excluded G015');
     assert.equal(ui.findRow('0x01 · Baseline · On').detail, 'Byte 0x82');
     for (let i = 0; i < 3; i++) await ui.hardwareBack();
     await ui.choose('Compare complete files');
@@ -108,5 +108,6 @@ test('Expert can trace and export a whole-source FDL change without exporting ga
     assert.equal(json.pairs.length, 2);
     assert.equal(json.skipped.length, 1);
     assert.equal(json.pairs.find(p => p.module === 'HU_MGU').locations[0].afterLabel, 'Off');
+    assert.equal(json.pairs.find(p => p.module === 'HU_MGU').locations[0].afterExcludedG015, true);
     for (const key of [a.key, b.key, '"spans"', '"edits"', '"checks"']) assert(!text.includes(key));
 });

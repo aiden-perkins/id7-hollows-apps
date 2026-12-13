@@ -131,6 +131,18 @@ class Inspection {
     locationRow(f) {
         const hex = n => '0x' + N.hex(n, f.width * 2);
         const module = f.module + (f.ecu == null ? '' : ' · 0x' + N.hex(f.ecu));
+        if (f.width > 4 && typeof f.before === 'string' && typeof f.after === 'string') {
+            const bytes = [];
+            for (let i = 0; i < f.width; i++) {
+                const a = f.before.substr(i * 2, 2), b = f.after.substr(i * 2, 2);
+                bytes.push(row(N.address(f.address + i), a === b ? '0x' + a : '0x' + a + ' → 0x' + b));
+            }
+            const changed = bytes.filter(r => r.value.includes('→')).length;
+            return Object.assign(row(f.function, changed + ' of ' + f.width + ' bytes differ', () =>
+                this.nav.push(() => menu(f.function, [f.cafd, module + ' · Baseline → ' +
+                    (f.draft ? 'proposed' : 'comparison'), f.basis, f.limit].filter(Boolean).join('\n'), bytes))),
+            { help: module + ' · ' + N.address(f.address) + ' · Complete ' + f.width + '-byte table' });
+        }
         return Object.assign(row(f.function, hex(f.before) + ' → ' + hex(f.after), () => this.nav.push(() =>
             menu(f.function, [f.cafd + valueHint(f.source), f.basis, f.limit].filter(Boolean).join('\n'), [
                 row('Control unit', module), row('Address', N.address(f.address)), row('Mask', hex(f.mask)),

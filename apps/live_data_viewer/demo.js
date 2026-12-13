@@ -48,7 +48,6 @@ class Demo {
     constructor(settings, driveMode) {
         this.settings = settings; this.driveMode = driveMode; this.definitions = {}; this.readings = {};
         this.at = Date.now(); this.startedAt = this.at;
-        this.ethanolPct = 42.5;
         this.swayStartedAt = null;
         this.sim = new VitalsDemo();
         D.definitions.forEach((d) => {
@@ -69,6 +68,7 @@ class Demo {
     record(data) {
         data.throttle = data.powerPct / 100;
         const seconds = (this.at - this.startedAt) / 1000, wave = Math.sin(seconds / 19);
+        this.ethanolPct = 50 + wave;
         const tank = Math.max(0, 38.562 - seconds / 600), highTarget = 1800 + data.throttle * 900;
         const refuelMpg = 16.8, refuelDistance = (CAPACITY_GAL - gallons(tank)) * refuelMpg;
         const swaySeconds = this.swayStartedAt === null ? 0 : (this.at - this.swayStartedAt) / 1000;

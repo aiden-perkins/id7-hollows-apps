@@ -18,26 +18,35 @@ function tankPercent(gal) {
     return Number.isFinite(gal) ? Math.max(0, Math.min(100, 100 * gal / CAPACITY_GAL)) : null;
 }
 
-function planFill(remaining, ethanol, { pump91, pumpE85, targetEthanol }) {
-    if (!Number.isFinite(remaining) || remaining < 0) return { note: 'Waiting for live tank level' };
-    const room = CAPACITY_GAL - remaining;
-    const totalUnits = Math.round(room * PUMP_UNITS_PER_GALLON);
-    if (totalUnits <= 0) return { gal91: 0, galE85: 0, note: 'Tank full' };
-    if (remaining > 0 && !Number.isFinite(ethanol)) return { note: 'Waiting for live ethanol content' };
+function planFill(liveGal, ethanol, blend) {
+    // Keep the full precision of a measurement, including one pinned by the user.
+    const startGal = Number.isFinite(blend.startGal) ? blend.startGal : liveGal;
+    const known = Number.isFinite(startGal) && startGal >= 0;
+    // Tank capacity supplies the Auto fill only. A manual plan uses the entered gallons.
+    const manualAdd = Number.isFinite(blend.addGal);
+    const autoGal = known ? Math.max(0, CAPACITY_GAL - startGal) : null;
+    const addGal = manualAdd ? blend.addGal : autoGal;
+    const plan = { startGal: known ? startGal : null, addGal, totalGal: known ? startGal + addGal : null };
+    if (!known) return Object.assign(plan, { note: 'Waiting for live tank level' });
+    const totalUnits = Math.round(addGal * PUMP_UNITS_PER_GALLON);
+    if (totalUnits <= 0) return Object.assign(plan, { gal91: 0, galE85: 0,
+        note: manualAdd ? 'No fuel to add' : 'Tank full' });
+    if (startGal > 0 && !Number.isFinite(ethanol)) return Object.assign(plan, { note: 'Waiting for live ethanol content' });
 
-    // At the low endpoint all available space is filled with 91. Replacing one
-    // gallon of it with E85 adds (pumpE85 - pump91) percentage-gallons.
-    const inTank = remaining > 0 ? remaining * ethanol : 0;
-    const low = (inTank + room * pump91) / CAPACITY_GAL;
-    const high = (inTank + room * pumpE85) / CAPACITY_GAL;
+    const { pump91, pumpE85, targetEthanol } = blend;
+    const inTank = startGal > 0 ? startGal * ethanol : 0;
+    const low = (inTank + addGal * pump91) / plan.totalGal;
+    const high = (inTank + addGal * pumpE85) / plan.totalGal;
     if (targetEthanol < low - 1e-9 || targetEthanol > high + 1e-9) {
-        return { unreachable: true, note: 'Target out of reach. Full tank range E' +
-            low.toFixed(FUEL_DECIMALS) + ' – E' + high.toFixed(FUEL_DECIMALS) };
+        return Object.assign(plan, { unreachable: true, note: 'Target out of reach. This fill allows E' +
+            low.toFixed(FUEL_DECIMALS) + ' – E' + high.toFixed(FUEL_DECIMALS) });
     }
-    const e85 = Math.max(0, Math.min(room, (targetEthanol - low) * CAPACITY_GAL / (pumpE85 - pump91)));
+    const e85 = Math.max(0, Math.min(addGal, (targetEthanol - low) * plan.totalGal / (pumpE85 - pump91)));
     // Round the total once so the two pump quantities add up at the displayed precision.
     const e85Units = Math.round(e85 * PUMP_UNITS_PER_GALLON);
-    return { gal91: (totalUnits - e85Units) / PUMP_UNITS_PER_GALLON, galE85: e85Units / PUMP_UNITS_PER_GALLON };
+    plan.gal91 = (totalUnits - e85Units) / PUMP_UNITS_PER_GALLON;
+    plan.galE85 = e85Units / PUMP_UNITS_PER_GALLON;
+    return plan;
 }
 
 module.exports = { LITRES_PER_US_GALLON, CAPACITY_GAL, FUEL_DECIMALS, sliders, gallons, tankPercent, planFill };

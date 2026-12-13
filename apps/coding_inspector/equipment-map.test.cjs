@@ -245,21 +245,29 @@ test('the warm climate preset records two originals, keeps adjacent bits and yie
 });
 
 test('ECO PRO menu choices require the base and individual modes and preserve the selected profile', () => {
-    const cabin = 'ECO_CONF_CLIMATE', seats = 'ECO_CONF_SEATHEATING';
+    const cabin = 'ECO_CONF_CLIMATE', seats = 'ECO_CONF_SEATHEATING', glass = 'ECO_CONF_LIGHT_SIGHT';
     const h = mockRead('3E52', { 0x300800: 0x7f, 0x300801: 0x5f, 0x300802: 0xbf, 0x300023: 2 });
     assert.deepEqual(project(itemsFor(h), [[seats, 'Off'], [cabin, 'Off']]), [[['0x300802', 0xbf, 0xa7]]]);
+    assert.deepEqual(project(itemsFor(h), [[glass, 'Off'], [seats, 'Off'], [cabin, 'Off']]), [[['0x300802', 0xbf, 0x87]]]);
     for (const [at, mask] of [[0x300800, 1], [0x300800, 0x40], [0x300801, 1], [0x300023, 2]]) {
         const before = h.blocks.get(at >>> 8)[at & 255];
         h.set(at, before ^ mask);
         const items = itemsFor(h);
         assert(!items.get(seats).ready);
         assert.equal(items.get(cabin).ready, at === 0x300023);
+        assert.equal(items.get(glass).ready, at === 0x300023);
         h.set(at, before);
     }
+    for (const n of [0x40, 0x60]) {
+        h.set(0x300802, n);
+        assert(!itemsFor(h).get(glass).ready);
+    }
+    h.set(0x300802, 0x90);
+    assert.deepEqual(project(itemsFor(h), [[glass, 'On']]), [[['0x300802', 0x90, 0xb0]]]);
 });
 
 test('telephone and audio connection counts are separate three-bit fields with separate equipment checks', () => {
-    const h = mockRead('3E52', { 0x300103: 0x35, 0x300037: 0x26, 0x300701: 0x7f, 0x30030d: 0xd2 });
+    const h = mockRead('3E52', { 0x300103: 0x35, 0x300037: 0x26, 0x30021e: 0xb8, 0x300701: 0x7f, 0x30030d: 0xd2 });
     const calls = 'MAX_NUMBER_OF_CONNECTED_HFP_DEVICES', audio = 'MAX_NUMBER_OF_CONNECTED_BTAS_DEVICES';
     const items = itemsFor(h);
     assert.equal(items.get(calls).original, 'Two phones');
@@ -275,6 +283,8 @@ test('telephone and audio connection counts are separate three-bit fields with s
     h.set(0x300701, 0);
     assert(!itemsFor(h).get(audio).ready && itemsFor(h).get(calls).ready);
     h.set(0x300037, 6);
+    assert(itemsFor(h).get(calls).ready, 'The wireless tray menu is independent of Bluetooth equipment');
+    h.set(0x30021e, 0xb0);
     assert(!itemsFor(h).get(calls).ready);
 });
 

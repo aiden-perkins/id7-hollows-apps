@@ -2,7 +2,7 @@
   "id": "coding_inspector",
   "title": "Coding Inspector",
   "description": "Explore BMW settings, save local change drafts, compare coding files and inspect read-only diagnostics.",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "vendor": "custom",
   "loggingId": "OACI",
   "config": { "settingsPreferencesOnly": true },

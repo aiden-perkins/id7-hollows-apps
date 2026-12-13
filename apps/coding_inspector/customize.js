@@ -5,6 +5,8 @@ const { groups, categories, describeChoice } = require('./options');
 const { when } = require('./session');
 const { preview } = require('./lighting');
 const Ambient = require('./ambient');
+const Directory = require('./discover');
+const Profiles = require('./profile-view');
 
 const toggle = item => item.known && item.choices.length === 2 &&
     item.choices.includes('On') && item.choices.includes('Off');
@@ -30,8 +32,9 @@ const parts = {
 };
 const controllers = { HU_MGU: 'iDrive', RAM: 'Radio', FZD2: 'Roof', BDC_BODY3: 'Body', SAS2: 'Assistance' };
 function mixedHint(item) {
-    const values = item.bindings.map(b => {
-        const name = parts[b.field.owner.id] || controllers[b.module] ||
+    if (item.profile) return 'These readings differ from the complete profiles. ' + item.condition;
+    const values = item.bindings.map((b, i) => {
+        const name = item.details && item.details[i] || parts[b.field.owner.id] || controllers[b.module] ||
             (b.module === 'DME_BAC2' ? 'Engine ' + (b.read.addr === 0x12 ? '1' : '2') : b.module);
         return name + ' · ' + b.field.values[b.raw];
     });
@@ -47,6 +50,7 @@ class Customize {
 
     get draft() { return this.session.draft; }
     get source() { return this.session.source; }
+    profile(id) { Profiles.profile(this, id); }
 
     header(view) {
         const n = this.draft.edits.length;
@@ -83,7 +87,11 @@ class Customize {
             }
         }
         const title = this.source ? this.source.title : 'Vehicle settings';
-        return this.header(menu(title, info, rows));
+        const find = { label: 'Find a setting', select: () => Directory.discover(this) };
+        if (this.draft.edits.length) rows.push(Object.assign({ id: 'find', kind: 'more', value: 'All settings' }, find));
+        const view = this.header(menu(title, info, rows));
+        if (!view.action) view.action = find;
+        return view;
     }
 
     open(category, focus) {
@@ -92,6 +100,10 @@ class Customize {
             const title = categories.find(c => c[0] === category)[1];
             const features = group ? group.features : [];
             const rows = features.map(item => this.option(item)).concat(this.retries(category));
+            const more = Array.from(this.draft.items.values()).filter(f => f.category === category && !Directory.known(f));
+            if (more.length) rows.push(Object.assign(row('Other settings', 'Check requirements',
+                () => Directory.list(this, category, true)), { id: 'more/' + category,
+                help: 'Look up settings that need another read, different equipment or more evidence.' }));
             if (category === 'interior' && features.some(f => f.preset))
                 rows.unshift(Object.assign(row('Lighting preview', 'Upper / lower', () => preview(this)), {
                     id: 'preview', help: 'Compare the cabin colors in each preset and inspect speaker lighting when available.'
@@ -127,9 +139,13 @@ class Customize {
             r.value = short[status];
             r.select = () => this.resolve(edit);
         } else if (other) {
-            r.value = item.combined ? 'Edited separately' : 'Part of combined choice';
+            r.value = item.combined || item.shares ? 'Edited separately' : 'Part of combined choice';
             r.help = other.title + ' · ' + other.choice + '. Restore the original to edit this setting separately.';
-            r.select = () => this.resolve(other);
+            r.select = () => item.profile ? this.profile(item.id) : this.resolve(other);
+        } else if (item.profile) {
+            r.value = edit ? item.original + ' → ' + edit.choice : Profiles.status(item);
+            r.help = item.comparison.scope + ' · ' + (item.ready ? item.effect : item.reason);
+            r.select = () => this.profile(item.id);
         } else if (this.draft.blocked(item)) {
             const parent = this.draft.items.get(item.id === 'DZM_VARIANTE' ? 'GLOBAL_LAYOUT_VARIANTE' : item.requires);
             r.value = labels[item.requires] || (item.requiresChoice ? 'Choose ' + item.requiresChoice + ' first' : 'Check related setting');
@@ -137,7 +153,7 @@ class Customize {
             if (item.id === 'DZM_VARIANTE') r.value = 'Restore the original design first';
             r.select = () => parent && parent.ready ? this.open(parent.category, parent.id) :
                 this.nav.message('A required setting is unavailable.');
-        } else if (toggle(item)) {
+        } else if (toggle(item) && !item.details && !this.draft.issue(item, value === 'On' ? 'Off' : 'On')) {
             r.kind = 'toggle';
             r.on = value === 'On';
             const next = r.on ? 'Off' : 'On';
@@ -189,7 +205,7 @@ class Customize {
             const note = item.choiceConditions && item.choiceConditions[value];
             const alias = Object.keys(item.choiceAliases || {}).find(k => item.choiceAliases[k] === value);
             const label = item.rgb && item.rgb[value] ? value + ' · ' + item.rgb[value] :
-                alias ? value + ' · ' + alias : value;
+                alias ? value + ' · ' + alias : item.profile && item.profile.labels && item.profile.labels[value] || value;
             const custom = value !== item.original && describeChoice(item, value).basis === 'custom';
             let help = item.mixed && value === item.original ? mixedHint(item) : note;
             if (item.preset) help = companion + (note || 'Only this zone changes. Other presets and speaker lights stay the same.');

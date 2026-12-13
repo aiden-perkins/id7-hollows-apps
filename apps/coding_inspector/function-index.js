@@ -14,12 +14,32 @@ const spare = /^(?:UNBELEGT|FREI|RESERV|UNUSED|DUMMY|KEINE|SPARE)/i;
 // Lookup only the selected revision. The pack contains name candidates,
 // never a saved vehicle image. Don't treat byte arrays as native integers
 // or infer their order from the size of the mask.
+function definition(cafd) {
+    if (!names) names = require('./kit/pack').open(path.join(__dirname, 'expert-names'));
+    const data = names.json(cafd + '.json');
+    if (!Array.isArray(data)) throw new Error('Missing Expert layout.');
+    return data;
+}
+
+// A guide entry can have no read yet. Use only the exact definition,
+// width and mask for a whole field. Never compare a byte within an array.
+function definitionField(f) {
+    if (!profileForCafd(f.cafd) || f.basis === 'Imported field map') return;
+    const at = Number(f.address), mask = Number(f.mask);
+    if (f.width > 1 && mask !== (f.width > 4 ? 255 : 256 ** f.width - 1)) return;
+    let group;
+    try { group = definition(f.cafd).find(g => parseInt(g[0], 16) === (at >>> 8)); }
+    catch (e) { return; }
+    if (!group || !group[4]) return;
+    const found = group[4].find(([start, end, m]) => start === (at & 255) && end - start + 1 === f.width &&
+        m === (f.width === 1 ? mask : 255));
+    if (found) return { width: f.width, assignments: found[3], checks: found[4], exclusions: found[5] };
+}
+
 function groups(image) {
     const profile = profileForCafd(image.cafd);
     if (!profile) return [];
-    if (!names) names = require('./kit/pack').open(path.join(__dirname, 'expert-names'));
-    const data = names.json(image.cafd + '.json');
-    if (!Array.isArray(data)) throw new Error('Missing Expert layout.');
+    const data = definition(image.cafd);
     const groups = [];
     for (const [did, group, hash, rows, positions] of data) {
         const base = parseInt(did, 16) * 256;
@@ -186,4 +206,4 @@ function across(nav, inspect, session) {
     });
 }
 
-module.exports = { groups, lookup, directory, across, browse, notice };
+module.exports = { groups, lookup, directory, across, browse, notice, definitionField };

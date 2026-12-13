@@ -31,9 +31,21 @@ const deltas = JSON.parse(read('archive-deltas.json'));
 const key = g => g.cafd + '/' + g.group;
 const layouts = new Map(lines('layouts.jsonl').map(g => [key(g), g]));
 const observed = new Map(lines('fdl-choice-index.jsonl').map(g => [key(g), g]));
+const conditions = new Map(['g015-conditions.jsonl', 'g015-additional-conditions.jsonl']
+    .reduce((a, file) => a.concat(lines(file)), []).map(g => [key(g), g.fields]));
+function excluded(condition, choice) {
+    if (!choice || condition.calculated) return false;
+    // Check each original assignment ID, including every alias. A look-up
+    // by just the representative ID can incorrectly exclude a listed value.
+    return [choice.i].concat(choice.also || []).every(id =>
+        (condition.false || []).includes(id) &&
+        !Object.keys(condition).some(k => k !== 'false' && Array.isArray(condition[k]) &&
+            condition[k].some(v => (k === 'references' ? v.choice : v) === id)));
+}
 const counts = { revisions: 0, files: 0, comparisons: 0, locations: 0, matched: 0, unlisted: 0,
     calculated: 0, changedLocations: 0, fields: 0, conditional: 0, custom: 0, guards: 0, rawOnly: 0,
-    indexedFields: 0, assignmentChecks: 0, changedInterpretations: 0, scalarCodes: 0 };
+    indexedFields: 0, assignmentChecks: 0, changedInterpretations: 0, scalarCodes: 0,
+    excludedFieldsG015: 0, excludedCodesG015: 0, excludedReadingsG015: 0 };
 
 // Compare entire sets independently of which assignment was selected in
 // an archive. This also covers software revisions for which no NCD exists.
@@ -42,11 +54,26 @@ for (const { cafd } of require(path.join(root, 'revisions')).profiles) {
     for (const [group, , , , positions] of pack.json(cafd + '.json')) {
         const actual = layouts.get(key({ cafd, group })).functions;
         assert.equal(positions.length, actual.length);
-        for (const [i, [start, end, mask, count, checks]] of positions.entries()) {
+        for (const [i, [start, end, mask, count, checks, exclusions]] of positions.entries()) {
             const f = actual[i];
             assert.deepEqual([start, end, mask, count], [f.start, f.end, parseInt(f.mask, 16), f.choices.length]);
             const expected = f.choices.map(c => c.hexSha256 || digest(c.hex)).sort();
             assert.deepEqual(checks.map(b => Buffer.from(b, 'base64').toString('hex')).sort(), expected);
+            const condition = conditions.get(key({ cafd, group }))[i];
+            assert.equal(condition.i, f.i);
+            if (exclusions) {
+                assert.equal(exclusions.length, count);
+                assert(/^[01]*1[01]*$/.test(exclusions));
+                counts.excludedFieldsG015++;
+            }
+            const pos = { assignments: count, checks, exclusions, width: end - start + 1 };
+            for (const choice of f.choices) {
+                const hash = Buffer.from(choice.hexSha256 || digest(choice.hex), 'hex').toString('base64');
+                const skip = excluded(condition, choice);
+                assert.equal(!!exclusions && exclusions[checks.indexOf(hash)] === '1', skip);
+                if (choice.hex) assert.equal(Fdl.excludedG015(pos, choice.hex), skip);
+                if (skip) counts.excludedCodesG015++;
+            }
             if (start === end) {
                 const codes = Fdl.scalarCodes({ mask, width: 1, assignments: count, checks });
                 assert.deepEqual(codes, f.choices.map(c => parseInt(c.hex, 16)).sort((a, b) => a - b));
@@ -60,6 +87,8 @@ for (const { cafd } of require(path.join(root, 'revisions')).profiles) {
 assert.equal(counts.indexedFields, 18395);
 assert.equal(counts.assignmentChecks, 57641);
 assert.equal(counts.scalarCodes, 34209);
+assert.equal(counts.excludedFieldsG015, 7941);
+assert.equal(counts.excludedCodesG015, 33293);
 const previous = new Map(), byRole = new Map();
 for (const file of files) {
     const { cafd, role, sha256 } = file;
@@ -82,6 +111,8 @@ for (const file of files) {
         assert.equal(f.status, expected === 'calculated' ? 'no-list' : expected === 'unlisted' ? 'unlisted' : 'listed',
             'Assignment mismatch at ' + lookup + '/' + f.address + '/' + f.mask);
         const alternative = position.choices.find(c => c.hex === f.hex || c.hexSha256 === digest(f.hex));
+        assert.equal(!!f.excludedG015, excluded(conditions.get(lookup)[position.i], alternative));
+        if (f.excludedG015) counts.excludedReadingsG015++;
         if (expected === 'calculated') calculated++;
         else if (expected === 'unlisted') { assert(!alternative); unlisted++; }
         else {
@@ -144,7 +175,7 @@ for (const map of Maps.builtins) {
         assert(g, id);
         const offset = field.address & 255;
         const width = field.width || 1;
-        if (width > 1) assert.equal(field.mask, 256 ** width - 1, 'Only complete byte arrays are supported');
+        if (width > 1) assert.equal(field.mask, field.table ? 255 : 256 ** width - 1, 'Only complete byte arrays are supported');
         return g.functions.find(f => f.start === offset && f.end === offset + width - 1 &&
             parseInt(f.mask, 16) === (width > 1 ? 255 : field.mask || 255));
     };
@@ -158,6 +189,17 @@ for (const map of Maps.builtins) {
         const where = map.cafd + ' ' + f.name;
         const position = at(f);
         assert(position, 'No exact field for ' + where);
+        if (f.table) {
+            const hashes = new Set(position.choices.map(c => c.hexSha256));
+            assert(f.profileOnly && f.width === 31 && !hashes.has(undefined));
+            assert.deepEqual(Object.keys(f.values).sort(), f.factoryValues.slice().sort());
+            for (const h of f.factoryValues) {
+                assert(/^[0-9A-F]{62}$/.test(h) && hashes.has(digest(h)), 'Unverified complete table ' + where);
+                counts.conditional++;
+            }
+            counts.fields++;
+            continue;
+        }
         const values = new Set(position.choices.map(c => parseInt(c.hex, 16)));
         for (const code of f.factoryValues || []) assert(values.has(code), 'No factory code ' + code + ' for ' + where);
         if (f.inspectOnly) {
@@ -172,7 +214,7 @@ for (const map of Maps.builtins) {
                 counts.custom++;
             }
         }
-        for (const gate of [].concat(f.availableWhen || [], ...Object.values(f.choiceAvailableWhen || {}))) {
+        for (const gate of [].concat(f.availableWhen || [], f.projectedWhen || [], ...Object.values(f.choiceAvailableWhen || {}))) {
             const context = at(gate);
             if (!context) {
                 // Two adjacent equipment flags can be tested together.
@@ -211,11 +253,11 @@ function roundTrips(reads, items) {
                 for (const loc of p.assignmentChecks.locations) {
                     targets++;
                     if (loc.proposed === 'unlisted') unlisted++;
-                    if (loc.width > 8) {
-                        assert(item.preset);
+                    if (loc.width > 8 && item.preset) {
                         assert.equal(loc.proposed, 'unlisted');
                         tables++;
                     } else {
+                        if (loc.width > 8) assert(item.profile && loc.width === 31 && loc.proposed === 'listed');
                         const f = p.fields.find(f => f.at === Number(loc.address) &&
                             (f.width > 1 || f.mask === Number(loc.mask)));
                         assert(f);
@@ -289,6 +331,10 @@ function pairs(reads, items) {
                 assert(bytes);
                 const raw = Array.from(N.read(b.read.image, f.at, f.width),
                     (v, i) => bytes.has(f.at + i) ? bytes.get(f.at + i) : v);
+                if (f.table) {
+                    assert.equal(Buffer.from(raw).toString('hex').toUpperCase(), numberFor(b, edit.choice));
+                    continue;
+                }
                 if (f.order === 'little') raw.reverse();
                 const word = raw.reduce((n, v) => n * 256 + v, 0);
                 assert.equal(((word & f.mask) >>> 0) / f.divisor, numberFor(b, edit.choice));
@@ -478,7 +524,8 @@ for (const [role, reads] of byRole) {
     console.log(role, JSON.stringify({ ...summary, localDraftChoices: roundTrips(reads, items) }));
     console.log(role, 'lighting', JSON.stringify(lightingChecks(reads)));
     console.log(role, 'expert', JSON.stringify(expertChecks(reads)));
-    if (withPairs) console.log(role, 'pairs', JSON.stringify(pairs(reads, items)));
+    if (withPairs || process.argv.includes('--pairs=' + role))
+        console.log(role, 'pairs', JSON.stringify(pairs(reads, items)));
 }
 const combined = compareItems(observations.get('backup'), observations.get('working'));
 for (const change of combined.changes) {

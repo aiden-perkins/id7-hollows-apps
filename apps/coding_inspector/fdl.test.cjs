@@ -170,7 +170,7 @@ test('the old broadcast TV-region label is rejected after the four-byte shift', 
 test('interpretations match the precise revision and whole position, independently of editable fields', async t => {
     await boot(t, { expert: true });
     const Notes = require(path.join(root, 'fdl-notes'));
-    for (const [id, count] of [['40F9', 6], ['43AF', 8], ['1DF8', 12]]) {
+    for (const [id, count] of [['40F9', 6], ['43AF', 8], ['1DF8', 14]]) {
         const image = mockRead(id).image(), map = builtInMap(image);
         const prior = map.fields.map(f => [f.at, f.name, f.values]);
         const report = JSON.parse([...Fdl.report(image, map)].join(''));
@@ -183,7 +183,8 @@ test('interpretations match the precise revision and whole position, independent
             assert(note.references.every(url => url.startsWith('https://')));
             assert.equal(Notes.forField(image.cafd.slice(0, -3) + '999', position), null);
             for (const key of ['at', 'width', 'mask']) {
-                const wrong = Object.assign({}, position, { [key]: position[key] + (key === 'at' ? 0x100000 : 1) });
+                // An adjacent valid mask can name another function in the same byte.
+                const wrong = Object.assign({}, position, { [key]: position[key] + (key === 'at' ? 0x100000 : key === 'mask' ? 256 : 1) });
                 assert.equal(Notes.forField(image.cafd, wrong), null);
             }
             if (f.width === 31) {
@@ -194,6 +195,39 @@ test('interpretations match the precise revision and whole position, independent
         }
         assert.deepEqual(map.fields.map(f => [f.at, f.name, f.values]), prior);
     }
+});
+
+test('listed G015 exclusions appear in code lists, selected values, exports, comparisons and drafts', async t => {
+    await boot(t, { expert: true });
+    const a = mockRead('40F9').image(), b = mockRead('40F9', { 0x310206: 1 }).image();
+    const map = builtInMap(a), changes = Fdl.changes(a, b, map, builtInMap(b));
+    assert.equal(changes.length, 1);
+    const field = changes[0].field, entry = Fdl.comparisonEntry(changes[0]);
+    assert.equal(entry.beforeStatus, 'listed');
+    assert.equal(entry.afterStatus, 'listed');
+    assert.equal(entry.beforeExcludedG015, undefined);
+    assert.equal(entry.afterExcludedG015, true);
+    const selected = JSON.parse([...Fdl.report(b, map)].join('')).fields.find(f => f.address === entry.address);
+    assert.equal(selected.excludedG015, true);
+    const proposed = Fdl.projection(a, [{ address: '0x310206', before: 0, proposed: 1 }]);
+    assert.equal(proposed.locations[0].proposedExcludedG015, true);
+    let page;
+    const nav = { push(make) { page = make(); } };
+    const find = label => Array.from({ length: page.count }, (_, i) => page.at(i)).find(r => r.label === label);
+    Fdl.details({ nav }, b, field, null, map);
+    assert.equal(find('Selected value in definition').value, 'Listed');
+    assert.equal(find('G015 automatic selection').value, 'Excluded');
+    find('Listed codes').select();
+    assert.equal(page.at(1).value, 'Decimal 1 · Excluded G015');
+    assert.match(page.info, /automatic selection/);
+    Fdl.checkRow(nav, proposed).select();
+    assert.equal(page.at(0).value, 'Listed → Excluded G015');
+    for (const hex of ['00', 'FF', '0001']) assert.equal(Fdl.excludedG015(field, hex), false);
+    assert.equal(Fdl.excludedG015({ ...field, exclusions: '1' }, '01'), false);
+    const body = builtInMap(mockRead('1DF8').image());
+    const hba = Array.from(Fdl.positions(body)).find(f => f.at === 0x3532d6 && f.mask === 2);
+    assert.deepEqual(Fdl.scalarCodes(hba), [0, 1]);
+    assert.equal(Fdl.excludedG015(hba, '01'), false, 'equipment conditions do not imply a literal exclusion');
 });
 
 test('identical read-only interpretations appear in the comparison, screen and JSON', async t => {
@@ -282,7 +316,7 @@ test('search reads provisional names without promoting them and opens the listed
     find('Listed codes').select();
     assert.match(page.info, /Stored byte 0x82 · Mask 0x80/);
     assert.equal(page.count, 2);
-    assert.equal(find('0x00 · Off').value, 'Byte 0x02');
+    assert.equal(find('0x00 · Off').value, 'Byte 0x02 · Excluded G015');
     assert.equal(find('0x01 · Selected · On').value, 'Byte 0x82');
     assert.equal(page.at(1).select, undefined);
     assert.match(page.at(0).help, /00000010/);

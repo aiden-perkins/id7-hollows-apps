@@ -106,6 +106,8 @@ function row(features, entry) {
     const evidence = where.length ? where.join('<br>') : 'No verified complete binding';
     const blocked = entry && features.status === 'unresolved' && entry.status !== 'unresolved';
     const notes = Object.entries(f.choiceConditions || {}).map(([label, note]) => '**' + label + '** · ' + note);
+    for (const [heading, , detail] of f.profile && f.profile.notes || [])
+        notes.push('**' + heading + '** · ' + detail);
     const limits = [condition, blocked && 'One required part is missing.', incomplete, ...notes].filter(Boolean).join('<br>');
     const cells = [effect + '<br>' + reference + quantity, '**' + titles[item.status] + ' ' + count + '**<br>' +
         labels(item.choices), evidence + (references ? '<br>References ' + references : ''), limits];
@@ -129,9 +131,13 @@ function table(lines, rows, published) {
 function generate() {
     const lines = [
         '# Coding Inspector coverage for the iDrive 7 8 Series', '',
-        'The [published 8 Series list](https://bimmercode.app/vehicles/g15/) was checked on December 12, 2026. ' +
+        'The [published 8 Series list](https://bimmercode.app/vehicles/g15/) was checked on December 13, 2026 UTC. ' +
             'It includes the G14, G15, G16, F91, F92 and F93. This report measures known draft encodings across that list. ' +
             'It does not measure fitted equipment or promise a physical result. See the [offline validation](README.md#offline-validation) for results from archived files.', '',
+        'Beyond that list, [additional controls](#additional-controls) cover ' + additions.length + ' behaviors, or ' +
+            additions.reduce((n, r) => n + r.instances.length, 0) + ' controls when split by seat, plus up to 22 cabin lighting zones. ' +
+            'The [community guide](CODING_INSPECTOR_COMMUNITY.md) explains the headlight profiles, COMFORT PLUS, Assisted Driving View and other examples. ' +
+            'Open **Customize → Find a setting** to see unavailable options as well as editable ones.', '',
         '| Counting method | Complete | Partial | Unresolved | Total |',
         '| --- | ---: | ---: | ---: | ---: |'
     ];
@@ -150,7 +156,7 @@ function generate() {
     lines.push('', 'Of the ' + total(published, 'complete') + ' complete published entries, ' + usesCustom +
         ' use at least one custom number. These include relative siren presets inferred from other BMW models. ' +
         'The exact siren software lists only Normal for pitch and duration.', '', '## Reading the tables', '',
-        '- **In definition** means the unshifted number appears in at least one condition for the exact CAFD. A field name or meaning may still depend on a related model, recipe or owner report.',
+        '- **In definition** means the unshifted number appears in at least one condition for the exact CAFD. Expert flags listed codes explicitly excluded from automatic selection for G015. Other codes may still have unresolved conditions. A field name or meaning may depend on a related model, recipe or owner report.',
         '- **Custom** means a documented example or numeric scale supports a draft outside that set. **Read-only** preserves an observed label. **Unverified** needs more evidence. Only the first two contribute to the mapped fraction.',
         '- The location is the module, exact CAFD, function, record address and mask. Use Expert → Coding files → Option guide for individual codes, fitted-equipment checks and a JSON export with per-choice sources.',
         '- Body style, configuration flags, compatible software, complete data and prerequisites still apply. A complete published row can be one part of a blocked setting. For example, lane change assistance also needs the missing SAS2 part.',
@@ -175,7 +181,7 @@ if (require.main === module) {
     const text = generate();
     if (process.argv.includes('--check')) assert.equal(fs.readFileSync(file, 'utf8') === text, true, 'Regenerate the coverage report.');
     else fs.writeFileSync(file, text);
-    console.log(text.split('\n').slice(4, 13).join('\n'));
+    console.log(text.split('\n').slice(6, 15).join('\n'));
 }
 
 module.exports = { generate, features, published, sourceChoices, ownerChoices, additions };

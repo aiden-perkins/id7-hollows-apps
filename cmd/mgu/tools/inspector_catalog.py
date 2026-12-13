@@ -83,10 +83,42 @@ def assignment_digest(choice, width):
     return base64.b64encode(raw).decode('ascii')
 
 
-def match_group(group, names, rows):
+def series_conditions(folder):
+    # The layout and both passes through the series conditions must come
+    # from the same reader run. The indices are local to those exact files.
+    files = {f['file']: f['sha256'] for f in read_json(folder / 'manifest.json')['files']}
+    result = {}
+    for name in ('layouts.jsonl', 'g015-conditions.jsonl', 'g015-additional-conditions.jsonl'):
+        data = (folder / name).read_bytes()
+        require(hashlib.sha256(data).hexdigest() == files[name], name + ' differs from reader manifest')
+        if name != 'layouts.jsonl':
+            for line in data.decode('utf-8-sig').splitlines():
+                item = json.loads(line)
+                key = item['cafd'], item['group']
+                require(key not in result, 'Duplicate series evidence ' + str(key))
+                result[key] = item['fields']
+    return result
+
+
+def never_selected(condition):
+    # A stored code can have several aliases. Only literal false() for
+    # every alias is evidence of exclusion. No evaluation of equipment,
+    # fallbacks, variable expressions or other vehicle series is implied.
+    if condition.get('calculated'):
+        return set()
+    excluded = set(condition.get('false', []))
+    for name in ('true', 'other', 'empty', 'noBool', 'notTaggedG015', 'defaultTags'):
+        excluded.difference_update(condition.get(name, []))
+    excluded.difference_update(r['choice'] for r in condition.get('references', []))
+    return excluded
+
+
+def match_group(group, names, rows, conditions):
     gid, layout = group['group'], fingerprint(group)
     fields, positions = [], []
-    for f in group['functions']:
+    require(len(group['functions']) == len(conditions), 'Misaligned series evidence on ' + gid)
+    for i, (f, condition) in enumerate(zip(group['functions'], conditions)):
+        require(f['i'] == i == condition['i'], 'Mismatched function index on ' + gid)
         start, end, mask = f['start'], f['end'], int(f['mask'], 16)
         require(0 <= start <= end < group['units'] and 0 < mask <= 255, gid)
         require(start == end or mask == 255, 'Cannot interpret a masked byte array')
@@ -96,9 +128,16 @@ def match_group(group, names, rows):
             require(all(int(c['hex'], 16) <= maximum for c in f['choices']), 'Code exceeds mask on ' + gid)
         # Unordered membership only. No BMW defaults, condition expressions,
         # assignment ordering or raw arrays. Check the entire multi-byte value.
-        checks = sorted(assignment_digest(c, end - start + 1) for c in f['choices'])
+        excluded = never_selected(condition)
+        ordered = sorted((assignment_digest(c, end - start + 1), {c['i'], *c.get('also', [])} <= excluded)
+                         for c in f['choices'])
+        checks = [digest for digest, _ in ordered]
         require(len(checks) == len(set(checks)), 'Duplicate assignment on ' + gid)
-        positions.append([start, end, mask, len(checks), checks])
+        position = [start, end, mask, len(checks), checks]
+        flags = ''.join('1' if skip else '0' for _, skip in ordered)
+        if '1' in flags:
+            position.append(flags)
+        positions.append(position)
         labels = rows.get((gid, layout, start, end, mask), {})
         if '' not in labels or (group['cafd'], gid, layout, start, end, mask, labels['']) in REJECTED_NAMES:
             continue
@@ -118,6 +157,7 @@ def compile_catalog(args):
     index = read_json(args.tree)
     require(index['sha'] == OCM and not index.get('truncated'), 'Wrong OpenCAFDMap revision')
     tree = {entry['path']: entry['sha'] for entry in index['tree']}
+    conditions = series_conditions(args.layouts)
     groups = defaultdict(list)
     for line in (args.layouts / 'layouts.jsonl').read_text(encoding='utf-8-sig').splitlines():
         item = json.loads(line)
@@ -151,7 +191,7 @@ def compile_catalog(args):
                 require(0x3000 <= did < 0x4000 and did not in [b[0] for b in blocks], 'Invalid block ' + gid)
                 block = [did, g['units']]
                 if g['class'] == 'USER':
-                    entry = match_group(g, names, rows)
+                    entry = match_group(g, names, rows, conditions.pop((cafd, gid)))
                     entries.append(entry)
                     total += len(entry[3])
                     coordinates += len(entry[4])
@@ -165,6 +205,7 @@ def compile_catalog(args):
             require(identity and addresses, 'Incomplete profile')
             profiles.append([cafd, sorted(addresses), identity, blocks])
             (Path(temporary) / (cafd + '.json')).write_text(json.dumps(entries, separators=(',', ':')), encoding='utf-8')
+        require(not conditions, 'Unmatched series conditions')
         spec = importlib.util.spec_from_file_location('pack_data', args.kit / 'tools' / 'pack_data.py')
         pack = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(pack)
