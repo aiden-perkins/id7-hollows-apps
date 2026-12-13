@@ -10,29 +10,37 @@ const digest = (text) => crypto.createHash('sha256').update(text).digest('hex');
 const within = (base, name) => base === '/' ? name[0] === '/' : name === base || name.indexOf(base + '/') === 0;
 const blocked = (name) => excluded.some((item) => within(item, name));
 const signature = (st) => digest(JSON.stringify([st.mode, st.size, st.mtime.getTime(), st.ctime.getTime(), String(st.ino), String(st.dev)]));
-// Keep LDV captures and resume paths under the existing app root. Only map the
+// Keep captures and resume paths under the existing app root. Only map the
 // recorder's fixed, private HDD directory, never a path supplied by the app.
 let recorder = null;
-function includeRecorder(uid, paths) {
-    const folder = '/var/opt/hdshare/oap/live_data_viewer-channel-logs';
-    const visible = path.join(root, 'data/channel-logs/hdd');
+function optionalStat(name) {
+    try { return fs.lstatSync(name); }
+    catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+function includeRecorder(uid, paths, folder, relative) {
+    const visible = path.join(root, relative);
     if (paths && paths.length && !paths.some((name) => {
         const requested = path.resolve(root, name);
         return within(requested, visible) || within(visible, requested);
     })) return;
-    if (!fs.existsSync(folder)) return;
-    const disk = fs.lstatSync('/var/opt/hdshare');
+    if (!optionalStat(folder)) return;
+    const disk = fs.lstatSync('/var/opt/hdshare'), base = fs.lstatSync(path.dirname(folder));
+    const parent = path.dirname(visible);
+    parents(parent);
+    const local = optionalStat(parent);
     if (fs.realpathSync(folder) !== folder || disk.dev === fs.statSync('/var/opt').dev ||
-        fs.statSync(path.dirname(folder)).uid !== 0 || fs.existsSync(visible)) {
-        throw new Error('Cannot safely map the LDV recording directory');
+        base.dev !== disk.dev || base.uid !== 0 || (local && (!local.isDirectory() || optionalStat(visible)))) {
+        throw new Error('Cannot safely map the HDD recording directory');
     }
+    // An HDD-only installation may have no flash trips directory yet.
+    const missingParent = local ? null : parent;
     const fd = fs.openSync(folder, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
     const st = fs.fstatSync(fd);
     if (st.dev !== disk.dev || st.uid !== uid || (st.mode & 0o077)) {
         fs.closeSync(fd);
-        throw new Error('HDD recordings are not private to this LDV installation');
+        throw new Error('HDD recordings are not private to this app installation');
     }
-    recorder = { visible, uid, fd, dev: st.dev, dir: '/proc/self/fd/' + fd };
+    recorder = { visible, missingParent, uid, fd, dev: st.dev, dir: '/proc/self/fd/' + fd };
 }
 function source(name) {
     if (!recorder || !within(recorder.visible, name)) return name;
@@ -40,7 +48,12 @@ function source(name) {
 }
 function parents(name) {
     for (let dir = path.dirname(name); dir !== root && within(root, dir); dir = path.dirname(dir)) {
-        if (fs.lstatSync(source(dir)).isSymbolicLink()) throw new Error('Path crosses a symbolic link: ' + dir);
+        if (recorder && dir === recorder.missingParent && within(recorder.visible, name)) continue;
+        const file = source(dir), st = fs.lstatSync(file);
+        if (st.isSymbolicLink()) throw new Error('Path crosses a symbolic link: ' + dir);
+        if (file !== dir && (!st.isDirectory() || st.uid !== recorder.uid || st.dev !== recorder.dev)) {
+            throw new Error('Unexpected HDD recording parent: ' + dir);
+        }
         if (dir === '/') break;
     }
 }
@@ -79,7 +92,12 @@ function hello(request) {
         const app = fs.realpathSync('/var/opt/public/oap/oap_' + ids[0][0]);
         root = app;
         if (!fs.lstatSync(root).isDirectory() || fs.lstatSync(root).isSymbolicLink()) throw new Error('App storage is not a regular directory');
-        if (request.target === 'live_data_viewer') includeRecorder(Number(ids[0][0]), request.paths);
+        const uid = Number(ids[0][0]);
+        if (request.target === 'live_data_viewer') {
+            includeRecorder(uid, request.paths, '/var/opt/hdshare/oap/live_data_viewer-channel-logs', 'data/channel-logs/hdd');
+        } else if (request.target === 'trip_data') {
+            includeRecorder(uid, request.paths, '/var/opt/hdshare/oap/trip_data-trips', 'data/trips/hdd');
+        }
     }
     let requested = request.paths || [];
     if (!requested.length) requested = request.target === 'head-unit' ? ['.'] : ['data', 'kvs', 'share', 'security'];
@@ -114,12 +132,13 @@ function scan() {
         if (seen.has(name)) continue;
         seen.add(name);
         if (blocked(name)) { entries.push({ path: name, kind: 'excluded' }); continue; }
+        if (recorder && name === recorder.missingParent) { stack.push(recorder.visible); continue; }
         try {
             const item = entry(name);
             let invalidNames = 0;
             if (item.kind === 'directory') {
                 const children = fs.readdirSync(source(name), { encoding: 'buffer' }).sort(Buffer.compare);
-                if (recorder && name === path.dirname(recorder.visible)) children.push(Buffer.from('hdd'));
+                if (recorder && name === path.dirname(recorder.missingParent || recorder.visible)) stack.push(recorder.visible);
                 for (let i = children.length - 1; i >= 0; i--) {
                     const decoded = children[i].toString('utf8');
                     if (!Buffer.from(decoded, 'utf8').equals(children[i])) { invalidNames++; continue; }

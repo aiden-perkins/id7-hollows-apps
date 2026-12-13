@@ -410,7 +410,8 @@ class Exterior extends EventEmitter {
                 await this.monitorOutputs(job);
             } catch (error) {
                 if (!job.cancelled) {
-                    this.note = error.message + (job.flm.size ? ' · ' + KINDS[this.kind].name + ' NRC 0x13' : '');
+                    this.note = error.message;
+                    if (job.flm.size) this.note += ' · ' + KINDS[this.kind].name + ' rejected request format (NRC 0x13)';
                     this.log.warn('Sol ' + this.note);
                 }
             } finally {

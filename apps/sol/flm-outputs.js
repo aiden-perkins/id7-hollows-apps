@@ -9,18 +9,36 @@ const HOLD_MS = HOLD_SECONDS * 1000;
 const RENEW_MS = HOLD_MS / 2;
 const nowMs = () => process.uptime() * 1000;
 
-// FLM02_L/R RES_0xD9FC_D has three blocks of 23 assignments: LED outputs, binning inputs and NTC inputs.
-// The LED block uses tenths of a channel. The ranges follow Sol's left/right output pairs.
+// D9FC has three blocks of 23 assignments: LED outputs, binning inputs and NTC inputs.
+const BLOCK_SIZE = 23;
+// The ranges follow Sol's left/right output pairs.
 const LED_RANGES = [[0, 4], [14, 18], [19, 20], [4, 14]];
 
-function lampChannels(assignments, id) {
+function ledAssignments(reply, name) {
+    if (reply.length !== 3 + 3 * BLOCK_SIZE) throw new Error(name + ' · incomplete or unfamiliar LED assignments');
+    const values = Array.from(reply.slice(3, 3 + BLOCK_SIZE), (raw) => raw === 0xff ? 0 : raw);
+    // The captured D9FC reply uses direct IDs. Keep the tenths format only when the entire LED block agrees.
+    // A lone 0x0A could mean channel 10 or 1, so never guess the scale per entry.
+    const valid = (ch) => Number.isInteger(ch) && ch >= 0 && ch <= 15;
+    const direct = values.every(valid);
+    const tenths = values.every((raw) => Number.isInteger(raw) && valid(raw / 10));
+    if (!direct && !tenths) throw new Error(name + ' · unrecognized LED channel assignment');
+    if (direct && tenths && values.some(Boolean)) throw new Error(name + ' · ambiguous LED channel assignment');
+    return direct ? values : values.map((raw) => raw / 10);
+}
+
+function lampChannels(assignments, { id, action }) {
     const [start, end] = LED_RANGES[Math.floor((id - 1) / 2)];
-    const channels = new Set(assignments.slice(start, end));
-    channels.delete(0);
-    if (!channels.size) return null;
-    // A physical channel shared with any other function cannot be controlled individually.
-    if (assignments.some((ch, i) => (i < start || i >= end) && channels.has(ch))) return null;
-    return Array.from(channels);
+    const channels = Array.from(new Set(assignments.slice(start, end).filter(Boolean)));
+    if (!channels.length) throw new Error('Cannot switch ' + action.toLowerCase() + ' · no FLM2 channel assigned');
+    // Never apply even a partial override if another function shares any of the outputs.
+    const other = new Set(assignments.filter((ch, i) => i < start || i >= end));
+    const shared = channels.filter((ch) => other.has(ch));
+    if (shared.length) {
+        const label = shared.length === 1 ? 'channel ' : 'channels ';
+        throw new Error('Cannot switch ' + action.toLowerCase() + ' · shared FLM2 ' + label + shared.join(', '));
+    }
+    return channels;
 }
 
 class FlmOutputs {
@@ -52,12 +70,7 @@ class FlmOutputs {
         this.open = !result.skipped && result.nrc === undefined;
         if (result.issue) throw new Error(label + ' · ' + result.issue);
         const reply = await this.read(ASSIGNMENTS, 'LED assignments for ' + actions);
-        if (reply.length !== 3 + 69) throw new Error(this.name + ' · incomplete or unfamiliar LED assignments');
-        const assignments = Array.from(reply.slice(3, 3 + 23), (raw) => raw === 0xff ? 0 : raw / 10);
-        if (assignments.some((ch) => !Number.isInteger(ch) || ch < 0 || ch > 15)) {
-            throw new Error(this.name + ' · unrecognized LED channel assignment');
-        }
-        this.assignments = assignments;
+        this.assignments = ledAssignments(reply, this.name);
     }
 
     remaining() {
@@ -139,10 +152,7 @@ class FlmOutputs {
         const actions = lamps.map((lamp) => lamp.action).join(', ');
         if (!this.open) await this.openSession(actions);
         if (!current()) return;
-        for (const lamp of lamps) {
-            lamp.channels = lampChannels(this.assignments, lamp.id);
-            if (!lamp.channels) throw new Error(this.name + ' · ' + lamp.action + ' has no individually assigned channel');
-        }
+        for (const lamp of lamps) lamp.channels = lampChannels(this.assignments, lamp);
         if (lamps.some((lamp) => !this.held.has(lamp.id))) {
             const readings = await this.readChannels('channel feedback before ' + actions);
             for (const lamp of lamps) {

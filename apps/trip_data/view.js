@@ -1,7 +1,7 @@
 'use strict';
 const { accept, create, rpmPeak, verticalSpeed, SAMPLE_MS } = require('./calculations');
 const { finishFuel } = require('./fuel_accounting');
-const { STALE_FINISH, chunkSequence } = require('./storage');
+const { STALE_FINISH, chunkSequence, unpack } = require('./storage');
 const finite = (v) => Number.isFinite(v);
 const MIN_COVERAGE = 0.95;
 function number(v, unit) { return finite(v) ? v.toFixed(3) + (unit ? ' ' + unit : '') : 'Unavailable'; }
@@ -273,6 +273,10 @@ async function load(storage, trip, pending, cancelled) {
         last = row;
     };
     if (pending.onDisk) skipped = await storage.samples(trip.id, add, names, cancelled);
+    for (const batch of pending.staged || []) {
+        if (cancelled()) break;
+        (await unpack(batch)).forEach(add);
+    }
     if (!cancelled()) {
         pending.rows.forEach(add);
         if (intervalFuel && stats) projection.addFuel(finishFuel(stats, trip.policy));

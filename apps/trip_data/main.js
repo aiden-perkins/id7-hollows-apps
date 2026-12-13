@@ -31,6 +31,8 @@ function background(ctx) {
         if (event && event.type === 'start') {
             graphGap = false;
             model.projection = new V.Projection(event.trip.policy);
+        } else if (event && event.type === 'discard') {
+            model.projection = null;
         } else if (event && event.type === 'sample' && model.projection) {
             try {
                 // A missed disk write can mark this row for replay while the live graph saw every sample.
@@ -50,6 +52,8 @@ function background(ctx) {
     const sources = new Sources(ctx, changed, Diag);
     const recorder = new Recorder(storage, sources, changed, ctx.log);
     Object.assign(model, { sources, recorder });
+    if (!ctx.preview && process.env.MGU_EMU_CLOSED === undefined && ctx.spec && ctx.spec.id === 'trip_data')
+        storage.connect(ctx.log, () => changed({ type: 'storage' }));
     recorder.setVehicleEnabled(!ctx.preview && ctx.settings.get('demo') !== 'on');
 
     function close() {
@@ -122,7 +126,8 @@ mgu.run({
             if (!historyDirty) return;
             historyDirty = false;
             state.history = demo ? [demo.saved] : recorder.history();
-            state.records = V.records(state.history.filter((trip) => !recorder.pending.has(trip.id)));
+            const saved = state.history.filter((trip) => !recorder.pending.has(trip.id));
+            state.records = V.records(demo ? saved : storage.recordHistory(saved));
             state.recordsPage = Math.min(state.recordsPage, pageCount(state.records, RECORDS_ROWS) - 1);
             if (state.selection) {
                 state.selection = new Set(state.history.filter((trip) => bulkDeletable(trip) && state.selection.has(trip.id)).map((trip) => trip.id));
@@ -139,6 +144,7 @@ mgu.run({
             }
         }
         function openSaved(trip, backPage, projection, page = 'trip') {
+            if (trip.compact) trip = recorder.saved(trip.id);
             route(page, trip);
             state.backPage = backPage;
             if (trip.demo || projection) {
@@ -173,13 +179,21 @@ mgu.run({
             } else if (event.type === 'start') {
                 if (DATA_PAGES.includes(state.page) && !state.backPage && !state.modal) route(state.page, null);
                 state.noticeUntil = 0;
+            } else if (event.type === 'discard') {
+                tell('Zero-mile trip skipped');
             } else if (event.type === 'finish') {
                 markHistoryDirty();
                 if (DATA_PAGES.includes(state.page) && !state.saved && !state.modal)
                     openSaved(event.trip, null, event.projection, state.page);
                 tell(recorder.pending.has(event.trip.id) ? recorder.notice() :
                     event.trip.samplesOmitted ? 'Trip totals saved with gaps in the recorded samples.' : 'Trip saved');
-            } else if (event.type === 'stored') {
+            } else if (event.type === 'rolled') {
+                if (state.saved && state.saved.id === event.id) {
+                    state.modal = state.draft = null;
+                    route('history', null);
+                }
+                markHistoryDirty();
+            } else if (event.type === 'stored' || event.type === 'storage') {
                 markHistoryDirty();
             }
         };
@@ -332,7 +346,8 @@ mgu.run({
                 subtitle: 'At least 95% coverage' + (total > 1 ? '  /  Page ' + (page + 1) + ' of ' + total : ''),
                 tools: pageTools(page, total, (value) => { state.recordsPage = value; }),
                 rows: state.records.slice(page * RECORDS_ROWS, (page + 1) * RECORDS_ROWS).map((record) => ({
-                    record, action: action('record:' + record.id, record.label, () => openSaved(record.trip, 'records'), { disabled: !record.trip }),
+                    record, action: action('record:' + record.id, record.label, () => openSaved(record.trip, 'records'),
+                        { disabled: !record.trip || record.trip.archived }),
                 })),
             };
         }

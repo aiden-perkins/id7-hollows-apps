@@ -2,7 +2,7 @@
 const C = require('./calculations');
 const { finishFuel } = require('./fuel_accounting');
 const { mono } = require('./sources');
-const { bulkDeletable, ended, CHUNK_LIMIT, storageFull } = require('./storage');
+const { bulkDeletable, ended, CHUNK_LIMIT, storageFull, pack } = require('./storage');
 
 const CHECKPOINT_MS = 5000;
 const MAX_BUFFERED_ROWS = 600, MAX_BUFFERED_BYTES = 4 * CHUNK_LIMIT, MAX_PENDING_BYTES = 8 * CHUNK_LIMIT;
@@ -12,18 +12,43 @@ const ENGINE_SESSION = {
 };
 
 function trimBuffer(session, maxRows, maxBytes) {
-    let count = 0, bytes = session.bufferBytes;
+    let count = 0, bytes = session.bufferBytes, staged = 0;
+    while (session.staged.length && (bytes > maxBytes || session.buffer.length > maxRows)) {
+        const batch = session.staged.shift();
+        bytes -= batch.data.length;
+        staged += batch.count;
+    }
     while (session.buffer.length - count > maxRows || bytes > maxBytes) {
         bytes -= session.buffer[count++].size;
     }
-    if (!count) return 0;
+    if (!count && !staged) return 0;
     session.buffer.splice(0, count);
     const dropped = session.bufferBytes - bytes;
     session.bufferBytes = bytes;
-    session.summary.samplesOmitted = (session.summary.samplesOmitted || 0) + count;
-    if (session.buffer.length) session.buffer[0].row.gapBefore = true;
-    else session.gapBefore = true;
+    session.summary.samplesOmitted = (session.summary.samplesOmitted || 0) + count + staged;
+    if (!session.staged.length) {
+        if (session.buffer.length) session.buffer[0].row.gapBefore = true;
+        else session.gapBefore = true;
+    }
     return dropped;
+}
+
+// Keep the initial idle period for fuel and graph replay without writing
+// parked sessions to disk. These are the same lossless batches used on disk.
+function stage(session) {
+    while (session.buffer.length) {
+        const rows = [];
+        let bytes = 0;
+        for (const sample of session.buffer) {
+            if (rows.length === 64 || bytes + sample.size > CHUNK_LIMIT) break;
+            rows.push(sample.row);
+            bytes += sample.size;
+        }
+        const batch = pack(rows);
+        session.staged.push(batch);
+        session.buffer.splice(0, rows.length);
+        session.bufferBytes += batch.data.length - bytes;
+    }
 }
 
 class Recorder {
@@ -48,6 +73,11 @@ class Recorder {
         this.retryAt = 0;
         this.nextAutomaticStart = 0;
         this.indexDirty = false;
+        this.storage.onRoll = (id) => {
+            this.indexDirty = true;
+            this.storedHistory = this.storedHistory.filter((trip) => trip.id !== id);
+            this.changed({ type: 'rolled', id });
+        };
         this.serviceTimer = setInterval(() => this.service(), 250);
         if (this.serviceTimer.unref) this.serviceTimer.unref();
     }
@@ -169,7 +199,7 @@ class Recorder {
         summary.startReason = reason;
         if (this.settings.automatic) summary.engineSessionPolicy = Object.assign({}, ENGINE_SESSION);
         const session = {
-            summary, startedMono: now, lastFlush: now, previous: null, buffer: [], bufferBytes: 0,
+            summary, startedMono: now, lastFlush: now, previous: null, buffer: [], staged: [], bufferBytes: 0,
             segment: 0, gapBefore: false, initialized: false, sampleStorageFull: false, saveError: '', sampleError: '',
             sawReady: this.driveState === 'ready', sawEngineRunning: reason === 'engine running',
         };
@@ -177,7 +207,6 @@ class Recorder {
         this.engineCandidate = null;
         this.sources.fuel.beginRecording(now);
         this.syncSources();
-        this.checkpoint(session);
         this.timer = setInterval(() => this.tick(), C.SAMPLE_MS);
         if (this.timer.unref) this.timer.unref();
         this.changed({ type: 'start', trip: summary });
@@ -231,18 +260,13 @@ class Recorder {
             s.samplesOmitted = (s.samplesOmitted || 0) + 1;
             this.changed();
         }
-        if (flush && (session.buffer.length >= 64 && !session.saveError || now - session.lastFlush >= CHECKPOINT_MS)) this.checkpoint(session);
+        if (flush && (session.buffer.length >= 64 && !session.saveError ||
+            now - session.lastFlush >= CHECKPOINT_MS)) this.checkpoint(session);
     }
     flushSamples(session) {
         const s = session.summary;
-        while (session.buffer.length) {
-            const batch = [];
-            let bytes = 0;
-            for (const sample of session.buffer) {
-                if (batch.length === 64 || bytes + sample.size > CHUNK_LIMIT) break;
-                batch.push(sample.row);
-                bytes += sample.size;
-            }
+        while (session.staged.length) {
+            const batch = session.staged[0];
             const sequence = s.sequence + 1;
             if (this.storage.chunk(s.id, sequence, batch) === false) {
                 if (!session.sampleStorageFull) this.log.warn('Trip sample storage full. Saving totals for ' + s.id);
@@ -252,34 +276,26 @@ class Recorder {
             }
             session.sampleStorageFull = false;
             s.sequence = sequence;
-            session.buffer.splice(0, batch.length);
-            session.bufferBytes -= bytes;
+            session.staged.shift();
+            session.bufferBytes -= batch.data.length;
         }
     }
     checkpoint(session) {
         const s = session.summary;
         session.lastFlush = mono();
         try {
-            if (!session.initialized) {
-                this.storage.prepare(s.id);
-                const emptyRecording = s.status === 'recording' && !s.stats.samples;
-                // Keep metadata available if power is cut between the next chunk and summary writes.
-                this.storage.save(emptyRecording ? s : Object.assign({}, s, { status: 'recording', endedAt: null, sequence: 0,
-                    lastWallAt: null, timelineMs: 0, stats: C.create(s.policy) }));
-                session.initialized = true;
-                if (emptyRecording) {
-                    session.saveError = '';
-                    return true;
-                }
-            }
-            try { this.flushSamples(session); }
+            stage(session);
+            // Parked sessions never consume quota or evict a previous drive.
+            if (!(s.stats.distanceMiles > 0)) return true;
+            if (!session.initialized && s.status === 'recording' && this.storage.opening &&
+                session.bufferBytes < MAX_BUFFERED_BYTES / 2 && session.lastFlush - session.startedMono < 30000) return true;
+            try { this.persist(session); }
             catch (error) {
-                // Keep the trip in History across shutdown even if a detail write needs retrying.
-                // Only the on-disk snapshot counts buffered rows as missing until they are saved.
-                this.storage.save(Object.assign({}, s, { samplesOmitted: (s.samplesOmitted || 0) + session.buffer.length }));
-                throw error;
+                if (!this.storage.fallback(s)) throw error;
+                this.storage.reportFallback(error);
+                session.initialized = false;
+                this.persist(session);
             }
-            this.storage.save(s);
             session.saveError = '';
             return true;
         } catch (error) {
@@ -288,6 +304,25 @@ class Recorder {
             session.saveError = reason;
             return false;
         }
+    }
+    persist(session) {
+        const s = session.summary;
+        const snapshot = () => this.storage.save(Object.assign({}, s, { status: 'recording', endedAt: null,
+            samplesOmitted: (s.samplesOmitted || 0) + session.staged.reduce((total, batch) => total + batch.count, 0) }));
+        if (!session.initialized) {
+            this.storage.prepare(s.id);
+            // Make the measured totals recoverable even if power is lost
+            // between the first sample write and the summary replacement.
+            snapshot();
+            session.initialized = true;
+        }
+        try { this.flushSamples(session); }
+        catch (error) {
+            // Only the on-disk snapshot counts the still-buffered rows as missing.
+            snapshot();
+            throw error;
+        }
+        this.storage.save(s);
     }
     finish(reason = 'manual', takeSample = true) {
         const session = this.session;
@@ -309,6 +344,11 @@ class Recorder {
         if (reason === 'manual' && this.settings.automatic) this.automaticHold = true;
         else this.nextAutomaticStart = mono() + 2000;
 
+        if (!(s.stats.distanceMiles > 0)) {
+            this.syncSources();
+            this.changed({ type: 'discard' });
+            return null;
+        }
         if (this.checkpoint(session)) this.indexDirty = true;
         else {
             if (!this.pending.size) this.retryAt = mono() + CHECKPOINT_MS;
@@ -334,7 +374,7 @@ class Recorder {
     history() {
         const activeId = this.active && this.active.id;
         try {
-            this.storedHistory = this.storage.history(activeId);
+            this.storedHistory = this.storage.history(activeId, true);
             this.historyError = '';
             if (this.indexDirty) {
                 this.indexDirty = false;
@@ -351,7 +391,8 @@ class Recorder {
     }
     pendingSamples(id) {
         const session = this.pending.get(id);
-        return session ? { onDisk: session.initialized, rows: session.buffer.map((sample) => sample.row) } : { onDisk: true, rows: [] };
+        return session ? { onDisk: session.initialized, staged: session.staged.slice(),
+            rows: session.buffer.map((sample) => sample.row) } : { onDisk: true, rows: [] };
     }
     saved(id) {
         if (this.active && this.active.id === id) throw new Error('This trip is still recording');
@@ -380,10 +421,10 @@ class Recorder {
         const failures = [];
         for (const id of new Set(ids)) {
             try {
-                const trip = this.saved(id), pending = this.pending.get(id);
+                if (this.pending.has(id)) throw new Error('Trip is still being saved');
+                const trip = this.saved(id);
                 if (protectFavorites && !bulkDeletable(trip)) throw new Error('Trip is protected from bulk deletion');
-                if (!pending || pending.initialized) this.storage.remove(id, protectFavorites && !pending);
-                this.pending.delete(id);
+                this.storage.remove(id, protectFavorites);
                 this.storedHistory = this.storedHistory.filter((s) => s.id !== id);
                 this.indexDirty = true;
                 deleted++;
@@ -399,7 +440,10 @@ class Recorder {
         try {
             this.finish('app closed', false);
             for (const session of this.pending.values()) this.checkpoint(session);
-        } finally { this.sources.close(); }
+        } finally {
+            this.storage.close();
+            this.sources.close();
+        }
     }
 }
 
